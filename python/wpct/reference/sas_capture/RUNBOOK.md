@@ -504,3 +504,167 @@ The numbers match the launcher header, and the launcher cites them in its commen
     * *Debug:* for a `Setting <name> is blank.` line, fill in the setting in the USER SETTINGS block of the copy ([run step 3](#4-run-steps)). Where a `Setting` line refuses a path, write it as an absolute path without the characters, `.` or `..` segments and Windows forms that step 3 excludes. For a `Setting WPCT_ENCODING` line, set `wpct_encoding` to an encoding name such as `latin1` or `wlatin1` (point 10), and for a `Setting WPCT_NUMFMT` line, set `wpct_numfmt` to a numeric format such as `E32.17` or `BEST32.` (point 4). For a `Not found` or `Not found or not readable` line, correct `wpct_repo` so it names the checkout root, the folder that holds `whitepapers/`, `data/` and `python/`, or restore the missing file or folder in the checkout (`git status --porcelain` lists each deleted file), or give the session read access to the macro file it cannot read, and run again. For the other lines, choose directories outside the checkout, and spell `wpct_repo` as the checkout is spelled. To find the link on a path, run `ls -ld` on each directory of the path on UNIX, which shows a link as `name -> target`, or `dir /AL` in each parent directory on Windows, which lists links and junctions. Remove the link, or choose another directory. For an empty destination, put a file into it, or choose another directory. For a checkout entry the launcher cannot list or open, `ls -ld` on it shows its type and permissions: give the session read access to it and run again. If it is a readable ordinary file or directory, the launcher needs a change: record the entry and the log lines around the ERROR. Remove by hand any file or empty directory the launcher names as one it cannot remove.
 
 Any change to the launcher is a repository change. Commit it, run the contract check of [section 6.1](#61-contract-check-of-the-launcher), and record the new commit.
+
+### 10. Fix log
+
+This section lists every log-driven fix made during the capture runs (control, baseline and final) to the launcher or to `oda_driver.py`: after a failed attempt its logs are read, the smallest fix is committed, the contract check of [section 6.1](#61-contract-check-of-the-launcher) is run, and the next attempt runs under a new attempt identifier.
+
+The attempts below ran on SAS OnDemand (SAS 9.4M9 for Linux, `SYSVLONG=9.04.01M9P060525`) through a scratch saspy runner, before `oda_driver.py` existed, so they have no `capture_result.json`. Their redacted downloads are kept under `<WORK_ROOT>/<attempt>/download/`, and each log line is quoted from the `WPCT-F.07.02_capture.log` there.
+
+| Attempt | Log line | Cause | Edit | Commit |
+|---|---|---|---|---|
+| `adhoc-base-01` | `WARNING: No logical assign for filename ".`, then `WARNING: Source level autocall is not found or cannot be opened. Autocall has been suspended and OPTION NOMAUTOSOURCE has been set.` | Line 76 sets `SASAUTOS=(WPCTAUTO "")`, and on SAS 9.4M9 for Linux the empty `""` entry suspends autocall at the next lookup, so no repository macro resolved and the program halted. | `WPCT-F.07.02_capture.sas`: 26 lines after line 1483 compile the 15 pre-flighted macros, unmodified, from `<repo>/whitepapers/utilities` right before the staged copy runs, so the program never needs autocall. Hunk `adhoc-base-01` below. | `5144686dbdad75db673b068985ef7a3bd6a5b470` |
+| `adhoc-base-02` | `4184      +/*** Access PhUSE CS test data, XPT containers` | The macro compile of the `adhoc-base-01` fix inherited SOURCE2 from the enclosing `%include`, so the capture log echoed the 15 macro sources ahead of the staged copy, and the program region, which starts at the first echoed included line, held none of the program's records. | `WPCT-F.07.02_capture.sas`: each macro `%include` takes `/ nosource2`, and the comment above it says why. Hunks `adhoc-base-02` below. | `5144686dbdad75db673b068985ef7a3bd6a5b470` |
+
+Both fixes reached this branch in one commit, together with the instrumentation of [section 11](#11-instrumentation-exception-step-2).
+
+`adhoc-base-01`, against the build-base launcher of commit `c7762ba06ff0f70c84510ad8b17854f3151b3af9`:
+
+```diff
+@@ -1483,0 +1484,26 @@ options mprint;
++    /* Line 76 of the original sets SASAUTOS=(WPCTAUTO ""). On SAS OnDemand (SAS 9.4M9 for Linux)
++       the next autocall lookup after it logs "No logical assign for filename" for the empty ""
++       entry and suspends autocall (NOMAUTOSOURCE), so no repository macro resolves and the
++       program halts. The 15 repository macros the pre-flight checked are therefore compiled
++       now, unmodified, from whitepapers/utilities, as autocall would compile them at their first
++       call, and the program never needs autocall. WPCTAUTO stays the SASAUTOS path that
++       assert_macro_exist searches (failure point 7). */
++    %if &wpct_staged = 1 %then %do;
++      %local wpct_i wpct_mac;
++      %let wpct_t = util_access_test_data util_delete_dsets assert_depend assert_continue
++                    assert_dset_exist assert_var_exist assert_macro_exist util_resolve_sasautos
++                    util_labels_from_var util_count_unique_values util_get_var_min_max
++                    util_value_format util_boxplot_block_ranges util_proc_template util_axis_order;
++      %do wpct_i = 1 %to %sysfunc(countw(&wpct_t, %str( )));
++        %let wpct_mac = %scan(&wpct_t, &wpct_i, %str( ));
++        %include "&wpct_repo/whitepapers/utilities/&wpct_mac..sas";
++        %if not %sysmacexist(&wpct_mac) %then %do;
++          %put ERROR: (WPCT CAPTURE) Compiling the repository macro &wpct_mac from &wpct_repo/whitepapers/utilities failed, so the staged copy does not run.;
++          %let wpct_staged = 0;
++        %end;
++      %end;
++      %if &wpct_staged = 1 %then
++        %put NOTE: (WPCT CAPTURE) Compiled the 15 repository macros from &wpct_repo/whitepapers/utilities before the staged copy runs (failure point 7).;
++    %end;
++
++
+```
+
+`adhoc-base-02`, against the launcher with the `adhoc-base-01` fix:
+
+```diff
+@@ -1490 +1490,2 @@ options mprint;
+-       assert_macro_exist searches (failure point 7). */
++       assert_macro_exist searches (failure point 7). NOSOURCE2 keeps their source out of the
++       capture log, whose program region starts at the first echoed included line. */
+@@ -1499 +1500 @@ options mprint;
+-        %include "&wpct_repo/whitepapers/utilities/&wpct_mac..sas";
++        %include "&wpct_repo/whitepapers/utilities/&wpct_mac..sas" / nosource2;
+```
+
+### 11. Instrumentation exception (step 2)
+
+No SAS log required the launcher edits below: step 2 of the WPCT-F.07.02 qualification mandates same-run intermediate captures, and only the staged copy can make them. Every inserted statement only observes, writing only `work._wpct_*` or `wpctcap.*` names, which the original program never uses. Control agreement and baseline agreement (`control_agreement`, `listing_agreement` and `baseline_agreement` in [`wpct/qualify.py`](../../wpct/qualify.py)) check at acceptance that the program's own log records and listing are unchanged.
+
+| Attempt | Log line | Cause | Edit | Commit |
+|---|---|---|---|---|
+| — | `step 2 requirement` | Inserts (e) and (f) need anchors at lines 262 and 274, checked by line number and text like the other four, so a changed program stops before anything runs. | `WPCT-F.07.02_capture.sas`, staged-copy writer: `if _n_ in (85, 126, 262, 274, 280, 308)`, the expected texts of lines 262 and 274, `_wpct_found = 6`, the NOTE `with 6 anchors matched.` and the ERROR `of 6 anchors read`. Writes nothing; it guards every insert below. Hunks `@@ -1414 +1414 @@`, `@@ -1417,0 +1418,2 @@`, `@@ -1459 +1529 @@`, `@@ -1461 +1531 @@` and `@@ -1463 +1533 @@`. | `5144686dbdad75db673b068985ef7a3bd6a5b470` |
+| — | `step 2 requirement` | The `summary_sums` reference table needs SUM, CSS, USS and `_FREQ_` for each BY group, which `css_stats` does not hold. | Insert (e) after line 262 (`n=n mean=mean std=std median=median min=datamin max=datamax q1=q1 q3=q3;`): `output out=work._wpct_sums sum=sum css=css uss=uss;`, a second OUTPUT statement of the same PROC SUMMARY step. Writes `work._wpct_sums`, which keeps `_TYPE_` and `_FREQ_`. Hunk `@@ -1436 +1438,12 @@`. | `5144686dbdad75db673b068985ef7a3bd6a5b470` |
+| — | `step 2 requirement` | The `glm_overallanova`, `glm_fitstatistics`, `glm_modelanova`, `glm_classlevels` and `glm_nobs` reference tables need PROC GLM tables that line 273 keeps out of the listing. | Insert (f) after line 274 (`ods output parameterestimates = &css_pval_ds;`): `ods output overallanova=work._wpct_oa fitstatistics=work._wpct_fs modelanova=work._wpct_ma classlevels=work._wpct_cl nobs=work._wpct_nobs;`. Writes `work._wpct_oa`, `work._wpct_fs`, `work._wpct_ma`, `work._wpct_cl` and `work._wpct_nobs`. Hunk `@@ -1436 +1438,12 @@`. | `5144686dbdad75db673b068985ef7a3bd6a5b470` |
+| — | `step 2 requirement` | The five GLM tables of insert (f) and the per-stratum GLM input, the `glm_input_<PARAMCD>_<ATPTN>` reference table kept outside the checkout, must reach the capture library before the next stratum overwrites them. | Extension of (c) after line 280: each of the five tables gains `PARAMCD` and `ATPTN` and is appended with `%wpct_append` to `wpctcap.glm_overallanova`, `wpctcap.glm_fitstatistics`, `wpctcap.glm_modelanova`, `wpctcap.glm_classlevels` and `wpctcap.glm_nobs`; `glm_nobs` also gains the resolved WHERE, CLASS and MODEL texts as `WPCT_WHERE`, `WPCT_CLASS` and `WPCT_MODEL` (`$200`). Then `css_nexttimept` is saved as `wpctcap.glm_input_<PARAMCD>_<ATPTN>` with `_WPCT_SEQ = _n_`. Hunk `@@ -1444,0 +1458,49 @@`. | `5144686dbdad75db673b068985ef7a3bd6a5b470` |
+| — | `step 2 requirement` | The `summary_sums` reference table must hold both strata, so `work._wpct_sums` must reach the capture library before the next stratum overwrites it. | Extension of (d) after line 308: `work._wpct_sums` gains `PARAMCD` and `ATPTN` and is appended with `%wpct_append` to `wpctcap.summary_sums`. Hunk `@@ -1454,0 +1517,8 @@`. | `5144686dbdad75db673b068985ef7a3bd6a5b470` |
+
+The reference tables are those of `REFERENCE_TABLES` in [`wpct/qualify.py`](../../wpct/qualify.py). This section always equals the launcher diff between the bound baseline and capture revisions: when a fix outside the inserts forces a new baseline, the block below and its two revisions are replaced by the diff from the new baseline revision, and the fix is added to [section 10](#10-fix-log). `oda_driver.py` and `wpct/qualify.py` compare the launcher instrumentation diff with the block below, so it stays the only `diff` block in this section and is never reflowed.
+
+The baseline revision is `aea1b9a9b3eecc6718c963a3b6a33ff68bce59c5`. Its launcher, blob `11c51ef39897c139fcfbafb96b47b58b3711f005`, is the build-base launcher with the fixes of section 10, and attempt `adhoc-base-03` ran it. That commit is not in this branch's history, because the fixes and the instrumentation reached the branch in one commit: applying the section 10 hunks in order to the launcher of `c7762ba06ff0f70c84510ad8b17854f3151b3af9` gives a file whose `git hash-object --no-filters` prints that blob. The capture revision is `5144686dbdad75db673b068985ef7a3bd6a5b470`, and attempt `adhoc-capture-01` ran its launcher, blob `1ebfe676403d4322bf62abef5f446c9cbd448806`. The block is the output of `git diff --no-color --no-ext-diff -U0 aea1b9a9b3eecc6718c963a3b6a33ff68bce59c5 5144686dbdad75db673b068985ef7a3bd6a5b470 -- python/wpct/reference/sas_capture/WPCT-F.07.02_capture.sas`, from its first `@@` line to the end:
+
+```diff
+@@ -1414 +1414 @@ options mprint;
+-      if _n_ in (85, 126, 280, 308) then do;
++      if _n_ in (85, 126, 262, 274, 280, 308) then do;
+@@ -1417,0 +1418,2 @@ options mprint;
++        else if _n_ = 262 then _wpct_hit = (_wpct_text = 'n=n mean=mean std=std median=median min=datamin max=datamax q1=q1 q3=q3;');
++        else if _n_ = 274 then _wpct_hit = (_wpct_text = 'ods output parameterestimates = &css_pval_ds;');
+@@ -1436 +1438,12 @@ options mprint;
+-        if _n_ = 280 and _wpct_hit then do;
++        /* Inserts (e) and (f) and the extensions of (c) and (d) after the ParameterEstimates and
++           css_stats appends are the step 2 instrumentation exception (RUNBOOK section 11): they
++           only write work._wpct_* and wpctcap.* names, which the original never uses. */
++        if _n_ = 262 and _wpct_hit then do;
++          _wpct_new = 'output out=work._wpct_sums sum=sum css=css uss=uss;';
++          link _wpct_put_new;
++        end;
++        else if _n_ = 274 and _wpct_hit then do;
++          _wpct_new = 'ods output overallanova=work._wpct_oa fitstatistics=work._wpct_fs modelanova=work._wpct_ma classlevels=work._wpct_cl nobs=work._wpct_nobs;';
++          link _wpct_put_new;
++        end;
++        else if _n_ = 280 and _wpct_hit then do;
+@@ -1444,0 +1458,49 @@ options mprint;
++          put '              data work._wpct_oa;';
++          put '                length PARAMCD $8 ATPTN 8;';
++          put '                PARAMCD = "&&paramcd_val&pdx";';
++          put '                ATPTN = &&atptn_val&tdx;';
++          put '                set work._wpct_oa;';
++          put '              run;';
++          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.glm_overallanova, data=work._wpct_oa, rc=&syserr)';
++          link _wpct_put_new;
++          put '              data work._wpct_fs;';
++          put '                length PARAMCD $8 ATPTN 8;';
++          put '                PARAMCD = "&&paramcd_val&pdx";';
++          put '                ATPTN = &&atptn_val&tdx;';
++          put '                set work._wpct_fs;';
++          put '              run;';
++          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.glm_fitstatistics, data=work._wpct_fs, rc=&syserr)';
++          link _wpct_put_new;
++          put '              data work._wpct_ma;';
++          put '                length PARAMCD $8 ATPTN 8;';
++          put '                PARAMCD = "&&paramcd_val&pdx";';
++          put '                ATPTN = &&atptn_val&tdx;';
++          put '                set work._wpct_ma;';
++          put '              run;';
++          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.glm_modelanova, data=work._wpct_ma, rc=&syserr)';
++          link _wpct_put_new;
++          put '              data work._wpct_cl;';
++          put '                length PARAMCD $8 ATPTN 8;';
++          put '                PARAMCD = "&&paramcd_val&pdx";';
++          put '                ATPTN = &&atptn_val&tdx;';
++          put '                set work._wpct_cl;';
++          put '              run;';
++          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.glm_classlevels, data=work._wpct_cl, rc=&syserr)';
++          link _wpct_put_new;
++          /* The resolved WHERE, CLASS and MODEL texts of the PROC GLM above, for the replica fit.
++             One fixed length for every stratum, so PROC APPEND without FORCE accepts both. */
++          put '              data work._wpct_nobs;';
++          put '                length PARAMCD $8 ATPTN 8 WPCT_WHERE WPCT_CLASS WPCT_MODEL $200;';
++          put '                PARAMCD = "&&paramcd_val&pdx";';
++          put '                ATPTN = &&atptn_val&tdx;';
++          put '                WPCT_WHERE = "&endpoint_definition";';
++          put '                WPCT_CLASS = "&tn_var (ref=""&ref_trtn"")";';
++          put '                WPCT_MODEL = "&c_var = &b_var &tn_var / solution";';
++          put '                set work._wpct_nobs;';
++          put '              run;';
++          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.glm_nobs, data=work._wpct_nobs, rc=&syserr)';
++          link _wpct_put_new;
++          put '              data wpctcap.glm_input_&&paramcd_val&pdx.._&&atptn_val&tdx;';
++          put '                set css_nexttimept;';
++          put '                _WPCT_SEQ = _n_;';
++          put '              run;';
+@@ -1454,0 +1517,8 @@ options mprint;
++          put '            data work._wpct_sums;';
++          put '              length PARAMCD $8 ATPTN 8;';
++          put '              PARAMCD = "&&paramcd_val&pdx";';
++          put '              ATPTN = &&atptn_val&tdx;';
++          put '              set work._wpct_sums;';
++          put '            run;';
++          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.summary_sums, data=work._wpct_sums, rc=&syserr)';
++          link _wpct_put_new;
+@@ -1459 +1529 @@ options mprint;
+-        if _wpct_found = 4 and _wpct_bad = 0 then do;
++        if _wpct_found = 6 and _wpct_bad = 0 then do;
+@@ -1461 +1531 @@ options mprint;
+-          putlog 'NOTE: (WPCT CAPTURE) Wrote the staged copy from ' _n_ 'lines of WPCT-F.07.02.sas, with 4 anchors matched.';
++          putlog 'NOTE: (WPCT CAPTURE) Wrote the staged copy from ' _n_ 'lines of WPCT-F.07.02.sas, with 6 anchors matched.';
+@@ -1463 +1533 @@ options mprint;
+-        else putlog 'ERROR: (WPCT CAPTURE) Staged copy rejected: ' _wpct_found 'of 4 anchors read, ' _wpct_bad 'mismatched.';
++        else putlog 'ERROR: (WPCT CAPTURE) Staged copy rejected: ' _wpct_found 'of 6 anchors read, ' _wpct_bad 'mismatched.';
+```
