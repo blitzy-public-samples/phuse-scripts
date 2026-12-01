@@ -1411,10 +1411,12 @@ options mprint;
       _wpct_ind = verify(_wpct_line, ' ') - 1;
 
       _wpct_hit = 0;
-      if _n_ in (85, 126, 280, 308) then do;
+      if _n_ in (85, 126, 262, 274, 280, 308) then do;
         _wpct_found + 1;
         if _n_ = 85 then _wpct_hit = (index(_wpct_text, trim(byte(37) || 'util_access_test_data(advs, local=)')) = 1);
         else if _n_ = 126 then _wpct_hit = (index(_wpct_text, trim(byte(37) || 'let outputs_folder = ;')) = 1);
+        else if _n_ = 262 then _wpct_hit = (_wpct_text = 'n=n mean=mean std=std median=median min=datamin max=datamax q1=q1 q3=q3;');
+        else if _n_ = 274 then _wpct_hit = (_wpct_text = 'ods output parameterestimates = &css_pval_ds;');
         else if _n_ = 280 then _wpct_hit = (_wpct_text = 'run; quit;');
         else _wpct_hit = (_wpct_text = (byte(37) || 'end;'));
         if not _wpct_hit then do;
@@ -1433,7 +1435,18 @@ options mprint;
       end;
       else do;
         put _wpct_line $varying32767. _wpct_len;
-        if _n_ = 280 and _wpct_hit then do;
+        /* Inserts (e) and (f) and the extensions of (c) and (d) after the ParameterEstimates and
+           css_stats appends are the step 2 instrumentation exception (RUNBOOK section 11): they
+           only write work._wpct_* and wpctcap.* names, which the original never uses. */
+        if _n_ = 262 and _wpct_hit then do;
+          _wpct_new = 'output out=work._wpct_sums sum=sum css=css uss=uss;';
+          link _wpct_put_new;
+        end;
+        else if _n_ = 274 and _wpct_hit then do;
+          _wpct_new = 'ods output overallanova=work._wpct_oa fitstatistics=work._wpct_fs modelanova=work._wpct_ma classlevels=work._wpct_cl nobs=work._wpct_nobs;';
+          link _wpct_put_new;
+        end;
+        else if _n_ = 280 and _wpct_hit then do;
           put '              data work._wpct_pe;';
           put '                length PARAMCD $8 ATPTN 8;';
           put '                PARAMCD = "&&paramcd_val&pdx";';
@@ -1442,6 +1455,55 @@ options mprint;
           put '              run;';
           _wpct_new = byte(37) || 'wpct_append(base=wpctcap.parameter_estimates, data=work._wpct_pe, rc=&syserr)';
           link _wpct_put_new;
+          put '              data work._wpct_oa;';
+          put '                length PARAMCD $8 ATPTN 8;';
+          put '                PARAMCD = "&&paramcd_val&pdx";';
+          put '                ATPTN = &&atptn_val&tdx;';
+          put '                set work._wpct_oa;';
+          put '              run;';
+          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.glm_overallanova, data=work._wpct_oa, rc=&syserr)';
+          link _wpct_put_new;
+          put '              data work._wpct_fs;';
+          put '                length PARAMCD $8 ATPTN 8;';
+          put '                PARAMCD = "&&paramcd_val&pdx";';
+          put '                ATPTN = &&atptn_val&tdx;';
+          put '                set work._wpct_fs;';
+          put '              run;';
+          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.glm_fitstatistics, data=work._wpct_fs, rc=&syserr)';
+          link _wpct_put_new;
+          put '              data work._wpct_ma;';
+          put '                length PARAMCD $8 ATPTN 8;';
+          put '                PARAMCD = "&&paramcd_val&pdx";';
+          put '                ATPTN = &&atptn_val&tdx;';
+          put '                set work._wpct_ma;';
+          put '              run;';
+          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.glm_modelanova, data=work._wpct_ma, rc=&syserr)';
+          link _wpct_put_new;
+          put '              data work._wpct_cl;';
+          put '                length PARAMCD $8 ATPTN 8;';
+          put '                PARAMCD = "&&paramcd_val&pdx";';
+          put '                ATPTN = &&atptn_val&tdx;';
+          put '                set work._wpct_cl;';
+          put '              run;';
+          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.glm_classlevels, data=work._wpct_cl, rc=&syserr)';
+          link _wpct_put_new;
+          /* The resolved WHERE, CLASS and MODEL texts of the PROC GLM above, for the replica fit.
+             One fixed length for every stratum, so PROC APPEND without FORCE accepts both. */
+          put '              data work._wpct_nobs;';
+          put '                length PARAMCD $8 ATPTN 8 WPCT_WHERE WPCT_CLASS WPCT_MODEL $200;';
+          put '                PARAMCD = "&&paramcd_val&pdx";';
+          put '                ATPTN = &&atptn_val&tdx;';
+          put '                WPCT_WHERE = "&endpoint_definition";';
+          put '                WPCT_CLASS = "&tn_var (ref=""&ref_trtn"")";';
+          put '                WPCT_MODEL = "&c_var = &b_var &tn_var / solution";';
+          put '                set work._wpct_nobs;';
+          put '              run;';
+          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.glm_nobs, data=work._wpct_nobs, rc=&syserr)';
+          link _wpct_put_new;
+          put '              data wpctcap.glm_input_&&paramcd_val&pdx.._&&atptn_val&tdx;';
+          put '                set css_nexttimept;';
+          put '                _WPCT_SEQ = _n_;';
+          put '              run;';
         end;
         else if _n_ = 308 and _wpct_hit then do;
           put '            data work._wpct_stats;';
@@ -1452,15 +1514,23 @@ options mprint;
           put '            run;';
           _wpct_new = byte(37) || 'wpct_append(base=wpctcap.css_stats, data=work._wpct_stats, rc=&syserr)';
           link _wpct_put_new;
+          put '            data work._wpct_sums;';
+          put '              length PARAMCD $8 ATPTN 8;';
+          put '              PARAMCD = "&&paramcd_val&pdx";';
+          put '              ATPTN = &&atptn_val&tdx;';
+          put '              set work._wpct_sums;';
+          put '            run;';
+          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.summary_sums, data=work._wpct_sums, rc=&syserr)';
+          link _wpct_put_new;
         end;
       end;
 
       if _wpct_eof then do;
-        if _wpct_found = 4 and _wpct_bad = 0 then do;
+        if _wpct_found = 6 and _wpct_bad = 0 then do;
           call symputx('wpct_staged', '1', 'G');
-          putlog 'NOTE: (WPCT CAPTURE) Wrote the staged copy from ' _n_ 'lines of WPCT-F.07.02.sas, with 4 anchors matched.';
+          putlog 'NOTE: (WPCT CAPTURE) Wrote the staged copy from ' _n_ 'lines of WPCT-F.07.02.sas, with 6 anchors matched.';
         end;
-        else putlog 'ERROR: (WPCT CAPTURE) Staged copy rejected: ' _wpct_found 'of 4 anchors read, ' _wpct_bad 'mismatched.';
+        else putlog 'ERROR: (WPCT CAPTURE) Staged copy rejected: ' _wpct_found 'of 6 anchors read, ' _wpct_bad 'mismatched.';
       end;
       return;
 
@@ -1480,6 +1550,33 @@ options mprint;
       %put ERROR: (WPCT CAPTURE) The staged copy &wpct_workdir/WPCT-F.07.02_staged.sas was not written.;
       %let wpct_staged = 0;
     %end;
+
+    /* Line 76 of the original sets SASAUTOS=(WPCTAUTO ""). On SAS OnDemand (SAS 9.4M9 for Linux)
+       the next autocall lookup after it logs "No logical assign for filename" for the empty ""
+       entry and suspends autocall (NOMAUTOSOURCE), so no repository macro resolves and the
+       program halts. The 15 repository macros the pre-flight checked are therefore compiled
+       now, unmodified, from whitepapers/utilities, as autocall would compile them at their first
+       call, and the program never needs autocall. WPCTAUTO stays the SASAUTOS path that
+       assert_macro_exist searches (failure point 7). NOSOURCE2 keeps their source out of the
+       capture log, whose program region starts at the first echoed included line. */
+    %if &wpct_staged = 1 %then %do;
+      %local wpct_i wpct_mac;
+      %let wpct_t = util_access_test_data util_delete_dsets assert_depend assert_continue
+                    assert_dset_exist assert_var_exist assert_macro_exist util_resolve_sasautos
+                    util_labels_from_var util_count_unique_values util_get_var_min_max
+                    util_value_format util_boxplot_block_ranges util_proc_template util_axis_order;
+      %do wpct_i = 1 %to %sysfunc(countw(&wpct_t, %str( )));
+        %let wpct_mac = %scan(&wpct_t, &wpct_i, %str( ));
+        %include "&wpct_repo/whitepapers/utilities/&wpct_mac..sas" / nosource2;
+        %if not %sysmacexist(&wpct_mac) %then %do;
+          %put ERROR: (WPCT CAPTURE) Compiling the repository macro &wpct_mac from &wpct_repo/whitepapers/utilities failed, so the staged copy does not run.;
+          %let wpct_staged = 0;
+        %end;
+      %end;
+      %if &wpct_staged = 1 %then
+        %put NOTE: (WPCT CAPTURE) Compiled the 15 repository macros from &wpct_repo/whitepapers/utilities before the staged copy runs (failure point 7).;
+    %end;
+
 
     %if &wpct_staged = 1 %then %do;
       filename wpctrun "&wpct_workdir/WPCT-F.07.02_staged.sas";

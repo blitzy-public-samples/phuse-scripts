@@ -821,7 +821,7 @@ class ReferenceTable:
     without ``stratum_columns`` holds ``total_rows`` rows. ``extra_numeric`` tables (``XPX``,
     ``InvXPX``) add one numeric column per design column and the response, as many as their rows
     per stratum. The ODS shapes are planning values from the SAS documentation, verified at
-    acceptance (AAP 0.2.5).
+    acceptance (AAP 0.2.5); the ``glm_nobs`` columns are those observed on a SAS session.
     """
 
     name: str
@@ -969,7 +969,14 @@ def _reference_tables() -> Mapping[str, ReferenceTable]:
         ReferenceTable(
             "glm_nobs",
             ("PARAMCD", "ATPTN", "Label"),
-            _columns("PARAMCD ATPTN Label N WPCT_WHERE WPCT_CLASS WPCT_MODEL", "ATPTN N"),
+            # The NObs columns from Label to DependentVariables are the table PROC GLM writes as
+            # observed on SAS 9.4M9 (9.04.01M9P060525) with SAS/STAT 15.4; the planning values
+            # from the procedure documentation lacked all but Label and N.
+            _columns(
+                "PARAMCD ATPTN Label N NObsUsed NObsRead SumFreqsUsed SumFreqsRead Label1 nvalue1 "
+                "DependentVariables WPCT_WHERE WPCT_CLASS WPCT_MODEL",
+                "ATPTN N NObsUsed NObsRead SumFreqsUsed SumFreqsRead nvalue1",
+            ),
             _STRATUM,
             2,
             None,
@@ -3873,10 +3880,17 @@ _RESERVED_NOTE = re.compile(r"\b(?:WORK\._WPCT_\w*|WPCTCAP\.\w+)", re.IGNORECASE
 _CONTROL_FINISHED = "NOTE: (WPCT ODA) Control finished with SYSCC=0."
 _CONTROL_HALTED = re.compile(r"^ERROR: \(WPCT ODA\) Control halted")
 _ATTEMPT_MASK = "<ATTEMPT>"
+#: A page-header date-time stamp, in either of two forms. The first is the traditional
+#: ``HH:MM Weekday, Month D, YYYY``. The second, ``Weekday, Month DD, YYYY HH:MM:SS AM`` with the
+#: day right-aligned in two characters, is the page header observed on SAS 9.4M9
+#: (9.04.01M9P060525) on SAS OnDemand.
 _DATE_TIME = re.compile(
     r"\b\d{1,2}:\d{2} (?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), "
     r"(?:January|February|March|April|May|June|July|August|September|October|November|December) "
     r"\d{1,2}, \d{4}\b"
+    r"|\b(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), "
+    r"(?:January|February|March|April|May|June|July|August|September|October|November|December)"
+    r" +\d{1,2}, \d{4} \d{2}:\d{2}:\d{2} [AP]M\b"
 )
 
 
