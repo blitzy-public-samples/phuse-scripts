@@ -51,6 +51,7 @@ import argparse
 import contextlib
 import csv
 import dataclasses
+import datetime
 import difflib
 import errno
 import hashlib
@@ -71,7 +72,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal, NamedTuple, NoReturn
 
 import numpy as np
 import pandas as pd
@@ -101,6 +102,7 @@ __all__ = [
     "FAIL_LOGIC",
     "FAIL_NUMERIC",
     "FINITE_PATTERNS",
+    "LAUNCHER_CSV_COLUMNS",
     "LAUNCHER_MACROS",
     "LOADER_CSV_NAMES",
     "PROGRAM",
@@ -112,6 +114,7 @@ __all__ = [
     "RESIDUE_PASS",
     "RESIDUE_THRESHOLD_ULPS",
     "STAGES",
+    "STAGE_MODULES",
     "STRATA",
     "TRIAGE_FINDINGS_COLUMNS",
     "Admission",
@@ -119,14 +122,17 @@ __all__ = [
     "BridgeResult",
     "Cardinality",
     "ColumnSpec",
+    "CompletionRecord",
     "CoverageEntry",
     "Criterion",
     "DecoderTable",
     "DifferingCell",
     "EvidenceBinding",
+    "GitRun",
     "HexTable",
     "NativeColumn",
     "NativeTable",
+    "ProtectedValues",
     "PythonOutcome",
     "PythonRunFailure",
     "QualificationResult",
@@ -139,22 +145,28 @@ __all__ = [
     "WarningClasses",
     "admit_references",
     "baseline_agreement",
+    "bind_instrumentation_diff",
     "blob_sha256",
     "build_decoder_table",
     "check_csv_bytes",
     "check_staged_diff",
+    "check_table_csv",
     "classify",
     "classify_warnings",
+    "completion_record",
     "completion_status",
     "compute_bridge",
     "consistent_substitution",
     "control_accepted",
     "control_agreement",
+    "control_completion",
     "create_exclusive",
     "differing_cells",
+    "environment_agreement",
     "error_lines",
     "float_bits",
     "glm_input_consistency",
+    "holds_protected_value",
     "is_ancestor",
     "is_tracked",
     "launcher_settings_diff",
@@ -167,10 +179,14 @@ __all__ = [
     "pinned_cardinality",
     "program_records",
     "program_region",
+    "protected_value_forms",
+    "raw_copy_path",
     "read_contained",
     "read_run_record",
     "recompute_6a",
     "redact",
+    "resolve_head",
+    "revision_diff",
     "row_count_warnings",
     "run_python",
     "run_qualification",
@@ -259,6 +275,19 @@ def _reason(row: str, text: str) -> Reason:
 
 def _warning(text: str) -> Reason:
     return Reason("warning", text, None)
+
+
+def _count(number: int, singular: str, plural: str | None = None) -> str:
+    """``number`` followed by the phrase that agrees with it: ``1 cell``, ``0 cells``, ``2 cells``.
+
+    ``singular`` is the phrase after a count of one, a following verb included where it agrees
+    with the count (``_count(n, "cell differs", "cells differ")``); ``plural``, the phrase after
+    any other count, defaults to ``singular`` with ``s`` appended. Every count phrase of a reason,
+    a warning, a printed line or the report, and of the capture driver's text, is built here.
+    """
+    if number == 1:
+        return f"{number} {singular}"
+    return f"{number} {singular + 's' if plural is None else plural}"
 
 
 def _rows_of(reasons: Iterable[Reason]) -> set[str]:
@@ -405,8 +434,10 @@ class QuantityResult:
     """The exactness statistics of one coverage-map entry (AAP 0.6.2).
 
     ``bit_identical`` over ``finite_matched`` is the share of matched finite numeric cells whose
-    patterns are equal. ``max_ulp``, ``max_abs`` and ``max_rel`` are ``None`` when undefined, and
-    always for the discrete entries #1, #3, #4 and #13, which report counts only.
+    patterns are equal; it is undefined when ``finite_matched`` is 0. ``max_ulp``, ``max_abs`` and
+    ``max_rel`` are ``None`` when undefined, and always for the discrete entries #1, #3, #4 and
+    #13, which report counts only. ``max_abs`` and ``max_rel`` are the exact differences rounded
+    once to float64, and undefined once a cell's difference lies beyond the float64 range.
     ``first_key_value`` and ``first_differing_value`` are ``(key text, decoded SAS value, HEX16)``
     at the first key in key order and at the first differing key, for aggregate entries only.
     """
@@ -547,6 +578,21 @@ class WarningClasses:
 
 
 @dataclass(frozen=True)
+class CompletionRecord:
+    """What a session log's completion records establish (AAP 0.5.6 Completion), parsed once.
+
+    ``problems`` are the completion condition's reasons, none when it holds. ``syscc`` is the SYSCC
+    the records establish: a failure record's when one stands, so a log that also holds a success
+    record never yields 0; otherwise the one success record's; ``None`` when no record states one.
+    The acceptance check, the attempt record and the manifest's ``log.syscc`` all read this one
+    result, so they cannot disagree.
+    """
+
+    syscc: int | None
+    problems: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class SubjectEvidence:
     """What the report may say about the external ``css_anadata``: role, digest and counts only."""
 
@@ -562,12 +608,14 @@ class QualificationResult:
     """The outcome of one qualification: one verdict and everything the outputs render.
 
     ``row`` is the failure-table row that decided the verdict. ``references_label`` is the
-    ``--references`` path as given, or ``"none admitted"``. ``release`` is
-    ``(sysvlong, sas_stat_release)`` when the manifest was valid. ``tolerance_result`` is the
+    ``--references`` path as given, ``"none admitted"``, or a note that the path is not shown
+    because it holds a secret or a subject value. ``release`` is the manifest's
+    ``(sysvlong, sas_stat_release)`` when the manifest was valid and the bound program log's
+    environment record corroborates both, otherwise ``None``. ``tolerance_result`` is the
     07.02 PASS, FAIL and NOT COMPARED counts, when the caller supplies them; it never changes the
     verdict. ``loader_csvs`` holds the verified bytes of the two loader CSVs of admitted references.
     ``run_record_problem`` says why the run record holds a subject value of the admitted store;
-    ``--report`` then exits 2 without writing.
+    ``main`` then exits 2 before it prints, writes ``--json`` or writes the report.
     """
 
     verdict: str
@@ -587,6 +635,9 @@ class QualificationResult:
     subject_evidence: SubjectEvidence | None = None
     warnings_expected: tuple[str, ...] = ()
     warnings_unexpected: tuple[str, ...] = ()
+    #: Whether the capture's session, program and HEX16 logs were read and their warnings
+    #: classified; when false the two warning groups were not evaluated, rather than empty.
+    warnings_classified: bool = False
     findings: tuple[TriageFinding, ...] = ()
     capture_revision: str | None = None
     python_failure: PythonRunFailure | None = None
@@ -594,6 +645,9 @@ class QualificationResult:
     loader_csvs: Mapping[str, bytes] | None = field(
         default=None, repr=False, compare=False, hash=False
     )
+    #: The secret values and the admitted store's subject values, in every byte form, that no
+    #: path or label an output shows may hold (:meth:`ProtectedValues.held_by`).
+    protected: ProtectedValues | None = field(default=None, repr=False, compare=False, hash=False)
 
     @property
     def admitted(self) -> bool:
@@ -630,7 +684,9 @@ class CoverageEntry:
     character; ``quantity_id`` is the ASCII slug ``triage_findings.csv`` uses. ``fields`` are the
     Python columns compared and ``sas_fields`` their SAS counterparts. ``table`` is the Python
     frame, ``key`` its matching key. ``discrete`` entries report counts only; ``subject`` entries
-    have their SAS values only in the external store.
+    have their SAS values only in the external store. ``discrete_fields`` pairs each Python column
+    compared exactly beside ``fields`` with its SAS source; those comparisons are required like
+    ``fields`` but stay outside the entry's cell counts.
     """
 
     number: int
@@ -646,6 +702,7 @@ class CoverageEntry:
     sas_source: str
     strata_rows: str
     python_producer: str
+    discrete_fields: tuple[tuple[str, str], ...] = ()
 
 
 def _coverage_map() -> tuple[CoverageEntry, ...]:
@@ -762,6 +819,7 @@ def _coverage_map() -> tuple[CoverageEntry, ...]:
         )
     )
     glm_fields = (*pe.glm_fields, *pe.p_value_fields)
+    sas_parameter = schemas.SAS_PARAMETER_ESTIMATE_COLUMNS[0]
     entries.append(
         CoverageEntry(
             len(entries) + 1,
@@ -777,6 +835,13 @@ def _coverage_map() -> tuple[CoverageEntry, ...]:
             "committed parameter_estimates HEX16",
             "5 rows per stratum, 10 rows; 40 value cells",
             "model.glm_solution [python/wpct/wpct/model.py:113]",
+            (
+                (
+                    sas_parameter.upper(),
+                    f"raw {sas_parameter} (native text, trailing blanks removed)",
+                ),
+                ("ALIASED", "the established SAS aliasing (glm_replica_estimates, glm_invxpx)"),
+            ),
         )
     )
     if [entry.number for entry in entries] != list(range(1, 15)):
@@ -820,8 +885,11 @@ class ReferenceTable:
     :data:`_PINNED_CHECKPOINTS` name) or from the planning value ``rows_per_stratum``; a table
     without ``stratum_columns`` holds ``total_rows`` rows. ``extra_numeric`` tables (``XPX``,
     ``InvXPX``) add one numeric column per design column and the response, as many as their rows
-    per stratum. The ODS shapes are planning values from the SAS documentation, verified at
-    acceptance (AAP 0.2.5); the ``glm_nobs`` columns are those observed on a SAS session.
+    per stratum; each stratum's rows and those columns must bind one-to-one, by label, to the
+    stratum's ParameterEstimates parameters and the program's response variable, once each
+    (:func:`_bind_matrix`). The ODS shapes are planning values from the SAS documentation,
+    verified at acceptance (AAP 0.2.5); the ``glm_nobs`` and ``glm_classlevels`` columns and types
+    are those observed on SAS 9.04.01M9P060525 with SAS/STAT 15.4.
     """
 
     name: str
@@ -880,9 +948,45 @@ def _spec_columns(spec: schemas.ExportSpec, extra: str = "", extra_numeric: str 
     return columns + _columns(extra, extra_numeric)
 
 
-_PE_SAS_COLUMNS = "PARAMCD ATPTN Dependent Parameter Estimate Biased StdErr tValue Probt"
-_PE_SAS_NUMERIC = "ATPTN Estimate Biased StdErr tValue Probt"
+#: The columns of the ParameterEstimates loader export: its stratum columns, then the ODS columns
+#: ``Parameter Estimate StdErr tValue Probt`` it shares with ``wpct.schemas``.
+_PE_EXPORT_COLUMNS: tuple[str, ...] = (
+    *schemas.SAS_EXPORT_STRATUM_COLUMNS[str(_SPEC_PE.sas_export_file)],
+    *schemas.SAS_PARAMETER_ESTIMATE_COLUMNS,
+)
+_PE_ESTIMATE_END = _PE_EXPORT_COLUMNS.index("Estimate") + 1
+_PE_PARAMETER_AT = _PE_EXPORT_COLUMNS.index("Parameter")
+#: The captured SAS ParameterEstimates table: the loader export's columns with the SAS-only ODS
+#: columns ``Dependent`` before ``Parameter`` and ``Biased`` after ``Estimate``.
+_PE_SAS_COLUMNS = " ".join(
+    (
+        *_PE_EXPORT_COLUMNS[:_PE_PARAMETER_AT],
+        "Dependent",
+        *_PE_EXPORT_COLUMNS[_PE_PARAMETER_AT:_PE_ESTIMATE_END],
+        "Biased",
+        *_PE_EXPORT_COLUMNS[_PE_ESTIMATE_END:],
+    )
+)
+#: Its numeric columns: those the Python export types as numbers, and the SAS-only ``Biased``.
+_PE_SAS_NUMERIC = " ".join(
+    name
+    for name in _PE_SAS_COLUMNS.split()
+    if name == "Biased" or _SPEC_PE.column_types.get(name.upper()) in _NUMERIC_CODES
+)
 _STRATUM = ("PARAMCD", "ATPTN")
+
+#: The columns each launcher export writes, in its ``%wpct_export_csv`` ``vars=`` order
+#: [python/wpct/reference/sas_capture/WPCT-F.07.02_capture.sas:415-424]: the export spec's
+#: columns, and for ParameterEstimates the loader export's, whose ``Parameter`` the loader splits
+#: into ``EFFECT`` and ``LEVEL``. Every other table CSV, written by the HEX16 job, holds the columns
+#: of its native table in storage order.
+LAUNCHER_CSV_COLUMNS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "css_anadata": _SPEC_ANADATA.columns,
+        "css_stats": _SPEC_STATS.columns,
+        "parameter_estimates": _PE_EXPORT_COLUMNS,
+    }
+)
 
 
 def _reference_tables() -> Mapping[str, ReferenceTable]:
@@ -960,6 +1064,10 @@ def _reference_tables() -> Mapping[str, ReferenceTable]:
         ReferenceTable(
             "glm_classlevels",
             ("PARAMCD", "ATPTN", "Class"),
+            # The ODS ClassLevels table (Class char, Levels num, Values char), as PROC GLM wrote it
+            # on SAS 9.04.01M9P060525 with SAS/STAT 15.4 for the program's fit (WHERE, numeric
+            # CLASS with REF=, ODS SELECT ParameterEstimates); extension (c) adds PARAMCD and ATPTN
+            # first.
             _columns("PARAMCD ATPTN Class Levels Values", "ATPTN Levels"),
             _STRATUM,
             1,
@@ -969,12 +1077,14 @@ def _reference_tables() -> Mapping[str, ReferenceTable]:
         ReferenceTable(
             "glm_nobs",
             ("PARAMCD", "ATPTN", "Label"),
-            # The NObs columns from Label to DependentVariables are the table PROC GLM writes as
-            # observed on SAS 9.4M9 (9.04.01M9P060525) with SAS/STAT 15.4; the planning values
-            # from the procedure documentation lacked all but Label and N.
+            # The ODS NObs table (Label char, N NObsUsed NObsRead SumFreqsUsed SumFreqsRead num,
+            # Label1 char, nvalue1 num, DependentVariables char), as PROC GLM wrote it on SAS
+            # 9.04.01M9P060525 with SAS/STAT 15.4 for the same fit; the planning values from the
+            # procedure documentation lacked all but Label and N. Extension (c) adds PARAMCD, ATPTN
+            # and the recorded WHERE, CLASS and MODEL texts first, in this storage order.
             _columns(
-                "PARAMCD ATPTN Label N NObsUsed NObsRead SumFreqsUsed SumFreqsRead Label1 nvalue1 "
-                "DependentVariables WPCT_WHERE WPCT_CLASS WPCT_MODEL",
+                "PARAMCD ATPTN WPCT_WHERE WPCT_CLASS WPCT_MODEL Label N NObsUsed NObsRead "
+                "SumFreqsUsed SumFreqsRead Label1 nvalue1 DependentVariables",
                 "ATPTN N NObsUsed NObsRead SumFreqsUsed SumFreqsRead nvalue1",
             ),
             _STRATUM,
@@ -1044,21 +1154,9 @@ def _reference_tables() -> Mapping[str, ReferenceTable]:
 #: ``glm_input_<PARAMCD>_<ATPTN>``.
 REFERENCE_TABLES: Mapping[str, ReferenceTable] = _reference_tables()
 
-#: The 12 aggregate tables committed in native, CSV and HEX16 form.
-_COMMITTED_TABLES = (
-    "css_stats",
-    "parameter_estimates",
-    "summary_sums",
-    "glm_overallanova",
-    "glm_fitstatistics",
-    "glm_modelanova",
-    "glm_classlevels",
-    "glm_nobs",
-    "glm_replica_estimates",
-    "glm_xpx",
-    "glm_invxpx",
-    "decoder_check",
-)
+#: The 12 aggregate tables committed in native, CSV and HEX16 form: the committed
+#: :data:`REFERENCE_TABLES`, in their order.
+_COMMITTED_TABLES = tuple(name for name, table in REFERENCE_TABLES.items() if table.committed)
 _TABLE_FORMATS = ("sas7bdat", "csv", "hex16")
 _FORMATS = ("sas7bdat", "csv", "hex16", "text", "json")
 _RUNS = ("final", "control", "baseline")
@@ -1075,7 +1173,7 @@ class EvidenceBinding(NamedTuple):
     ``condition`` is ``"always"``, ``"evidence"`` (required, both together, when the manifest
     has an ``evidence`` entry) or ``"baseline"`` (all or none: required when any baseline row is
     bound or the validated run record's gate decided ``capture``). A committed ``text`` binding
-    also needs its raw copy at ``<external>/raw/<basename>``.
+    also needs its raw copy at ``<external>/`` :func:`raw_copy_path` of its indexed path.
     """
 
     run: str
@@ -1090,6 +1188,16 @@ class EvidenceBinding(NamedTuple):
     def identity(self) -> tuple[str, str, str, str, str]:
         """The uniqueness key of an index row: ``(run, role, table, format, stratum)``."""
         return (self.run, self.role, self.table, self.format, self.stratum)
+
+
+def raw_copy_path(path: str) -> str:
+    """Where the external store keeps the raw copy of the committed text at golden ``path``.
+
+    The whole golden-relative path is kept below ``raw/`` (``raw/logs/<name>``), so two committed
+    texts that share a file name in different folders never share a raw copy. The driver writes
+    the raw copies there and admission reads them there (AAP 0.5.8).
+    """
+    return f"raw/{path}"
 
 
 def _required_evidence() -> tuple[EvidenceBinding, ...]:
@@ -1187,6 +1295,24 @@ TRIAGE_FINDINGS_COLUMNS = (
     "cells",
     "detail",
 )
+#: The manifest ``keys`` of each committed CSV that is no SAS table: ``role run table stratum
+#: column`` and ``quantity_id paramcd atptn stage outcome``. A table file's keys are its
+#: :data:`REFERENCE_TABLES` key, the evidence index's ``_INDEX_KEYS``.
+_CSV_FILE_KEYS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "external_columns": EXTERNAL_COLUMNS_COLUMNS[:5],
+        "triage_findings": TRIAGE_FINDINGS_COLUMNS[:5],
+    }
+)
+
+
+def _manifest_keys(role: str) -> tuple[str, ...] | None:
+    """The ``keys`` a committed manifest entry bound to ``role`` must declare, exactly: its table's
+    file key, or the key of a committed CSV that is no SAS table; ``None`` for any other role."""
+    table = REFERENCE_TABLES.get(role)
+    return table.key if table is not None else _CSV_FILE_KEYS.get(role)
+
+
 _OUTCOMES = ("logic", "residue", "numeric", "gap", "none")
 
 #: The keys of one ``recomputation_evidence.json`` record, held once. ``key`` maps the entry's key
@@ -1203,6 +1329,8 @@ EVIDENCE_RECORD_KEYS = (
     "recomputed_from_sas_values_bit_identical",
 )
 _METHODS = ("recompute_6a", "walk_6b")
+#: The ``--evidence`` default below ``--references`` (AAP 0.6.4).
+_DEFAULT_EVIDENCE_NAME = "recomputation_evidence.json"
 
 #: The seven stages of the 6b walk (AAP 0.6.5).
 STAGES: Mapping[int, str] = MappingProxyType(
@@ -1214,6 +1342,25 @@ STAGES: Mapping[int, str] = MappingProxyType(
         5: "GLM input data, design matrix, CLASS level order and aliasing",
         6: "parameter estimates, SE and t",
         7: "merged p-values",
+    }
+)
+
+#: The modules a fix of each 6b stage may touch (AAP 0.6.5, 0.9.1 Group 4): the six remediation
+#: modules, each under every stage it implements, so stage 1 and stage 7 share the program driver
+#: and the two model stages share ``model.py``. A logic finding names its stage's modules.
+STAGE_MODULES: Mapping[int, tuple[str, ...]] = MappingProxyType(
+    {
+        1: (
+            "python/wpct/wpct/selection.py",
+            "python/wpct/wpct/programs/wpct_f_07_02.py",
+            "python/wpct/wpct/xpt_reader.py",
+        ),
+        2: ("python/wpct/wpct/selection.py", "python/wpct/wpct/sas_semantics.py"),
+        3: ("python/wpct/wpct/summary.py", "python/wpct/wpct/sas_semantics.py"),
+        4: ("python/wpct/wpct/summary.py",),
+        5: ("python/wpct/wpct/model.py",),
+        6: ("python/wpct/wpct/model.py",),
+        7: ("python/wpct/wpct/programs/wpct_f_07_02.py",),
     }
 )
 
@@ -1247,6 +1394,10 @@ QUANTITY_CLASSES: Mapping[str, str] = MappingProxyType(
         ),
     }
 )
+
+#: The fix cap of AAP 0.6.5 6c: at most three fix attempts per quantity class, so the
+#: ``attempts`` of a ``triage_findings.csv`` row, its quantity class's count, never exceeds it.
+_FIX_ATTEMPT_CAP = 3
 
 #: The stage whose arithmetic produces each numeric field: the last stage the 6b walk checks.
 _FIELD_STAGE: Mapping[str, int] = MappingProxyType(
@@ -1386,16 +1537,37 @@ def read_contained(root: str | os.PathLike[str], relative: str | os.PathLike[str
     shown = "/".join(parts)
     directory = _open_directories((*_absolute_parts(root), *parts[:-1]), shown)
     try:
-        try:
-            descriptor = os.open(parts[-1], _READ_FLAGS, dir_fd=directory)
-        except FileNotFoundError:
-            raise FileNotFoundError(errno.ENOENT, "not found", shown) from None
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENXIO, errno.EISDIR):
-                raise InputDataError(f"{shown}: is a link or not a regular file") from exc
-            raise
+        return read_contained_at(directory, parts[-1], shown=shown)
     finally:
         os.close(directory)
+
+
+def read_contained_at(directory: int, name: str, *, shown: str | None = None) -> bytes:
+    """Read the regular file ``name`` of the open directory ``directory`` without following a link.
+
+    The file half of :func:`read_contained`, shared with callers that hold the directory open
+    already (the ODA driver's attempt directories): ``name`` is one plain path component, opened
+    relative to ``directory`` with ``O_NOFOLLOW``, and the file must be a regular file with one
+    hard link. ``directory`` stays open and belongs to the caller. Messages name ``shown`` when it
+    is given, else ``name``.
+
+    Raises:
+        FileNotFoundError: The file does not exist.
+        InputDataError: ``name`` is not one plain path component, or the file is a link, a
+            special file or a file with more than one hard link.
+        OSError: Any other failure to open or read.
+    """
+    if len(_relative_parts(name)) != 1:
+        raise InputDataError("a contained file name must be one path component")
+    shown = name if shown is None else shown
+    try:
+        descriptor = os.open(name, _READ_FLAGS, dir_fd=directory)
+    except FileNotFoundError:
+        raise FileNotFoundError(errno.ENOENT, "not found", shown) from None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENXIO, errno.EISDIR):
+            raise InputDataError(f"{shown}: is a link or not a regular file") from exc
+        raise
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
@@ -1456,71 +1628,322 @@ def _is_directory(path: str | os.PathLike[str]) -> bool:
     return True
 
 
-def create_exclusive(path: str | os.PathLike[str], data: bytes) -> None:
-    """Create the file ``path`` holding ``data``; an existing name is refused, never replaced.
+def _exclusive_parent(path: str | os.PathLike[str]) -> tuple[int, str]:
+    """Open the directory that is to hold the new file ``path``; return its descriptor, which
+    belongs to the caller, and the file's name.
 
-    The parent is opened one component at a time from ``/`` with ``O_DIRECTORY|O_NOFOLLOW``,
-    refusing ``..`` and links, and the file is created there with
-    ``O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW``, mode 0644.
+    A relative path is taken against the working directory. ``/`` and then each directory
+    component is opened with ``O_DIRECTORY|O_NOFOLLOW`` relative to the previous descriptor: an
+    empty or ``.`` component names the directory already open and is skipped, while ``..`` and
+    links are refused. A path ending in ``/`` or ``/.`` names a directory, not a file.
 
     Raises:
-        OutputPathError: The path steps through ``..`` or a link, its parent is missing or not a
-            directory, or the file already exists.
-        OSError: Any other failure to create or write.
+        OutputPathError: The path steps through ``..`` or a link, names a directory, or its parent
+            is missing or not a directory.
+        OSError: Any other failure to open a directory.
     """
     text = os.fspath(path)
     absolute = text if os.path.isabs(text) else os.path.join(os.getcwd(), text)
-    components = [part for part in absolute.split("/") if part]
-    if not components or any(part in (".", "..") for part in components):
-        raise OutputPathError(path, os.path.abspath(text), "the path steps through '.' or '..'")
+    *directories, name = absolute.split("/")
+    if ".." in (*directories, name):
+        raise OutputPathError(path, os.path.abspath(text), "the path steps through '..'")
+    if name in ("", "."):
+        raise OutputPathError(path, os.path.abspath(text), "the path names a directory, not a file")
     try:
-        parent = _open_directories(components[:-1], "the destination's directory")
+        parent = _open_directories(
+            [part for part in directories if part not in ("", ".")], "the destination's directory"
+        )
     except (FileNotFoundError, InputDataError) as exc:
         raise OutputPathError(
             path, os.path.abspath(text), f"the parent directory cannot be opened safely: {exc}"
         ) from exc
+    return parent, name
+
+
+def _vet_exclusive(path: str | os.PathLike[str]) -> None:
+    """Refuse now, before any work, a destination :func:`create_exclusive` would refuse.
+
+    The parent is opened through the same walk and the name must be absent. The exclusive create
+    still decides at write time, so an entry made in between is refused then.
+
+    Raises:
+        OutputPathError: As :func:`create_exclusive` for the walk, or the name exists, as a
+            directory, a link or any other entry.
+        OSError: The name cannot be inspected, for example because it is too long.
+    """
+    parent, name = _exclusive_parent(path)
     try:
-        try:
-            descriptor = os.open(components[-1], _CREATE_FLAGS, 0o644, dir_fd=parent)
-        except FileExistsError as exc:
-            raise OutputPathError(
-                path, os.path.abspath(text), "the file exists and is never replaced"
-            ) from exc
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.EMLINK):
-                raise OutputPathError(path, os.path.abspath(text), "the name is a link") from exc
-            raise
+        reason = _existing_refusal(parent, name)
     finally:
         os.close(parent)
-    with os.fdopen(descriptor, "wb") as handle:
+    if reason is not None:
+        raise OutputPathError(path, os.path.abspath(os.fspath(path)), reason)
+
+
+def _existing_refusal(parent: int, name: str) -> str | None:
+    """Why the entry ``name`` of the open directory ``parent`` refuses an exclusive create, or
+    None when the name is absent. The entry is inspected without following a link.
+
+    Raises:
+        OSError: The name cannot be inspected, for example because it is too long.
+    """
+    try:
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISDIR(info.st_mode):
+        return "the path names a directory, not a file"
+    if stat.S_ISLNK(info.st_mode):
+        return "the name is a link"
+    return "the file exists and is never replaced"
+
+
+def create_exclusive(path: str | os.PathLike[str], data: bytes) -> None:
+    """Create the file ``path`` holding ``data``; an existing name is refused, never replaced.
+
+    The parent is opened one component at a time from ``/`` with ``O_DIRECTORY|O_NOFOLLOW``,
+    skipping ``.`` and refusing ``..`` and links (:func:`_exclusive_parent`), and the file is
+    created there with ``O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW``, mode 0644.
+
+    Raises:
+        OutputPathError: The path steps through ``..`` or a link, names a directory, its parent is
+            missing or not a directory, or the file already exists.
+        OSError: Any other failure to create or write.
+    """
+    parent, name = _exclusive_parent(path)
+    try:
+        descriptor = _create_at(parent, name, path)
+    finally:
+        os.close(parent)
+    _write_new_file(descriptor, data)
+
+
+def _create_at(parent: int, name: str, path: str | os.PathLike[str]) -> int:
+    """Create the file ``name`` in the open directory ``parent`` with
+    ``O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW``, mode 0644, and return its raw descriptor, which belongs
+    to the caller. ``path`` is the destination as requested, for the messages.
+
+    Raises:
+        OutputPathError: The name exists or is a link.
+        OSError: Any other failure to create.
+    """
+    text = os.fspath(path)
+    try:
+        return os.open(name, _CREATE_FLAGS, 0o644, dir_fd=parent)
+    except FileExistsError as exc:
+        raise OutputPathError(
+            path, os.path.abspath(text), "the file exists and is never replaced"
+        ) from exc
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise OutputPathError(path, os.path.abspath(text), "the name is a link") from exc
+        raise
+
+
+def _create_exclusive_together(
+    directory: Path, files: Sequence[tuple[str, bytes]]
+) -> tuple[Path, ...]:
+    """Create each file ``name`` of ``files`` in ``directory`` holding its bytes: all or none.
+
+    ``directory`` is opened once through the walk of :func:`create_exclusive`, and every name is
+    vetted in it, as :func:`_vet_exclusive` vets one, before the first file is created there. When
+    a create or a write still fails, each file this call created is removed again through the same
+    directory descriptor, and only while its name still holds the file that was created, so no
+    entry this call did not create is ever removed. Returns the paths, in the order of ``files``.
+
+    Raises:
+        OutputPathError: As :func:`create_exclusive`, for the first file refused; the message
+            names every file and says that none was left, or which could not be removed.
+        OSError: Any other failure to inspect, create or write, with its errno; the message names
+            every file in the same way.
+        ValueError: ``files`` is empty.
+    """
+    if not files:
+        raise ValueError("there is no file to create")
+    paths = tuple(directory / name for name, _ in files)
+    together = f"{' and '.join(name for name, _ in files)} are written together or not at all"
+    current = paths[0]
+    try:
+        parent, _ = _exclusive_parent(current)
+    except (OutputPathError, OSError) as exc:
+        raise _naming_together(exc, current, f"{together}, and none was written") from exc
+    try:
+        try:
+            for (name, _), current in zip(files, paths):
+                reason = _existing_refusal(parent, name)
+                if reason is not None:
+                    raise OutputPathError(current, os.path.abspath(current), reason)
+        except (OutputPathError, OSError) as exc:
+            raise _naming_together(exc, current, f"{together}, and none was written") from exc
+        created: list[tuple[str, tuple[int, int] | None]] = []
+        try:
+            for (name, data), current in zip(files, paths):
+                descriptor = _create_at(parent, name, current)
+                try:
+                    info = os.fstat(descriptor)
+                except BaseException:
+                    created.append((name, None))
+                    os.close(descriptor)
+                    raise
+                created.append((name, (info.st_dev, info.st_ino)))
+                _write_new_file(descriptor, data)
+        except BaseException as exc:
+            left = _remove_created(parent, created)
+            if not isinstance(exc, (OutputPathError, OSError)):
+                raise
+            outcome = f"{', '.join(left)} could not be removed" if left else "none was left"
+            raise _naming_together(exc, current, f"{together}, and {outcome}") from exc
+    finally:
+        os.close(parent)
+    return paths
+
+
+def _remove_created(
+    parent: int, created: Sequence[tuple[str, tuple[int, int] | None]]
+) -> list[str]:
+    """Remove, newest first, each file ``name`` this call created in the open directory ``parent``;
+    return the names left behind.
+
+    A name is removed only while it still holds the created file, the device and inode recorded at
+    creation seen without following a link; a name whose identity was never recorded, that now
+    holds another entry or that cannot be removed is left and returned. A name already gone is not.
+    """
+    left = []
+    for name, identity in reversed(created):
+        try:
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if identity is None or (info.st_dev, info.st_ino) != identity:
+                left.append(name)
+                continue
+            os.unlink(name, dir_fd=parent)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            left.append(name)
+    return left
+
+
+def _naming_together(
+    exc: OutputPathError | OSError, path: Path, tail: str
+) -> OutputPathError | OSError:
+    """``exc`` again, as the same kind of error with ``tail`` added to its message."""
+    if isinstance(exc, OutputPathError):
+        reason = f"{exc.reason}; {tail}" if exc.reason else tail
+        return OutputPathError(exc.target, exc.resolved, reason)
+    if exc.errno is None:
+        return OSError(f"{exc}; {tail}")
+    return OSError(exc.errno, f"{exc.strerror or exc} ({path}); {tail}")
+
+
+def _write_new_file(descriptor: int, data: bytes) -> None:
+    """Write ``data`` through the raw ``descriptor`` of a file just created, then close it.
+
+    The descriptor is closed even when it cannot be wrapped in a file object, so no raw descriptor
+    outlives the call.
+    """
+    try:
+        handle = os.fdopen(descriptor, "wb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with handle:
         handle.write(data)
+
+
+_SCRATCH_PREFIX = "wpct-qualify-"
+_SCRATCH_SYSTEM_DIRECTORIES = ("/tmp", "/var/tmp", "/usr/tmp")
+
+
+def _scratch_candidates() -> list[str]:
+    """Where :mod:`tempfile` looks for a temporary directory, in its order and without its write
+    probe: ``tempfile.tempdir`` alone when it is set, else ``$TMPDIR``, ``$TEMP``, ``$TMP``,
+    ``/tmp``, ``/var/tmp``, ``/usr/tmp`` and the working directory."""
+    if tempfile.tempdir is not None:
+        return [os.fspath(tempfile.tempdir)]
+    candidates = [os.environ[name] for name in ("TMPDIR", "TEMP", "TMP") if os.environ.get(name)]
+    candidates.extend(_SCRATCH_SYSTEM_DIRECTORIES)
+    try:
+        candidates.append(os.getcwd())
+    except OSError:
+        candidates.append(os.curdir)
+    return candidates
 
 
 class _PrivateCopies:
     """One private directory (mode 0700) of verified bytes for parsers that take a path.
 
-    Each copy is created exclusively with mode 0600 below an ``area`` subdirectory, keeping its
-    relative path. ``_private_copies`` removes the directory when its context ends.
+    The directory is made in the first of :func:`_scratch_candidates` that exists and can hold
+    it, as :mod:`tempfile` would choose, but each existing candidate is first checked, links
+    resolved, to lie outside every ``protected`` directory (the checkout and the reference
+    stores), so no copy and no probe is ever written inside one (AAP 0.6.4, 0.8.3). Each copy is
+    created exclusively with mode 0600 below an ``area`` subdirectory, keeping its relative path.
+    ``_private_copies`` removes the directory when its context ends.
+
+    Raises:
+        OutputPathError: The first existing candidate lies inside a protected directory.
+        OSError: No candidate can hold a new private directory.
     """
 
-    def __init__(self) -> None:
-        self.root = Path(tempfile.mkdtemp(prefix="wpct-qualify-"))
+    def __init__(self, protected: Iterable[str | os.PathLike[str] | None]) -> None:
+        roots = [Path(os.path.realpath(root)) for root in protected if root is not None]
+        failure: OSError | None = None
+        for candidate in _scratch_candidates():
+            if not os.path.isdir(candidate):
+                continue
+            resolved = Path(os.path.realpath(candidate))
+            if any(resolved == root or resolved.is_relative_to(root) for root in roots):
+                raise OutputPathError(
+                    candidate,
+                    resolved,
+                    "the temporary directory for qualify's private copies lies inside the "
+                    "checkout, --references or --external-evidence",
+                )
+            try:
+                self.root = Path(tempfile.mkdtemp(prefix=_SCRATCH_PREFIX, dir=candidate))
+            except OSError as exc:
+                failure = exc
+                continue
+            self.closed = False
+            return
+        raise OSError(
+            "no temporary directory can hold qualify's private copies"
+            + ("" if failure is None else f" ({failure.strerror or type(failure).__name__})")
+        )
 
     def write(self, area: str, relative: str, data: bytes) -> Path:
         target = self.root.joinpath(area, *_relative_parts(relative))
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        descriptor = os.open(target, _CREATE_FLAGS, 0o600)
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(data)
+        _write_new_file(os.open(target, _CREATE_FLAGS, 0o600), data)
         return target
 
     def close(self) -> None:
-        shutil.rmtree(self.root, ignore_errors=True)
+        """Remove the directory and every copy in it; a second call does nothing.
+
+        Raises:
+            OSError: The removal failed and the directory is still present. The message names the
+                directory, which holds private copies of verified bytes and must be removed by
+                hand, and never a copy's contents.
+        """
+        if self.closed:
+            return
+        try:
+            shutil.rmtree(self.root)
+        except OSError as exc:
+            if os.path.lexists(self.root):
+                raise OSError(
+                    f"the private copies in {self.root} cannot be removed "
+                    f"({exc.strerror or type(exc).__name__}); remove that directory"
+                ) from exc
+        self.closed = True
 
 
 @contextlib.contextmanager
-def _private_copies() -> Iterator[_PrivateCopies]:
-    copies = _PrivateCopies()
+def _private_copies(
+    protected: Iterable[str | os.PathLike[str] | None],
+) -> Iterator[_PrivateCopies]:
+    """A :class:`_PrivateCopies` outside every ``protected`` directory, removed when the context
+    ends; a failed removal raises ``OSError``."""
+    copies = _PrivateCopies(protected)
     try:
         yield copies
     finally:
@@ -1542,16 +1965,55 @@ def _repo_root(repo_root: str | os.PathLike[str] | None) -> Path:
     return RepoPaths.checkout().repo_root if repo_root is None else Path(repo_root)
 
 
-def _git(
-    args: Sequence[str], repo_root: str | os.PathLike[str] | None
-) -> subprocess.CompletedProcess | None:
-    """Run one read-only git command as an argument list with a 10 s timeout; None on failure."""
+@dataclass(frozen=True)
+class GitRun:
+    """The outcome of one read-only git command (AAP 0.4.3).
+
+    ``status`` is ``"ok"`` when git exited 0 and ``"failed"`` when it exited with another status;
+    ``completed`` then holds the finished process. It is ``"unavailable"`` when git is not on
+    ``PATH`` or could not be started, and ``"timed out"`` when it did not finish within the git
+    timeout; ``completed`` is then None. A caller can so tell git's own answer, such as a missing
+    blob or a revision that is not an ancestor, from git giving no answer at all.
+    """
+
+    status: Literal["ok", "failed", "unavailable", "timed out"]
+    completed: subprocess.CompletedProcess | None = None
+    #: Why the command did not succeed, in words fit for a reason and naming no path: git's exit
+    #: status, or why git gave no answer. Empty when it succeeded.
+    cause: str = ""
+
+    @property
+    def answered(self) -> bool:
+        """Whether git ran to an exit status, so that its answer, success or not, stands."""
+        return self.completed is not None
+
+    @property
+    def ok(self) -> bool:
+        """Whether git exited 0."""
+        return self.status == "ok"
+
+    @property
+    def exit_status(self) -> int | None:
+        """Git's exit status, or None when it gave no answer."""
+        return None if self.completed is None else self.completed.returncode
+
+    @property
+    def stdout(self) -> bytes:
+        """Git's standard output; empty when it gave no answer."""
+        return b"" if self.completed is None else self.completed.stdout
+
+
+def _git_run(args: Sequence[str], repo_root: str | os.PathLike[str] | None) -> GitRun:
+    """Run one read-only git command as an argument list with a 10 s timeout; its outcome.
+
+    No shell is involved and stdin is closed. A git that runs past the timeout is killed.
+    """
     git = shutil.which("git")
     if git is None:
-        return None
+        return GitRun("unavailable", cause="git is not on PATH")
     root = str(_repo_root(repo_root).absolute())
     try:
-        return subprocess.run(
+        completed = subprocess.run(
             [git, "-C", root, *args],
             cwd=root,
             stdin=subprocess.DEVNULL,
@@ -1559,8 +2021,25 @@ def _git(
             check=False,
             timeout=_GIT_TIMEOUT_SECONDS,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except subprocess.TimeoutExpired:
+        return GitRun("timed out", cause=f"git did not finish within {_GIT_TIMEOUT_SECONDS} s")
+    except (OSError, subprocess.SubprocessError) as exc:
+        why = (exc.strerror if isinstance(exc, OSError) else None) or type(exc).__name__
+        return GitRun("unavailable", cause=f"git could not be started ({why})")
+    if completed.returncode != 0:
+        return GitRun("failed", completed, f"git exited with status {completed.returncode}")
+    return GitRun("ok", completed)
+
+
+def _git(
+    args: Sequence[str], repo_root: str | os.PathLike[str] | None
+) -> subprocess.CompletedProcess | None:
+    """Run one read-only git command as an argument list with a 10 s timeout; None on failure.
+
+    A failure is git giving no answer: it is not on ``PATH``, cannot be started or times out.
+    :func:`_git_run` says which; a non-zero exit is an answer and is returned.
+    """
+    return _git_run(args, repo_root).completed
 
 
 def _git_path(path: str | os.PathLike[str]) -> str:
@@ -1576,15 +2055,21 @@ def is_tracked(
     return completed is not None and completed.returncode == 0
 
 
+def _blob_run(
+    revision: str, path: str | os.PathLike[str], repo_root: str | os.PathLike[str] | None
+) -> GitRun | None:
+    """``git cat-file blob <revision>:<path>``; None, with no git started, for a ``revision``
+    that is not a revision name."""
+    if not isinstance(revision, str) or not _REVISION.fullmatch(revision):
+        return None
+    return _git_run(["cat-file", "blob", f"{revision}:{_git_path(path)}"], repo_root)
+
+
 def _blob_bytes(
     revision: str, path: str | os.PathLike[str], repo_root: str | os.PathLike[str] | None
 ) -> bytes | None:
-    if not isinstance(revision, str) or not _REVISION.fullmatch(revision):
-        return None
-    completed = _git(["cat-file", "blob", f"{revision}:{_git_path(path)}"], repo_root)
-    if completed is None or completed.returncode != 0:
-        return None
-    return completed.stdout
+    shown = _blob_run(revision, path, repo_root)
+    return shown.stdout if shown is not None and shown.ok else None
 
 
 def blob_sha256(
@@ -1606,13 +2091,20 @@ def working_sha256(
 
 
 def verify_tracked_at_head(
-    paths: Iterable[str | os.PathLike[str]], repo_root: str | os.PathLike[str] | None = None
+    paths: Iterable[str | os.PathLike[str]],
+    repo_root: str | os.PathLike[str] | None = None,
+    *,
+    head: str = "HEAD",
 ) -> tuple[Reason, ...]:
     """Bind each repository-relative file to ``HEAD`` (AAP 0.4.3).
 
     A file passes when it is tracked and the SHA-256 of its working-tree bytes equals that of
     ``git cat-file blob HEAD:<path>``. Every other file gives a reason: untracked, unreadable or
     modified. A clean status or the existence of a commit is never taken as this proof.
+
+    ``head`` is the commit ``HEAD`` was resolved to once (:func:`resolve_head`), so that every
+    file is bound to that one commit even if ``HEAD`` moves meanwhile; the default resolves the
+    symbolic ``HEAD`` for each file.
     """
     reasons = []
     for path in paths:
@@ -1621,7 +2113,7 @@ def verify_tracked_at_head(
             reasons.append(_reason("5", f"{shown} is not tracked by git"))
             continue
         working = working_sha256(shown, repo_root)
-        committed = blob_sha256("HEAD", shown, repo_root)
+        committed = blob_sha256(head, shown, repo_root)
         if working is None:
             reasons.append(_reason("5", f"{shown} cannot be read from the working tree"))
         elif committed is None:
@@ -1635,10 +2127,78 @@ def is_ancestor(
     ancestor: str, descendant: str, repo_root: str | os.PathLike[str] | None = None
 ) -> bool:
     """Whether ``git merge-base --is-ancestor <ancestor> <descendant>`` succeeds."""
+    ancestry = _ancestry_run(ancestor, descendant, repo_root)
+    return ancestry is not None and ancestry.ok
+
+
+def _ancestry_run(
+    ancestor: str, descendant: str, repo_root: str | os.PathLike[str] | None
+) -> GitRun | None:
+    """``git merge-base --is-ancestor <ancestor> <descendant>``; None, with no git started, when
+    either is not a revision name. Git exits 1 for "not an ancestor" and otherwise fails only
+    when it cannot compare the two."""
     if not all(isinstance(rev, str) and _REVISION.fullmatch(rev) for rev in (ancestor, descendant)):
-        return False
-    completed = _git(["merge-base", "--is-ancestor", ancestor, descendant], repo_root)
-    return completed is not None and completed.returncode == 0
+        return None
+    return _git_run(["merge-base", "--is-ancestor", ancestor, descendant], repo_root)
+
+
+def revision_diff(
+    old: str, new: str, path: str | os.PathLike[str], repo_root: str | os.PathLike[str] | None = None
+) -> GitRun | None:
+    """``git diff --no-color --no-ext-diff -U0 <old> <new> -- <path>``: the zero-context hunks of
+    the repository-relative ``path`` between two commits, such as the launcher instrumentation
+    diff compared with RUNBOOK section 11 (AAP 0.5.5).
+
+    Both revisions must be full object ids, otherwise None is returned and no git is started.
+    The driver commits this output and admission recomputes it byte for byte, possibly on another
+    machine and after the repository has grown, so every setting that could change the bytes is
+    fixed on the command line at git's defaults: colour, external diff drivers and text
+    conversion are off, the ``index`` line carries full object ids (an abbreviation lengthens as
+    the object count grows), the ``a/`` and ``b/`` prefixes, the Myers algorithm with the indent
+    heuristic, and no inter-hunk context.
+    """
+    if not all(isinstance(rev, str) and _OBJECT_ID.fullmatch(rev) for rev in (old, new)):
+        return None
+    return _git_run(
+        [
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--full-index",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--diff-algorithm=myers",
+            "--indent-heuristic",
+            "--inter-hunk-context=0",
+            "-U0",
+            old,
+            new,
+            "--",
+            _git_path(path),
+        ],
+        repo_root,
+    )
+
+
+def resolve_head(repo_root: str | os.PathLike[str] | None = None) -> tuple[str | None, str]:
+    """The full ``HEAD`` commit, resolved once by :func:`wpct.provenance.head_commit`.
+
+    Returns ``(commit, "")``, or ``(None, problem)`` when git cannot give it. The problem names
+    the cause for a reason or a refusal: git is not on ``PATH``, cannot be started or timed out,
+    it cannot resolve ``HEAD`` (its exit status), or it answered with no object id. The commit is
+    never taken from that second, diagnostic git command.
+    """
+    root = _repo_root(repo_root)
+    head = provenance.head_commit(root)
+    if head != provenance.UNAVAILABLE:
+        return head, ""
+    probe = _git_run(["rev-parse", "--verify", "--quiet", "HEAD"], root)
+    if not probe.answered:
+        return None, probe.cause
+    if not probe.ok:
+        return None, f"git cannot resolve HEAD ({probe.cause})"
+    return None, "git did not give HEAD as an object id"
 
 
 def show_head_report(repo_root: str | os.PathLike[str] | None = None) -> bytes | None:
@@ -1677,8 +2237,9 @@ _FINITE = "finite"
 def parse_hex16(text: str) -> int:
     """Decode one HEX16 cell: exactly 16 lowercase hex digits, most significant byte first.
 
-    The writer reads each value's stored bytes with ``put(x, RB8.)`` (and ``PEEKCLONG`` where
-    the session allows it), never through ``HEX16.``, which prints a marker for a missing value.
+    The writer reads each value's stored bytes with both ``put(x, RB8.)`` and
+    ``PEEKCLONG(ADDRLONG(x), 8)``, which must agree, never through ``HEX16.``, which prints a
+    marker for a missing value.
 
     Raises:
         ValueError: ``"not 16 hex digits"``; the cell is never echoed.
@@ -1751,7 +2312,8 @@ def build_decoder_table(
     if labels != set(DECODER_LABELS):
         problems.append(
             f"decoder check failed: the HEX16 file holds {len(labels & set(DECODER_LABELS))} of "
-            f"the {len(DECODER_LABELS)} labels and {len(labels - set(DECODER_LABELS))} others"
+            f"the {len(DECODER_LABELS)} labels and "
+            f"{_count(len(labels - set(DECODER_LABELS)), 'other')}"
         )
     for label, expected in FINITE_PATTERNS.items():
         if label in hex_rows and hex_rows[label] != expected:
@@ -1763,7 +2325,10 @@ def build_decoder_table(
         if not _non_finite(pattern) or pattern & _MANTISSA_MASK == 0
     ]
     if not_nan:
-        problems.append(f"decoder check failed: {len(not_nan)} missing codes are not NaN patterns")
+        not_nan_codes = _count(
+            len(not_nan), "missing code is not a NaN pattern", "missing codes are not NaN patterns"
+        )
+        problems.append(f"decoder check failed: {not_nan_codes}")
     if len(set(missing.values())) != len(missing):
         problems.append("decoder check failed: the missing codes do not give distinct patterns")
     if native is None:
@@ -1800,14 +2365,14 @@ def _native_decoder_problems(native: NativeTable) -> list[str]:
     ]
     if wrong_finite:
         problems.append(
-            f"decoder check failed: pyreadstat does not recover {len(wrong_finite)} finite values "
-            "bit for bit"
+            "decoder check failed: pyreadstat does not recover "
+            f"{_count(len(wrong_finite), 'finite value')} bit for bit"
         )
     wrong_codes = [label for label in _MISSING_CODES if markers[seen[label]] != label]
     if wrong_codes:
         problems.append(
-            f"decoder check failed: pyreadstat markers name {len(wrong_codes)} missing codes "
-            "otherwise"
+            "decoder check failed: pyreadstat markers name "
+            f"{_count(len(wrong_codes), 'missing code')} otherwise"
         )
     return problems
 
@@ -1849,7 +2414,7 @@ def _parse_csv(data: bytes) -> tuple[list[str], list[list[str]]]:
     for number, record in enumerate(records, start=1):
         if len(record) != len(header):
             raise ValueError(
-                f"data row {number} has {len(record)} fields, the header {len(header)}"
+                f"data row {number} has {_count(len(record), 'field')}, the header {len(header)}"
             )
     return header, records
 
@@ -1864,17 +2429,20 @@ def _csv_text(header: Sequence[str], rows: Iterable[Sequence[str]]) -> bytes:
 
 
 def check_csv_bytes(data: bytes, numeric_columns: Iterable[str] = ()) -> tuple[str, ...]:
-    """Check one committed CSV: ASCII only, and every numeric cell at most 16 significant digits.
+    """Check one committed CSV: ASCII only, and every numeric cell a number of at most 16
+    significant digits within double precision.
 
     ``numeric_columns`` names the numeric columns, matched ignoring case. Missing values (``.``,
-    ``._``, ``.A``-``.Z`` and empty) are not counted. Digits are counted in the mantissa, ignoring
-    the sign, leading zeros and the exponent. Each problem names the column and the number of
+    ``._``, ``.A``-``.Z`` and blank) are not counted, and blanks around a cell are ignored, as the
+    loader reads them. Digits are counted in the mantissa, ignoring the sign, leading zeros and
+    the exponent. A number the loader refuses, one that overflows double precision or a nonzero
+    one that underflows to zero, is out of range. Each problem names the column and the number of
     cells, never a value; an empty result means the file passes.
     """
     problems = []
     outside = sum(1 for byte in data if byte >= 0x80)
     if outside:
-        problems.append(f"{outside} bytes lie outside ASCII")
+        problems.append(_count(outside, "byte lies outside ASCII", "bytes lie outside ASCII"))
         return tuple(problems)
     try:
         header, records = _parse_csv(data)
@@ -1884,21 +2452,167 @@ def check_csv_bytes(data: bytes, numeric_columns: Iterable[str] = ()) -> tuple[s
     for position, name in enumerate(header):
         if name.upper() not in wanted:
             continue
-        too_long = invalid = 0
+        too_long = invalid = out_of_range = 0
         for record in records:
-            token = record[position].strip()
+            token = record[position].strip(" ")
             if not token or _CSV_MISSING.match(token):
                 continue
             match = _CSV_NUMBER.match(token)
             if match is None:
                 invalid += 1
-            elif len(re.sub(r"\D", "", match["mantissa"]).lstrip("0")) > _MAX_SIGNIFICANT_DIGITS:
+                continue
+            digits = re.sub(r"\D", "", match["mantissa"])
+            if len(digits.lstrip("0")) > _MAX_SIGNIFICANT_DIGITS:
                 too_long += 1
+            number = float(token)
+            if not math.isfinite(number) or (number == 0.0 and digits.strip("0")):
+                out_of_range += 1
         if too_long:
-            problems.append(f"column {name}: {too_long} cells have more than 16 significant digits")
+            digits_text = _count(
+                too_long,
+                "cell has more than 16 significant digits",
+                "cells have more than 16 significant digits",
+            )
+            problems.append(f"column {name}: {digits_text}")
         if invalid:
-            problems.append(f"column {name}: {invalid} cells are not numbers")
+            invalid_text = _count(invalid, "cell is not a number", "cells are not numbers")
+            problems.append(f"column {name}: {invalid_text}")
+        if out_of_range:
+            problems.append(f"column {name}: cells outside double precision: {out_of_range}")
     return tuple(problems)
+
+
+def check_table_csv(
+    data: bytes,
+    role: str,
+    *,
+    rows: int | None = None,
+    native_columns: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """Check one table CSV against the file ``%wpct_export_csv`` writes for it (AAP 0.4.4, 0.5.6).
+
+    ``role`` names its :data:`REFERENCE_TABLES` entry. The file must be ASCII and parse with one
+    header row, and that header must be exactly the columns the export writes, matched ignoring
+    case and in order, so an index column, named or unnamed, and a missing or renamed column fail:
+
+    - a launcher export holds its ``vars=`` columns, :data:`LAUNCHER_CSV_COLUMNS`;
+    - every other table, which the HEX16 job exports whole, holds the reference table's columns
+      plus, for ``XPX`` and ``InvXPX``, one dynamic column per design column and the response,
+      and, when ``native_columns`` is given, exactly the native table's columns in storage order.
+
+    Then every numeric cell passes :func:`check_csv_bytes`, every numeric key cell is an integer,
+    each key occurs once, every ParameterEstimates label splits into an effect and a level, and
+    the file holds ``rows`` data rows when that is given. These are the rules under which the
+    loader reads the CSV for the tolerance result; a CSV never supplies a bit (AAP 0.6.3). The
+    driver at acceptance and ``qualify`` on admission apply this one check. Problems name columns
+    and counts, never a value; an empty result means the file passes.
+    """
+    outside = sum(1 for byte in data if byte >= 0x80)
+    if outside:
+        return (_count(outside, "byte lies outside ASCII", "bytes lie outside ASCII"),)
+    try:
+        header, records = _parse_csv(data)
+    except ValueError as exc:
+        return (str(exc),)
+    spec = REFERENCE_TABLES[role]
+    problems = _csv_header_problems(spec, header, native_columns)
+    numeric = [
+        name
+        for name in header
+        if spec.column_type(name) == "num"
+        or (spec.extra_numeric and spec.column_type(name) is None)
+    ]
+    problems.extend(check_csv_bytes(data, numeric))
+    problems.extend(_csv_key_problems(spec, header, records))
+    if rows is not None and len(records) != rows:
+        problems.append(f"data rows: {len(records)}, not the {rows} expected")
+    return tuple(problems)
+
+
+def _csv_header_problems(
+    spec: ReferenceTable, header: Sequence[str], native_columns: Sequence[str] | None
+) -> list[str]:
+    """How a table CSV's header departs from the columns its export writes."""
+    names = [name.upper() for name in header]
+    launcher = LAUNCHER_CSV_COLUMNS.get(spec.name)
+    wanted = list(launcher) if launcher is not None else [column.name for column in spec.columns]
+    dynamic = int(spec.rows_per_stratum or 0) if launcher is None and spec.extra_numeric else 0
+    problems = []
+    missing = [name for name in wanted if name.upper() not in names]
+    if missing:
+        problems.append(f"the header lacks the export columns {' '.join(missing)}")
+    known = {name.upper() for name in wanted}
+    others = sum(1 for name in names if name not in known)
+    if others != dynamic:
+        problems.append(
+            f"header columns the export does not write: {others}"
+            if not dynamic
+            else f"dynamic header columns: {others}, not the {dynamic} design and response columns"
+        )
+    if problems:
+        return problems
+    if launcher is not None:
+        if names != [name.upper() for name in launcher]:
+            problems.append("the header holds the export columns in another order")
+    elif native_columns is not None and names != [str(name).upper() for name in native_columns]:
+        problems.append("the header is not the native table's columns in storage order")
+    return problems
+
+
+def _csv_integer(token: str) -> float | None:
+    """A CSV numeric key cell as its integer value, or ``None`` when it is no finite integer."""
+    if _CSV_NUMBER.match(token) is None:
+        return None
+    number = float(token)
+    if not math.isfinite(number) or not number.is_integer():
+        return None
+    return number
+
+
+def _csv_key_problems(
+    spec: ReferenceTable, header: Sequence[str], records: Sequence[Sequence[str]]
+) -> list[str]:
+    """Integer numeric keys, unique keys and splittable ParameterEstimates labels of a table CSV.
+
+    A key column the header lacks is reported by the header check, so the keys are then skipped.
+    Character keys are compared without trailing blanks, numeric keys by value.
+    """
+    names = [name.upper() for name in header]
+    if any(name.upper() not in names for name in spec.key):
+        return []
+    positions = [names.index(name.upper()) for name in spec.key]
+    kinds = [spec.column_type(name) or "char" for name in spec.key]
+    keys: list[tuple[str | float, ...]] = []
+    not_integer = 0
+    for record in records:
+        key: list[str | float] = []
+        for position, kind in zip(positions, kinds, strict=True):
+            text = record[position].rstrip(" ")
+            if kind == "char":
+                key.append(text)
+                continue
+            number = _csv_integer(text.strip(" "))
+            if number is None:
+                not_integer += 1
+            key.append(text if number is None else number)
+        keys.append(tuple(key))
+    problems = []
+    if not_integer:
+        problems.append(f"numeric key cells that are not integers: {not_integer}")
+    duplicated = sum(count - 1 for count in Counter(keys).values() if count > 1)
+    if duplicated:
+        problems.append(f"duplicated keys: {duplicated}")
+    if spec.parameter_key and "PARAMETER" in names:
+        position = names.index("PARAMETER")
+        unsplit = 0
+        for record in records:
+            try:
+                sas_reference.split_parameter(record[position].rstrip(" "))
+            except ValueError:
+                unsplit += 1
+        if unsplit:
+            problems.append(f"Parameter labels that name no effect and level: {unsplit}")
+    return problems
 
 
 @dataclass(frozen=True)
@@ -1951,11 +2665,16 @@ def parse_hex16_file(
                 bad[name] += 1
                 patterns[name].append(0)
     for name, count in bad.items():
-        problems.append(f"HEX16 column {name}: {count} values are not 16 hex digits")
+        values_text = _count(
+            count, "value is not 16 hex digits", "values are not 16 hex digits"
+        )
+        problems.append(f"HEX16 column {name}: {values_text}")
     keys = tuple(tuple(cell.rstrip(" ") for cell in record[:width]) for record in records)
     duplicated = sum(count - 1 for count in Counter(keys).values() if count > 1)
     if duplicated:
-        problems.append(f"HEX16 file: {duplicated} keys are duplicated")
+        problems.append(
+            f"HEX16 file: {_count(duplicated, 'key is duplicated', 'keys are duplicated')}"
+        )
     table = HexTable(
         tuple(header),
         tuple(header[:width]),
@@ -2065,25 +2784,177 @@ def redact(
     work_root: str | None = None,
     home: str | None = None,
 ) -> str:
-    """Apply the one redaction rule: each value given becomes its token.
+    """Apply the one redaction rule: each value given becomes its token where it stands whole.
 
     The ``SODA_USER`` value becomes ``<SODA_USER>``, the session's home ``<ODA_HOME>``, the local
-    work root ``<WORK_ROOT>`` and the local home ``<HOME>``. Longer values are replaced first, so
-    a work root below the home keeps its own token. Empty and missing values are skipped.
+    work root ``<WORK_ROOT>`` and the local home ``<HOME>``. The three directories are replaced at
+    path boundaries and the user value at word boundaries (:func:`_value_pattern`), so a home
+    ``/root`` leaves ``/root1`` and ``/tmp/root`` as they are. The text is read once, longer values
+    first at each position, so a work root below the home keeps its own token and no token
+    already written is read again. Empty and missing values are skipped, and so is a directory
+    that is ``/`` alone, which would name every absolute path.
     """
-    pairs = [
-        (value, token)
-        for value, token in zip((user, oda_home, work_root, home), REDACTION_TOKENS, strict=True)
-        if value
-    ]
-    for value, token in sorted(pairs, key=lambda pair: len(pair[0]), reverse=True):
-        text = text.replace(value, token)
-    return text
+    values = (
+        (user, REDACTION_TOKENS[0], False),
+        (oda_home, REDACTION_TOKENS[1], True),
+        (work_root, REDACTION_TOKENS[2], True),
+        (home, REDACTION_TOKENS[3], True),
+    )
+    kept = sorted(
+        (
+            (value, token, path)
+            for value, token, path in values
+            if value and (not path or value.strip("/"))
+        ),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+    if not kept:
+        return text
+    pattern = re.compile(
+        "|".join(
+            f"(?P<v{number}>{_value_pattern(value, path=path)})"
+            for number, (value, _token, path) in enumerate(kept)
+        )
+    )
+    tokens = {f"v{number}": token for number, (_value, token, _path) in enumerate(kept)}
+    return pattern.sub(lambda match: tokens[match.lastgroup or ""], text)
 
 
-def _environment_redact(text: str) -> str:
-    """Redact the ``SODA_USER`` value and the local home from a message of this run."""
+#: The neighbours that continue a path segment (a letter, digit, ``_``, ``-`` or ``.``) and a
+#: word (a letter or digit), as lookarounds: a redacted value counts only where none joins it.
+_PATH_BEFORE = r"(?<![\w.\-])"
+_PATH_AFTER = r"(?![\w\-])(?!\.[\w\-])"
+_WORD_BEFORE = r"(?<![^\W_])"
+_WORD_AFTER = r"(?![^\W_])"
+
+
+def _value_pattern(value: str, *, path: bool) -> str:
+    """The pattern of ``value`` where it stands whole in a text.
+
+    A ``path`` counts where no path-segment character precedes it and none follows its last
+    character when that is one; a ``.`` after it counts as continuing it only before another
+    segment character, so a sentence may end at the path. Any other value counts unless a letter
+    or digit joins it at an end that is itself a letter or digit, as :func:`_holds_token` reads a
+    protected value.
+    """
+    escaped = re.escape(value)
+    if path:
+        after = _PATH_AFTER if re.fullmatch(r"[\w.\-]", value[-1]) else ""
+        return f"{_PATH_BEFORE}{escaped}{after}"
+    before = _WORD_BEFORE if value[0].isalnum() else ""
+    after = _WORD_AFTER if value[-1].isalnum() else ""
+    return f"{before}{escaped}{after}"
+
+
+def _environment_redact(text: str, paths: RepoPaths | None = None) -> str:
+    """Redact a message of this run for any output.
+
+    A path below the checkout (``paths.repo_root``, as given and resolved) is printed relative to
+    it and the checkout itself as ``.``, so a message reads the same from every checkout of a
+    revision (AAP 0.4.5). The ``SODA_PASSWORD`` value, which must never occur, becomes
+    ``<SODA_PASSWORD>`` wherever it stands whole, as the driver masks it; the ``SODA_USER`` value
+    and the local home then take their tokens (:func:`redact`).
+    """
+    root = (RepoPaths.checkout() if paths is None else paths).repo_root
+    forms = {str(root)}
+    try:
+        forms.add(str(Path(root).resolve()))
+    except (OSError, RuntimeError):
+        pass
+    for form in sorted((form for form in forms if form.strip("/")), key=len, reverse=True):
+        text = re.sub(
+            rf"{_PATH_BEFORE}{re.escape(form)}(?:/(?=[\w.\-])|{_PATH_AFTER})",
+            lambda match: "" if match.group().endswith("/") else ".",
+            text,
+        )
+    password = os.environ.get("SODA_PASSWORD")
+    if password:
+        text = re.sub(_value_pattern(password, path=False), "<SODA_PASSWORD>", text)
     return redact(text, user=os.environ.get("SODA_USER"), home=os.path.expanduser("~"))
+
+
+def protected_value_forms(value: str) -> frozenset[bytes]:
+    """Every byte form ``value`` takes in a file, a record or an output, for the secret, identity
+    and subject scans of qualify and the ODA driver alike.
+
+    The forms are UTF-8 (the session's logs, listings and native files), Latin-1 where the value
+    has one (the CSVs), the ASCII escape of a JSON string (the records, the manifest and the
+    recomputation evidence are written with ``ensure_ascii``), and the UTF-8 JSON string of a
+    writer without ``ensure_ascii``, which escapes only ``"``, ``\\`` and control characters. A
+    value decoded from the environment with ``surrogateescape`` is also sought in the bytes it came
+    from; a form the value cannot take is not sought, and an empty value has none.
+    """
+    if not value:
+        return frozenset()
+    forms = {json.dumps(value, ensure_ascii=True)[1:-1].encode("ascii")}
+    unescaped = json.dumps(value, ensure_ascii=False)[1:-1]
+    for text, codec in ((value, "utf-8"), (value, "latin-1"), (unescaped, "utf-8")):
+        try:
+            forms.add(text.encode(codec, "surrogateescape"))
+        except UnicodeEncodeError:
+            pass
+    return frozenset(forms)
+
+
+@dataclass(frozen=True)
+class ProtectedValues:
+    """The secret and subject values no output may show, each in every byte form it can take
+    (:func:`protected_value_forms`); :meth:`held_by` is the one check every output boundary uses.
+
+    ``secret_forms`` holds the Latin-1 view of each form of a secret value (the ``SODA_USER`` and
+    ``SODA_PASSWORD`` values), ``subject_forms`` each form of a ``STUDYID`` or ``USUBJID`` value.
+    """
+
+    secret_forms: frozenset[str] = frozenset()
+    subject_forms: frozenset[bytes] = frozenset()
+
+    @classmethod
+    def of(cls, secrets: Iterable[str] = (), subjects: Iterable[str] = ()) -> ProtectedValues:
+        return cls(
+            frozenset(
+                form.decode("latin-1") for value in secrets for form in protected_value_forms(value)
+            ),
+            frozenset(form for value in subjects for form in protected_value_forms(value)),
+        )
+
+    def held_by(self, data: bytes | str) -> bool:
+        """Whether ``data`` holds a protected value in any of its forms.
+
+        Bytes are read as they are. A text is read as each byte form it can stand for: its UTF-8
+        bytes (a ``surrogateescape`` character as the byte it stands for, any other lone surrogate
+        as its three bytes), and its Latin-1 bytes where it has them, so the Latin-1 view of a
+        UTF-8 file is read as the file's own bytes. A subject form counts wherever it stands; a
+        secret form only where it stands as a whole token of the Latin-1 view
+        (:func:`_holds_token`), as secrets are matched everywhere else.
+        """
+        if isinstance(data, str):
+            try:
+                candidates = [data.encode("utf-8", "surrogateescape")]
+            except UnicodeEncodeError:
+                candidates = [data.encode("utf-8", "surrogatepass")]
+            try:
+                candidates.append(data.encode("latin-1"))
+            except UnicodeEncodeError:
+                pass
+        else:
+            candidates = [bytes(data)]
+        for candidate in candidates:
+            if any(form in candidate for form in self.subject_forms):
+                return True
+            if self.secret_forms:
+                view = candidate.decode("latin-1")
+                if any(_holds_token(view, form) for form in self.secret_forms):
+                    return True
+        return False
+
+
+def holds_protected_value(
+    data: bytes | str, *, secrets: Iterable[str] = (), subjects: Iterable[str] = ()
+) -> bool:
+    """Whether ``data`` holds a value of ``secrets`` or ``subjects`` in any byte form
+    (:meth:`ProtectedValues.held_by`)."""
+    return ProtectedValues.of(secrets, subjects).held_by(data)
 
 
 def consistent_substitution(committed: str, raw: str) -> bool:
@@ -2117,8 +2988,22 @@ _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 class _Hunk:
     old_start: int
     old_count: int
+    new_start: int
+    new_count: int
     removed: tuple[str, ...]
     added: tuple[str, ...]
+
+    @property
+    def header(self) -> str:
+        """The hunk's range line as a unified diff writes it, for example ``@@ -177 +177 @@``."""
+
+        def side(start: int, count: int) -> str:
+            return str(start) if count == 1 else f"{start},{count}"
+
+        return (
+            f"@@ -{side(self.old_start, self.old_count)} "
+            f"+{side(self.new_start, self.new_count)} @@"
+        )
 
 
 def unified_diff(old: str, new: str, old_name: str, new_name: str) -> str:
@@ -2158,10 +3043,11 @@ def _hunks(diff: str) -> tuple[list[_Hunk], list[str]]:
         if header:
             if current is not None:
                 hunks.append(_Hunk(**current))
-            old_count = 1 if header[2] is None else int(header[2])
             current = {
                 "old_start": int(header[1]),
-                "old_count": old_count,
+                "old_count": 1 if header[2] is None else int(header[2]),
+                "new_start": int(header[3]),
+                "new_count": 1 if header[4] is None else int(header[4]),
                 "removed": (),
                 "added": (),
             }
@@ -2181,85 +3067,205 @@ def _hunks(diff: str) -> tuple[list[_Hunk], list[str]]:
     if current is not None:
         hunks.append(_Hunk(**current))
     for hunk in hunks:
-        if len(hunk.removed) != hunk.old_count:
-            problems.append(f"the hunk at line {hunk.old_start} removes another number of lines")
+        if len(hunk.removed) != hunk.old_count or len(hunk.added) != hunk.new_count:
+            problems.append(
+                f"the hunk {hunk.header} removes or adds another number of lines than it states"
+            )
     return hunks, problems
 
 
-_LINE_85 = re.compile(r"^%util_access_test_data\(advs, local=\S+/repo/data/adam/cdisc/\) ;$")
+#: Lines 85 and 126 as the launcher's writer and the control copy replace them; the group is the
+#: attempt folder, which both lines must name alike.
+_LINE_85 = re.compile(r"^%util_access_test_data\(advs, local=(\S+)/repo/data/adam/cdisc/\) ;$")
 _LINE_126 = {
-    "control": re.compile(r"^%let outputs_folder = \S+/control/pdf;$"),
-    "instrumented": re.compile(r"^%let outputs_folder = \S+/work/pdf;$"),
+    "control": re.compile(r"^%let outputs_folder = (\S+)/control/pdf;$"),
+    "baseline": re.compile(r"^%let outputs_folder = (\S+)/work/pdf;$"),
+    "instrumented": re.compile(r"^%let outputs_folder = (\S+)/work/pdf;$"),
 }
 _ANCHOR_TEXT = {85: "%util_access_test_data(advs, local=)", 126: "%let outputs_folder = ;"}
-#: The anchors after which the instrumented staged copy inserts statements: (e) the second OUTPUT
-#: of PROC SUMMARY, (f) the extra ODS OUTPUT tables, (c) and (d) the capture appends.
-_INSERT_ANCHORS = (262, 274, 280, 308)
+
+
+def _capture_append(
+    name: str, base: str, source: str, extra: Sequence[str] = ()
+) -> tuple[str, ...]:
+    """One capture append as the launcher's writer emits it: ``source`` with the stratum columns
+    (and ``extra`` assignments) as ``work._wpct_<name>``, appended to ``wpctcap.<base>``."""
+    length = "length PARAMCD $8 ATPTN 8"
+    if extra:
+        length += " WPCT_WHERE WPCT_CLASS WPCT_MODEL $200"
+    return (
+        f"data work._wpct_{name};",
+        f"{length};",
+        'PARAMCD = "&&paramcd_val&pdx";',
+        "ATPTN = &&atptn_val&tdx;",
+        *extra,
+        f"set {source};",
+        "run;",
+        f"%wpct_append(base=wpctcap.{base}, data=work._wpct_{name}, rc=&syserr)",
+    )
+
+
+_LEGACY_APPEND_C = _capture_append("pe", "parameter_estimates", "&css_pval_ds")
+_LEGACY_APPEND_D = _capture_append("stats", "css_stats", "css_stats")
+#: The permitted insertions of each copy kind (AAP 0.5.3): anchor line of the original program to
+#: the lines inserted after it, in order and without leading or trailing blanks, as the launcher's
+#: staged-copy writer emits them. The control copy inserts nothing. The baseline launcher, as
+#: committed at build base, appends ParameterEstimates after line 280 (c) and css_stats after
+#: line 308 (d). The instrumentation exception adds (e) after line 262 and (f) after line 274,
+#: extends (c) with the five ODS tables and the GLM input, and extends (d) with summary_sums.
+_PERMITTED_INSERTS: Mapping[str, Mapping[int, tuple[str, ...]]] = MappingProxyType(
+    {
+        "control": MappingProxyType({}),
+        "baseline": MappingProxyType({280: _LEGACY_APPEND_C, 308: _LEGACY_APPEND_D}),
+        "instrumented": MappingProxyType(
+            {
+                262: ("output out=work._wpct_sums sum=sum css=css uss=uss;",),
+                274: (
+                    (
+                        "ods output overallanova=work._wpct_oa fitstatistics=work._wpct_fs "
+                        "modelanova=work._wpct_ma classlevels=work._wpct_cl nobs=work._wpct_nobs;"
+                    ),
+                ),
+                280: (
+                    *_LEGACY_APPEND_C,
+                    *_capture_append("oa", "glm_overallanova", "work._wpct_oa"),
+                    *_capture_append("fs", "glm_fitstatistics", "work._wpct_fs"),
+                    *_capture_append("ma", "glm_modelanova", "work._wpct_ma"),
+                    *_capture_append("cl", "glm_classlevels", "work._wpct_cl"),
+                    *_capture_append(
+                        "nobs",
+                        "glm_nobs",
+                        "work._wpct_nobs",
+                        (
+                            'WPCT_WHERE = "&endpoint_definition";',
+                            'WPCT_CLASS = "&tn_var (ref=""&ref_trtn"")";',
+                            'WPCT_MODEL = "&c_var = &b_var &tn_var / solution";',
+                        ),
+                    ),
+                    "data wpctcap.glm_input_&&paramcd_val&pdx.._&&atptn_val&tdx;",
+                    "set css_nexttimept;",
+                    "_WPCT_SEQ = _n_;",
+                    "run;",
+                ),
+                308: (
+                    *_LEGACY_APPEND_D,
+                    *_capture_append("sums", "summary_sums", "work._wpct_sums"),
+                ),
+            }
+        ),
+    }
+)
 _RESERVED_NAME = re.compile(r"^(?:work\._wpct_[\w&.]*|wpctcap\.[\w&.]+)$", re.IGNORECASE)
-_FORBIDDEN_STATEMENT = re.compile(
-    r"^(?:proc|%let|%global|%local|%include|%sysexec|options|libname|filename|x|systask|"
-    r"call\s+(?:symput|symputx|execute|system))\b",
+#: The statements of a capture DATA step that write no data set: LENGTH, SET of one data set, RUN,
+#: and the assignment of a stratum or WPCT column from a quoted literal, a macro reference or _N_.
+_STEP_STATEMENT = re.compile(
+    r"length(?: [A-Za-z_]\w*)+ \$?\d+\.?(?:(?: [A-Za-z_]\w*)+ \$?\d+\.?)*"
+    r"|set [\w&.]+"
+    r"|run"
+    r'|(?:PARAMCD|ATPTN|WPCT_\w+|_WPCT_\w+) ?= ?(?:"(?:[^"]|"")*"|&[\w&.]+|_n_)',
     re.IGNORECASE,
 )
 
 
 def _statement_problems(statement: str) -> list[str]:
-    """Why one inserted statement does more than write reserved names, or ``[]``."""
-    text = statement.strip()
+    """Why one inserted statement is not a statement that only observes, or ``[]``.
+
+    Only these forms are recognized, matched whole and ignoring case and runs of blanks: a DATA
+    statement, the ``OUTPUT OUT=`` of PROC SUMMARY, ``ODS OUTPUT`` and ``%wpct_append(base=,
+    data=, rc=&syserr)``, every data set they name being a ``work._wpct_*`` or ``wpctcap.*`` name;
+    and the step statements of :data:`_STEP_STATEMENT`. Any other statement, a step, a setting,
+    another macro call or a function call among them, is refused.
+    """
+    text = " ".join(statement.split())
     if not text:
         return []
-    if _FORBIDDEN_STATEMENT.match(text):
-        return ["an inserted statement is a step, a setting or a macro assignment"]
-    macro = re.match(r"^%(\w+)", text)
-    if macro and not macro[1].lower().startswith("wpct_"):
-        return ["an inserted statement calls a macro that is not a %wpct_ macro"]
-    targets: list[str] = []
-    data_statement = re.match(r"^data\s+(.+)$", text, re.IGNORECASE)
+    targets: list[str] | None = None
+    data_statement = re.fullmatch(r"data((?: [\w&.]+)+)", text, re.IGNORECASE)
+    output = re.fullmatch(r"output out ?= ?([\w&.]+)(?: \w+ ?= ?\w+)+", text, re.IGNORECASE)
+    append = re.fullmatch(
+        r"%wpct_append\(base=([\w&.]+), data=([\w&.]+), rc=&syserr\)", text, re.IGNORECASE
+    )
     if data_statement:
-        targets.extend(re.sub(r"\([^)]*\)", " ", data_statement[1]).split())
-    if re.match(r"^ods\s+output\b", text, re.IGNORECASE):
-        targets.extend(re.findall(r"\w+\s*=\s*([\w&.]+)", text))
-    if re.match(r"^output\b", text, re.IGNORECASE):
-        targets.extend(re.findall(r"\bout\s*=\s*([\w&.]+)", text, re.IGNORECASE))
-    targets.extend(re.findall(r"\bbase\s*=\s*([\w&.]+)", text, re.IGNORECASE))
+        targets = data_statement[1].split()
+    elif output:
+        targets = [output[1]]
+    elif re.fullmatch(r"ods output(?: \w+ ?= ?[\w&.]+)+", text, re.IGNORECASE):
+        targets = re.findall(r"= ?([\w&.]+)", text)
+    elif append:
+        targets = [append[1], append[2]]
+    elif _STEP_STATEMENT.fullmatch(text):
+        targets = []
+    if targets is None:
+        return ["an inserted statement is not one of the capture statements that only observe"]
     if any(not _RESERVED_NAME.match(target) for target in targets):
         return ["an inserted statement writes a name outside work._wpct_* and wpctcap.*"]
     return []
 
 
 def check_staged_diff(diff: str, mode: str) -> tuple[str, ...]:
-    """Check that a staged copy only observes the program (AAP 0.5.3).
+    """Check that a staged copy holds exactly the permitted anchored edits (AAP 0.5.3).
 
-    The diff runs from the original program, trailing carriage returns removed, to the staged
-    copy. ``mode="control"``: exactly lines 85 and 126 are replaced, in the forms the launcher
-    writes. ``mode="instrumented"``: those two plus one insertion after each of lines 262, 274,
-    280 and 308, every inserted statement writing only ``work._wpct_*`` or ``wpctcap.*`` names or
-    calling a ``%wpct_*`` macro. Anything else is a problem; an empty result passes.
+    The diff runs from the original program, trailing carriage returns removed, to the copy.
+    Every mode replaces lines 85 and 126, each by one line in the launcher's form and both naming
+    one attempt folder: ``mode="control"`` writes the box plots to ``<attempt>/control/pdf`` and
+    inserts nothing; ``"baseline"`` and ``"instrumented"`` write them to ``<attempt>/work/pdf``
+    and insert, after each anchor of :data:`_PERMITTED_INSERTS` for the mode and nowhere else,
+    exactly that anchor's lines in order, compared without leading and trailing blanks. Every
+    inserted statement must also be one :func:`_statement_problems` recognizes. Any other hunk,
+    and any omitted, changed or additional line, is a problem naming its hunk; an empty result
+    passes.
     """
-    if mode not in ("control", "instrumented"):
-        raise ValueError(f"mode must be 'control' or 'instrumented', got {mode!r}")
+    permitted = _PERMITTED_INSERTS.get(mode)
+    if permitted is None:
+        raise ValueError(f"mode must be one of {', '.join(_PERMITTED_INSERTS)}, got {mode!r}")
     hunks, problems = _hunks(diff)
-    replaced = {hunk.old_start: hunk for hunk in hunks if hunk.old_count}
-    inserted = {hunk.old_start: hunk for hunk in hunks if not hunk.old_count}
-    expected_inserts = _INSERT_ANCHORS if mode == "instrumented" else ()
-    if sorted(replaced) != [85, 126] or any(hunk.old_count != 1 for hunk in replaced.values()):
-        problems.append("the staged copy does not replace exactly lines 85 and 126")
-    if sorted(inserted) != sorted(expected_inserts) or len(hunks) != 2 + len(expected_inserts):
-        problems.append(
-            f"the staged copy inserts at {len(inserted)} anchors, not at the "
-            f"{len(expected_inserts)} the {mode} copy has"
-        )
+    replaced: dict[int, _Hunk] = {}
+    inserted: dict[int, _Hunk] = {}
+    for hunk in hunks:
+        if hunk.old_count == 1 and hunk.old_start in _ANCHOR_TEXT:
+            slot = replaced
+        elif hunk.old_count == 0 and hunk.old_start in permitted:
+            slot = inserted
+        else:
+            problems.append(f"the {mode} copy changes lines it may not change: {hunk.header}")
+            continue
+        if hunk.old_start in slot:
+            problems.append(f"the {mode} copy changes line {hunk.old_start} twice: {hunk.header}")
+        slot[hunk.old_start] = hunk
+    folders = set()
     for line_number, pattern in ((85, _LINE_85), (126, _LINE_126[mode])):
         hunk = replaced.get(line_number)
         if hunk is None:
+            problems.append(f"the {mode} copy does not replace line {line_number}")
             continue
         old = hunk.removed[0].strip() if hunk.removed else ""
-        new = hunk.added[0].strip() if len(hunk.added) == 1 else ""
-        if not old.startswith(_ANCHOR_TEXT[line_number]) or not pattern.match(new):
+        new = pattern.match(hunk.added[0].strip()) if len(hunk.added) == 1 else None
+        if not old.startswith(_ANCHOR_TEXT[line_number]) or new is None:
             problems.append(f"line {line_number} is not replaced in the {mode} form")
-    for hunk in inserted.values():
-        if not hunk.added:
-            problems.append(f"the insertion after line {hunk.old_start} is empty")
+        else:
+            folders.add(new[1])
+    if len(folders) > 1:
+        problems.append(f"lines 85 and 126 of the {mode} copy name different attempt folders")
+    for anchor, expected in permitted.items():
+        hunk = inserted.get(anchor)
+        if hunk is None:
+            problems.append(f"the {mode} copy has no insertion after line {anchor}")
+            continue
+        lines = tuple(line.strip() for line in hunk.added)
+        if lines != expected:
+            first = next(
+                (n for n, pair in enumerate(zip(lines, expected), 1) if pair[0] != pair[1]),
+                min(len(lines), len(expected)) + 1,
+            )
+            problems.append(
+                f"the insertion after line {anchor} ({hunk.header}) is not the permitted {mode} "
+                f"insert: {_count(len(lines), 'line')} where "
+                f"{_count(len(expected), 'is permitted', 'are permitted')}, the first "
+                f"difference at its line {first}"
+            )
+    for hunk in hunks:
+        if hunk.old_count == 1 and hunk.old_start in _ANCHOR_TEXT:
+            continue
         for line in hunk.added:
             for statement in line.split(";"):
                 for problem in _statement_problems(statement):
@@ -2270,13 +3276,35 @@ def check_staged_diff(diff: str, mode: str) -> tuple[str, ...]:
 
 _SETTINGS_START = "USER SETTINGS: the only block to edit"
 _SETTINGS_END = "end of USER SETTINGS"
-_SETTING_LINE = re.compile(r"^%let (wpct_\w+)\s*=\s*(.*?)\s*;")
+#: One ``%let`` line of the settings block: its text up to the value, the setting's name, the
+#: value, and the rest of the line from the blanks before the semicolon, comment included.
+_SETTING_PARTS = re.compile(r"(%let (wpct_\w+)\s*=\s*)(.*?)(\s*;.*)", re.DOTALL)
+#: The settings the settings copy fills (AAP 0.5.2); every other line keeps its committed bytes.
+_FILLED_SETTINGS = ("wpct_repo", "wpct_workdir", "wpct_numfmt")
+#: The numeric CSV format the settings copy sets (AAP 0.4.4).
+_SETTINGS_NUMFMT = "BEST16."
 
 
 def _settings_problems(
-    committed: bytes, uploaded: bytes, raw_diff: bytes, numfmt: str
+    committed: bytes,
+    uploaded: bytes,
+    raw_diff: bytes,
+    numfmt: str,
+    *,
+    attempt: str | None = None,
 ) -> list[str]:
-    """Check the settings-filled launcher against the committed one (AAP 0.5.8)."""
+    """Check the settings-filled launcher against the committed one (AAP 0.5.2, 0.5.8).
+
+    The diff recomputed from the two must equal ``raw_diff`` byte for byte. The settings block
+    runs from the rule above its ``USER SETTINGS`` heading to the rule below its closing line
+    (lines 173-185 of the committed launcher). Every hunk must lie inside it and replace setting
+    lines one for one, each keeping its text up to the value and from the semicolon on. The copy
+    fills exactly ``wpct_repo`` with ``<attempt>/repo`` and ``wpct_workdir`` with
+    ``<attempt>/work`` under one absolute attempt folder, named ``attempt`` when that is given,
+    and ``wpct_numfmt`` with ``BEST16.``, which ``numfmt`` must also name. Every other line,
+    ``wpct_csvdir`` and ``wpct_encoding`` included, keeps its committed bytes. A problem about a
+    hunk names its range; an empty result passes.
+    """
     problems = []
     recomputed = launcher_settings_diff(committed, uploaded)
     if recomputed != raw_diff:
@@ -2284,26 +3312,62 @@ def _settings_problems(
     lines = committed.decode("latin-1").split("\n")
     start = next((n for n, line in enumerate(lines, 1) if _SETTINGS_START in line), None)
     end = next((n for n, line in enumerate(lines, 1) if _SETTINGS_END in line), None)
-    if start is None or end is None:
+    if start is None or end is None or end <= start:
         return [*problems, "the committed launcher has no settings block"]
+    first, last = start - 1, end + 1
     hunks, parse_problems = _hunks(recomputed.decode("latin-1"))
     problems.extend(parse_problems)
+    values: dict[str, list[str]] = {name: [] for name in _FILLED_SETTINGS}
     for hunk in hunks:
-        last = hunk.old_start + max(hunk.old_count, 1) - 1
-        if hunk.old_start < start or last > end:
-            problems.append("a launcher settings hunk lies outside the settings block")
+        bottom = hunk.old_start + max(hunk.old_count, 1) - 1
+        if hunk.old_start < first or bottom > last:
+            problems.append(
+                f"the launcher settings hunk {hunk.header} lies outside lines {first}-{last}, "
+                "the settings block"
+            )
             continue
-        for line in hunk.added:
-            setting = _SETTING_LINE.match(line.strip())
-            if setting is None or setting[1] not in ("wpct_repo", "wpct_workdir", "wpct_numfmt"):
+        if not hunk.removed or len(hunk.removed) != len(hunk.added):
+            problems.append(
+                f"the launcher settings hunk {hunk.header} deletes or adds lines; the settings "
+                "copy only fills values"
+            )
+            continue
+        for old, new in zip(hunk.removed, hunk.added, strict=True):
+            before, after = _SETTING_PARTS.fullmatch(old), _SETTING_PARTS.fullmatch(new)
+            if before is None or after is None or before[2] != after[2] or after[2] not in values:
                 problems.append(
-                    "the settings copy changes a line other than wpct_repo, "
-                    "wpct_workdir and wpct_numfmt"
+                    f"the launcher settings hunk {hunk.header} changes a line other than "
+                    "wpct_repo, wpct_workdir and wpct_numfmt"
                 )
-            elif setting[1] == "wpct_numfmt" and setting[2] != numfmt:
-                problems.append("the settings copy's wpct_numfmt differs from the manifest's")
-            elif setting[1] != "wpct_numfmt" and not setting[2].startswith(("/", "<")):
-                problems.append(f"the settings copy's {setting[1]} is not an absolute path")
+                break
+            if (before[1], before[4]) != (after[1], after[4]):
+                problems.append(
+                    f"the launcher settings hunk {hunk.header} changes the {after[2]} line "
+                    "beyond its value"
+                )
+                break
+            values[after[2]].append(after[3])
+    for name, filled in values.items():
+        if len(filled) != 1:
+            problems.append(f"the settings copy fills {name} {len(filled)} times, not once")
+    if len(values["wpct_numfmt"]) == 1:
+        if values["wpct_numfmt"][0] != _SETTINGS_NUMFMT:
+            problems.append(f"the settings copy's wpct_numfmt is not {_SETTINGS_NUMFMT}")
+        if values["wpct_numfmt"][0] != numfmt:
+            problems.append("the settings copy's wpct_numfmt differs from the manifest's")
+    if len(values["wpct_repo"]) == 1 and len(values["wpct_workdir"]) == 1:
+        folder = re.fullmatch(r"([/<]\S*)/repo", values["wpct_repo"][0])
+        if folder is None:
+            problems.append(
+                "the settings copy's wpct_repo is not <attempt>/repo under an absolute attempt "
+                "folder"
+            )
+        elif values["wpct_workdir"][0] != f"{folder[1]}/work":
+            problems.append(
+                "the settings copy's wpct_workdir is not <attempt>/work beside its wpct_repo"
+            )
+        elif attempt is not None and folder[1].rsplit("/", 1)[-1] != attempt:
+            problems.append("the settings copy's attempt folder is not named after the attempt")
     return problems
 
 
@@ -2326,10 +3390,249 @@ def _hunk_text(diff: str) -> str:
     return "\n".join(kept)
 
 
+_LAUNCHER_DIFF_HEADER = re.compile(
+    rf"diff --git a/{re.escape(_LAUNCHER_RELATIVE)} b/{re.escape(_LAUNCHER_RELATIVE)}"
+    r"|index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6})?"
+    rf"|--- a/{re.escape(_LAUNCHER_RELATIVE)}"
+    rf"|\+\+\+ b/{re.escape(_LAUNCHER_RELATIVE)}"
+)
+
+
+def _instrumentation_problems(launcher: bytes, raw_diff: bytes, runbook: bytes) -> list[str]:
+    """Bind the launcher instrumentation diff to the capture revision, then to RUNBOOK §11.
+
+    ``launcher`` is the committed launcher at ``run.git_sha_tested`` and ``runbook`` the RUNBOOK
+    of that revision. The diff, as ``git diff -U0`` writes it from the baseline revision to the
+    capture revision, may carry only the launcher's file headers before its first hunk. Taken in
+    order, its hunks must apply to the capture revision's launcher: each hunk's old position
+    follows from its new one and the hunks before it, and its added lines are that launcher's
+    lines at the position its header gives. The baseline launcher the diff starts from is thereby
+    recomputed from the capture revision, so a diff that merely repeats RUNBOOK text, or runs to
+    another launcher, fails. Its hunks must then equal the RUNBOOK section 11 hunks. A problem
+    about a hunk names its range; an empty result passes.
+    """
+    text = raw_diff.decode("latin-1")
+    lines = text.split("\n")
+    body = next((n for n, line in enumerate(lines) if line.startswith("@@")), len(lines))
+    problems = []
+    if any(line and not _LAUNCHER_DIFF_HEADER.fullmatch(line) for line in lines[:body]):
+        problems.append(
+            "the launcher instrumentation diff has a file header that does not name the launcher"
+        )
+    hunks, parse_problems = _hunks("\n".join(lines[body:]))
+    problems.extend(f"the launcher instrumentation diff: {problem}" for problem in parse_problems)
+    capture = launcher.decode("latin-1").split("\n")
+    offset = applied = 0
+    for hunk in hunks:
+        old_before = hunk.old_start - (1 if hunk.old_count else 0)
+        new_before = hunk.new_start - (1 if hunk.new_count else 0)
+        if (
+            old_before < applied
+            or new_before - old_before != offset
+            or new_before + hunk.new_count > len(capture)
+            or tuple(capture[new_before : new_before + hunk.new_count]) != hunk.added
+        ):
+            problems.append(
+                f"the launcher instrumentation diff hunk {hunk.header} does not run to the "
+                "launcher of run.git_sha_tested"
+            )
+        offset += hunk.new_count - hunk.old_count
+        applied = old_before + hunk.old_count
+    if _hunk_text(text) != _runbook_hunks(runbook.decode("latin-1")):
+        problems.append("the launcher instrumentation diff differs from the RUNBOOK section 11 hunks")
+    return problems
+
+
+def _launcher_old_side(launcher: bytes, raw_diff: bytes) -> bytes | None:
+    """The launcher the instrumentation diff starts from: ``raw_diff`` reverse-applied to
+    ``launcher``, the launcher at ``run.git_sha_tested``, byte for byte (Latin-1 text).
+
+    Taken in order, each hunk's added lines must be the launcher's lines at the new position its
+    header gives, its old position must follow from that position and the hunks before it, and
+    the hunks must not overlap; its added lines are then replaced by its removed lines, and every
+    other line is kept with its line ending. A ``\\ No newline at end of file`` marker after a
+    removed line leaves that line, which must be the old launcher's last, without its newline.
+    None when the diff is not a well-formed zero-context diff or its hunks do not apply.
+    """
+    lines = raw_diff.decode("latin-1").split("\n")
+    body = next((n for n, line in enumerate(lines) if line.startswith("@@")), len(lines))
+    hunks, problems = _hunks("\n".join(lines[body:]))
+    if problems:
+        return None
+    # The hunks whose old side ends without a newline: a marker line right after a removed line.
+    unterminated: set[int] = set()
+    number, previous = -1, ""
+    for line in lines[body:]:
+        if _HUNK_HEADER.match(line):
+            number += 1
+        elif line.startswith("\\") and previous.startswith("-"):
+            unterminated.add(number)
+        previous = line
+    parts = launcher.decode("latin-1").split("\n")
+    records = [f"{part}\n" for part in parts[:-1]]
+    if parts[-1]:
+        records.append(parts[-1])
+    old: list[str] = []
+    position = offset = 0
+    for number, hunk in enumerate(hunks):
+        start = hunk.new_start - (1 if hunk.new_count else 0)
+        end = start + hunk.new_count
+        old_start = hunk.old_start - (1 if hunk.old_count else 0)
+        if (
+            start < position
+            or end > len(records)
+            or start - old_start != offset
+            or tuple(record.removesuffix("\n") for record in records[start:end]) != hunk.added
+        ):
+            return None
+        removed = [f"{line}\n" for line in hunk.removed]
+        if number in unterminated:
+            if not removed or number != len(hunks) - 1 or end != len(records):
+                return None
+            removed[-1] = removed[-1][:-1]
+        old.extend(records[position:start])
+        old.extend(removed)
+        position = end
+        offset += hunk.new_count - hunk.old_count
+    old.extend(records[position:])
+    return "".join(old).encode("latin-1")
+
+
+def _git_blob_id(data: bytes, object_id: str) -> str:
+    """The object id git gives ``data`` as a blob, in the object format of ``object_id``: SHA-1
+    for a 40-digit id, SHA-256 for a 64-digit one."""
+    algorithm = "sha1" if len(object_id) == 40 else "sha256"
+    return hashlib.new(algorithm, b"blob %d\0" % len(data) + data).hexdigest()
+
+
+#: One entry of ``git log --raw --no-abbrev``: source and destination modes and blobs, then the
+#: status letter (with its score, if any), a tab and the path.
+_RAW_ENTRY = re.compile(
+    r":([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) "
+    r"[A-Z][0-9]*\t(.*)"
+)
+_FILE_MODES = ("100644", "100755")
+
+
+def _instrumentation_baseline(
+    tested: str, old_side: bytes, raw_diff: bytes, repo_root: str | os.PathLike[str] | None
+) -> tuple[str | None, list[str]]:
+    """The baseline revision of the launcher instrumentation diff, and the problems binding it.
+
+    The candidates are the commits at or before ``tested`` that set the launcher to the blob of
+    ``old_side``, most recent first, from ``git log --raw --full-history --diff-merges=separate
+    <tested> -- <launcher>``, which walks every ancestor, side branches behind a merge included,
+    and lists each commit that sets the launcher, a merge once per parent, with the blob and mode
+    it sets; both options are explicit, so no history simplification or ``log.diffMerges``
+    setting narrows the search or changes its format. For the most recent candidate of each file
+    mode, git recomputes the launcher diff from it to ``tested`` (:func:`revision_diff`); the first
+    that equals ``raw_diff`` byte for byte is the baseline revision. Every candidate holds the
+    same blob, so any of them gives the same hunks.
+    """
+    listing = _git_run(
+        [
+            "log",
+            "--no-color",
+            "--no-show-signature",
+            "--no-follow",
+            "--format=%H",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            "--full-history",
+            "--diff-merges=separate",
+            tested,
+            "--",
+            _LAUNCHER_RELATIVE,
+        ],
+        repo_root,
+    )
+    if not listing.ok:
+        return None, [
+            f"git cannot list the launcher's revisions up to run.git_sha_tested: {listing.cause}"
+        ]
+    wanted = _git_blob_id(old_side, tested)
+    candidates: dict[str, str] = {}
+    commit = None
+    for line in listing.stdout.decode("latin-1").split("\n"):
+        if _OBJECT_ID.fullmatch(line):
+            commit = line
+            continue
+        entry = _RAW_ENTRY.fullmatch(line)
+        if (
+            commit is not None
+            and entry is not None
+            and entry[5] == _LAUNCHER_RELATIVE
+            and entry[4] == wanted
+            and entry[2] in _FILE_MODES
+        ):
+            candidates.setdefault(entry[2], commit)
+    if not candidates:
+        return None, [
+            "no ancestor of run.git_sha_tested has the launcher the instrumentation diff starts from"
+        ]
+    for candidate in candidates.values():
+        recomputed = revision_diff(candidate, tested, _LAUNCHER_RELATIVE, repo_root)
+        if recomputed is None or not recomputed.ok:
+            cause = "a revision is not a full object id" if recomputed is None else recomputed.cause
+            return None, [
+                (
+                    "git cannot diff the launcher from the baseline revision to "
+                    f"run.git_sha_tested: {cause}"
+                )
+            ]
+        if recomputed.stdout == raw_diff:
+            return candidate, []
+    return None, [
+        (
+            "the launcher instrumentation diff differs from the diff git computes from its "
+            "baseline revision to run.git_sha_tested"
+        )
+    ]
+
+
+def bind_instrumentation_diff(
+    tested: str,
+    launcher: bytes,
+    raw_diff: bytes,
+    runbook: bytes,
+    repo_root: str | os.PathLike[str] | None = None,
+) -> tuple[str | None, list[str]]:
+    """Bind the launcher instrumentation diff to its baseline and capture revisions and to RUNBOOK
+    section 11 (AAP 0.5.5, 0.5.8); the baseline revision found, and the problems.
+
+    ``tested`` is the capture revision, ``run.git_sha_tested``, as a full object id; ``launcher``
+    and ``runbook`` are the launcher and the RUNBOOK at that revision. The diff must pass
+    :func:`_instrumentation_problems`. The launcher it starts from is recomputed by reverse-applying
+    it to ``launcher``; the baseline revision is a commit at or before ``tested`` whose launcher is
+    that file, and the diff git computes from it to ``tested`` must equal ``raw_diff`` byte for
+    byte (:func:`_instrumentation_baseline`). So the removed lines are bound to a revision the
+    capture descends from, as the hunks are bound to RUNBOOK section 11. Git runs through the
+    shared interface of :func:`_git_run`, and a git that fails or gives no answer is named. The
+    driver applies this before its first upload and admission applies it again; an empty problem
+    list passes.
+    """
+    problems = _instrumentation_problems(launcher, raw_diff, runbook)
+    if not isinstance(tested, str) or not _OBJECT_ID.fullmatch(tested):
+        return None, [*problems, "run.git_sha_tested is not a full object id"]
+    old_side = _launcher_old_side(launcher, raw_diff)
+    if old_side is None:
+        if not problems:
+            problems.append(
+                "the launcher instrumentation diff cannot be reverse-applied to the launcher of "
+                "run.git_sha_tested"
+            )
+        return None, problems
+    baseline, binding = _instrumentation_baseline(tested, old_side, raw_diff, repo_root)
+    return baseline, [*problems, *binding]
+
+
 # --- The manifest (AAP 0.5.8) ---------------------------------------------------------------------
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
-_UTC_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
+_UTC_TIME = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]+))?Z"
+)
 _ATTEMPT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _MANIFEST_KEYS = (
     "schema_version",
@@ -2375,11 +3678,12 @@ class _Schema:
             self.problems.append(f"{where} is not an object")
             return False
         missing = [key for key in keys if key not in value]
-        unknown = sorted(str(key) for key in value if key not in keys and key not in optional)
+        # An unknown key is unvalidated document text, so only the number of them is reported.
+        unknown = sum(1 for key in value if key not in keys and key not in optional)
         if missing:
             self.problems.append(f"{where} lacks {', '.join(missing)}")
         if unknown:
-            self.problems.append(f"{where} has unknown keys {', '.join(unknown)}")
+            self.problems.append(f"{where} has {_count(unknown, 'unknown key')}")
         return not missing and not unknown
 
     def text(self, value: object, where: str, pattern: re.Pattern[str] | None = None) -> bool:
@@ -2388,13 +3692,24 @@ class _Schema:
             return False
         return True
 
-    def integer(self, value: object, where: str, minimum: int | None = 0) -> bool:
+    def integer(
+        self, value: object, where: str, minimum: int | None = 0, maximum: int | None = None
+    ) -> bool:
         if (
             isinstance(value, bool)
             or not isinstance(value, int)
             or (minimum is not None and value < minimum)
+            or (maximum is not None and value > maximum)
         ):
-            self.problems.append(f"{where} is not an integer of at least {minimum}")
+            if minimum is not None and maximum is not None:
+                bound = f" from {minimum} to {maximum}"
+            elif minimum is not None:
+                bound = f" of at least {minimum}"
+            elif maximum is not None:
+                bound = f" of at most {maximum}"
+            else:
+                bound = ""
+            self.problems.append(f"{where} is not an integer{bound}")
             return False
         return True
 
@@ -2423,27 +3738,57 @@ def _load_json(data: bytes) -> Any:
     )
 
 
+def _utc_instant(value: object) -> tuple[datetime.datetime, str] | None:
+    """The instant an ISO 8601 UTC timestamp ``YYYY-MM-DDTHH:MM:SS[.fraction]Z`` names.
+
+    The result orders as the instants do: the whole second, then the fraction's digits without
+    trailing zeros, which compare as text exactly as the fractions compare as numbers. ``None``
+    for any other value, and for a date or time that does not exist (month 13, 24:00, 30 February).
+    """
+    match = _UTC_TIME.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        return None
+    try:
+        second = datetime.datetime(*(int(part) for part in match.groups()[:6]))
+    except ValueError:
+        return None
+    return second, (match.group(7) or "").rstrip("0")
+
+
 def validate_manifest(manifest: object) -> tuple[Reason, ...]:
     """Check ``manifest.json`` against schema version 1 (failure-table row 2).
 
     Every key, type and enumeration of AAP 0.5.8 is checked; an unknown key, a wrong type, a
-    missing required key, ``schema_version`` other than 1 or a missing or malformed ``bridge``
-    each give a reason. Committed ``files`` entries have exactly ``path bytes sha256 rows format
-    keys columns committed``; external ones exactly ``committed bytes sha256 rows``.
+    missing required key, ``schema_version`` other than the integer 1 or a missing or malformed
+    ``bridge`` each give a reason. ``run.started_utc`` and ``run.finished_utc`` must be real UTC
+    instants in that order, ``python.dependencies`` must name every package of
+    :data:`wpct.provenance.LIBRARIES`, and the bridge counts may not exceed the 15 log checkpoints
+    and 46 listing cells they are counted out of. Committed ``files`` entries have exactly ``path
+    bytes sha256 rows format keys columns committed``; external ones exactly ``committed bytes
+    sha256 rows``. Whether a listed path stays inside the golden folder is a committed-file check
+    (row 3), made when the file is opened.
     """
     schema = _Schema()
     if not schema.object(manifest, "the manifest", _MANIFEST_KEYS, ("evidence",)):
         return tuple(_reason("2", f"manifest.json: {problem}") for problem in schema.problems)
-    if manifest["schema_version"] != 1 or isinstance(manifest["schema_version"], bool):
-        schema.problems.append("schema_version is not 1")
+    # 1.0 equals 1 and True equals 1 in Python, so the type must be exactly int.
+    if type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1:
+        schema.problems.append("schema_version is not the integer 1")
     if manifest["program"] != PROGRAM:
         schema.problems.append(f"program is not {PROGRAM}")
     run = manifest["run"]
     if schema.object(run, "run", _RUN_KEYS):
         schema.text(run["attempt"], "run.attempt", _ATTEMPT_ID)
         schema.text(run["git_sha_tested"], "run.git_sha_tested", _OBJECT_ID)
-        for key in ("started_utc", "finished_utc"):
-            schema.text(run[key], f"run.{key}", _UTC_TIME)
+        instants = {key: _utc_instant(run[key]) for key in ("started_utc", "finished_utc")}
+        for key, instant in instants.items():
+            if instant is None:
+                schema.problems.append(
+                    f"run.{key} is not a real ISO 8601 UTC instant (YYYY-MM-DDTHH:MM:SSZ)"
+                )
+        started, finished = instants["started_utc"], instants["finished_utc"]
+        if started is not None and finished is not None and started > finished:
+            schema.problems.append("run.started_utc is after run.finished_utc")
         if run["run_id"] != f"{PROGRAM}-{run['started_utc']}":
             schema.problems.append("run.run_id is not the program and run.started_utc")
     sas = manifest["sas"]
@@ -2458,10 +3803,15 @@ def validate_manifest(manifest: object) -> tuple[Reason, ...]:
         schema.text(python["version"], "python.version")
         dependencies = python["dependencies"]
         if not isinstance(dependencies, dict) or not all(
-            isinstance(name, str) and isinstance(version, str)
+            isinstance(name, str) and name and isinstance(version, str) and version
             for name, version in dependencies.items()
         ):
-            schema.problems.append("python.dependencies is not an object of strings")
+            schema.problems.append("python.dependencies is not an object of non-empty strings")
+        else:
+            # Every direct pin the Python workflow runs on must be named with its version.
+            absent = [name for name in provenance.LIBRARIES if name not in dependencies]
+            if absent:
+                schema.problems.append(f"python.dependencies does not name {', '.join(absent)}")
     inputs = manifest["inputs"]
     if schema.object(
         inputs, "inputs", ("advs_xpt_sha256", "program_sha256", "launcher_sha256", "macros")
@@ -2499,6 +3849,12 @@ def validate_manifest(manifest: object) -> tuple[Reason, ...]:
         counted &= schema.integer(bridge["listing_cells_matched"], "bridge.listing_cells_matched")
         schema.strings(bridge["mismatches"], "bridge.mismatches")
         if counted:
+            for key, total, counted_items in (
+                ("log_counts_matched", _LOG_COUNTS, "pinned log checkpoints"),
+                ("listing_cells_matched", _LISTING_CELLS, "pinned listing cells"),
+            ):
+                if bridge[key] > total:
+                    schema.problems.append(f"bridge.{key} is more than the {total} {counted_items}")
             complete = (
                 bridge["log_counts_matched"] == _LOG_COUNTS
                 and bridge["listing_cells_matched"] == _LISTING_CELLS
@@ -2516,11 +3872,9 @@ def _check_file_entry(schema: _Schema, entry: object, where: str) -> None:
     if entry["committed"] is True:
         if not schema.object(entry, where, _COMMITTED_FILE_KEYS):
             return
-        if schema.text(entry["path"], f"{where}.path"):
-            try:
-                _relative_parts(entry["path"])
-            except InputDataError:
-                schema.problems.append(f"{where}.path is not a contained relative path")
+        # Only the type is a schema matter: a typed path that escapes the golden folder is a
+        # committed-file failure (row 3), checked where the file is opened.
+        schema.text(entry["path"], f"{where}.path")
         if entry["format"] not in _TABLE_FORMATS:
             schema.problems.append(f"{where}.format is not sas7bdat, csv or hex16")
         schema.strings(entry["keys"], f"{where}.keys")
@@ -2676,13 +4030,12 @@ def _build_sas_table(
             normalized.append(pattern)
         keys.append(tuple(normalized))
     if bad_numeric_keys:
-        reasons.append(
-            _reason(
-                "5",
-                f"{label}: {bad_numeric_keys} numeric key cells lack an integer-valued HEX16 "
-                "counterpart equal to their key text",
-            )
+        cells = _count(
+            bad_numeric_keys,
+            "numeric key cell lacks an integer-valued HEX16 counterpart equal to its key text",
+            "numeric key cells lack an integer-valued HEX16 counterpart equal to their key text",
         )
+        reasons.append(_reason("5", f"{label}: {cells}"))
     for key in [
         key.upper() for key, kind in zip(spec.key, key_types, strict=True) if kind == "num"
     ]:
@@ -2696,9 +4049,8 @@ def _build_sas_table(
             if classify(pattern, decoder) is None
         )
         if unverified:
-            reasons.append(
-                _reason("5", f"{label}: {unverified} cells hold an unverified missing pattern")
-            )
+            cells = _count(unverified, "cell holds", "cells hold")
+            reasons.append(_reason("5", f"{label}: {cells} an unverified missing pattern"))
     if native is None:
         reasons.append(_reason("5", f"{label}: the native file is unavailable"))
         return None
@@ -2706,17 +4058,12 @@ def _build_sas_table(
     native_numeric = {column.name.upper() for column in native.columns if column.type == "num"}
     missing_counterparts = sorted(native_numeric - set(num))
     if missing_counterparts:
-        reasons.append(
-            _reason(
-                "5",
-                f"{label}: {len(missing_counterparts)} numeric columns have no HEX16 counterpart",
-            )
-        )
+        columns = _count(len(missing_counterparts), "numeric column has", "numeric columns have")
+        reasons.append(_reason("5", f"{label}: {columns} no HEX16 counterpart"))
     extra_hex = sorted(set(num) - native_numeric)
     if extra_hex:
-        reasons.append(
-            _reason("5", f"{label}: {len(extra_hex)} HEX16 columns have no numeric native column")
-        )
+        columns = _count(len(extra_hex), "HEX16 column has", "HEX16 columns have")
+        reasons.append(_reason("5", f"{label}: {columns} no numeric native column"))
     native_keys = []
     frame = native.frame
     for position in range(len(frame)):
@@ -2749,8 +4096,8 @@ def _build_sas_table(
         reasons.append(
             _reason(
                 "5",
-                f"{label}: the HEX16 and native key sets differ ({only_hex} keys only in HEX16, "
-                f"{only_native} only in the native file)",
+                f"{label}: the HEX16 and native key sets differ "
+                f"({_count(only_hex, 'key')} only in HEX16, {only_native} only in the native file)",
             )
         )
     if len(reasons) > before:
@@ -2774,7 +4121,9 @@ def _build_sas_table(
     if disagreements:
         reasons.append(
             _reason(
-                "5", f"{label}: the HEX16 and sas7bdat values disagree on {disagreements} cells"
+                "5",
+                f"{label}: the HEX16 and sas7bdat values disagree on "
+                f"{_count(disagreements, 'cell')}",
             )
         )
         return None
@@ -2801,6 +4150,101 @@ def _build_sas_table(
         native_order=tuple(sorted(range(len(keys)), key=lambda row: aligned[row])),
         names=MappingProxyType(names),
     )
+
+
+def _native_cross_check(
+    name: str,
+    spec: ReferenceTable,
+    stratum: str,
+    hex_table: HexTable | None,
+    native: NativeTable | None,
+    decoder: DecoderTable | None,
+) -> tuple[str, ...]:
+    """The native cross-check of one HEX16 and native pair (AAP 0.6.3), as problem texts.
+
+    With a verified ``decoder`` it is :func:`_build_sas_table`'s. Without one, as for a baseline
+    attempt, whose HEX16 job builds no ``decoder_check`` (AAP 0.5.4), a missing cell cannot be tied
+    to the code SAS stores for it. Every missing native cell must then hold a NaN pattern, with one
+    pattern for each marker and one marker for each pattern across the pair, and the pair is
+    cross-checked through that table of its own: keys in both directions, the bits of every finite
+    cell and every marker. A side that is unavailable is a problem, never a pass.
+    """
+    label = f"{name}{f' ({stratum})' if stratum else ''}"
+    if hex_table is None or native is None:
+        side = "HEX16" if hex_table is None else "native"
+        return (f"{label}: the {side} file is unavailable, so the pair cannot be cross-checked",)
+    problems: tuple[str, ...] = ()
+    if decoder is None:
+        decoder, problems = _pair_decoder(label, spec, hex_table, native)
+    reasons: list[Reason] = []
+    _build_sas_table(name, spec, stratum, hex_table, native, decoder, reasons)
+    return (*problems, *(reason.text for reason in reasons if reason.row is not None))
+
+
+def _pair_decoder(
+    label: str, spec: ReferenceTable, hex_table: HexTable, native: NativeTable
+) -> tuple[DecoderTable, tuple[str, ...]]:
+    """The table one HEX16 and native pair gives itself where no verified decoder exists.
+
+    Each missing native cell is paired, by its row's key text, with the HEX16 pattern of the same
+    cell; the table maps every NaN pattern tied to one marker to that marker. The problems are a
+    paired pattern that is not a NaN pattern and a code or pattern paired more than once. The
+    table ties no pattern to the code SAS stores for it, which only ``decoder_check`` verifies.
+    """
+    problems: list[str] = []
+    # The native rows by their key text as the HEX16 file writes it, to pair the missing cells.
+    key_types = [spec.column_type(column) or "char" for column in spec.key]
+    key_columns = [_find_column(native.frame.columns, column) for column in spec.key]
+    positions: dict[tuple[str | None, ...], int] = {}
+    for position in range(len(native.frame)):
+        key: list[str | None] = []
+        for column, kind in zip(key_columns, key_types, strict=True):
+            if column is None:
+                key.append(None)
+                continue
+            value = native.frame[column].iloc[position]
+            if kind == "char":
+                key.append(_trim(value))
+                continue
+            key_markers = native.markers.get(column)
+            if key_markers is None or key_markers[position] is not None:
+                key.append(None)
+                continue
+            number = float(value)
+            integral = math.isfinite(number) and number.is_integer()
+            key.append(str(int(number)) if integral else None)
+        positions.setdefault(tuple(key), position)
+    patterns_of: dict[str, set[int]] = {}
+    markers_of: dict[int, set[str]] = {}
+    for column, markers in native.markers.items():
+        patterns = hex_table.pattern_column(column)
+        if patterns is None:
+            continue
+        for row, key_text in enumerate(hex_table.keys):
+            position = positions.get(tuple(key_text))
+            if position is None or markers[position] is None:
+                continue
+            patterns_of.setdefault(markers[position], set()).add(patterns[row])
+            markers_of.setdefault(patterns[row], set()).add(markers[position])
+    if any(not _non_finite(p) or p & _MANTISSA_MASK == 0 for p in markers_of):
+        problems.append(
+            f"{label}: a cell missing in the native file holds a pattern that is not a NaN pattern"
+        )
+    if any(len(seen) > 1 for seen in (*patterns_of.values(), *markers_of.values())):
+        problems.append(
+            f"{label}: the missing cells do not give one pattern for each missing code and one "
+            "code for each pattern"
+        )
+    decoder = DecoderTable(
+        MappingProxyType(
+            {
+                pattern: next(iter(codes))
+                for pattern, codes in markers_of.items()
+                if len(codes) == 1 and _non_finite(pattern) and pattern & _MANTISSA_MASK
+            }
+        )
+    )
+    return decoder, tuple(problems)
 
 
 # --- Admission of the reference evidence (AAP 0.5.6-0.5.8, 0.6.4 rows 1-5) -----------------------
@@ -2843,7 +4287,17 @@ class Admission:
 
     ``reasons`` lists every admission finding (rows 1-5) and warnings. ``evidence`` is ``None``
     when the folder could not be read far enough to decode its tables; comparisons run only when
-    :attr:`admitted` is true.
+    :attr:`admitted` is true. ``release`` is the manifest's ``(sysvlong, sas_stat_release)`` once
+    full admission corroborated both with the bound program log, otherwise ``None``.
+    ``store_reason`` is the admission reason that kept the external store from being read, which
+    the subject-level entries #1 and #2 carry; ``None`` when the store was read or not reached.
+    ``warnings`` holds each classified warning as the outputs may show it: a line of a log that
+    failed the subject scan, or one that holds a secret or a subject value in any byte form, is
+    replaced by a note saying so (:meth:`_Admitter._shown_warning`). Nothing read from a
+    ``manifest.json`` or an evidence index that failed the subject scan is shown
+    (:meth:`_Admitter._folder_scan`): for the manifest, ``release``, ``manifest_sha256`` and
+    ``capture_revision`` are ``None``; for the index, ``committed_files`` and ``external_files``
+    are empty and ``subject_evidence`` is ``None``.
     """
 
     reasons: tuple[Reason, ...]
@@ -2857,6 +4311,7 @@ class Admission:
     warnings: WarningClasses | None
     subject_evidence: SubjectEvidence | None
     capture_revision: str | None
+    store_reason: str | None = None
 
     @property
     def admitted(self) -> bool:
@@ -2895,6 +4350,8 @@ class _Admitter:
         self.reasons: list[Reason] = []
         self.manifest: dict[str, Any] = {}
         self.manifest_sha: str | None = None
+        # The bytes of the valid manifest, kept for the subject scan of the folder (_folder_scan).
+        self.manifest_bytes: bytes | None = None
         self.committed_bytes: dict[str, bytes] = {}
         self.bound: dict[tuple[str, str, str, str, str], bytes] = {}
         self.index_rows: dict[tuple[str, str, str, str, str], _IndexRow] = {}
@@ -2912,22 +4369,52 @@ class _Admitter:
         self.texts: dict[tuple[str, str], str] = {}
         self.bridge: BridgeResult | None = None
         self.warnings: WarningClasses | None = None
+        # The warnings as the outputs show them (_shown_warning), set with self.warnings.
+        self.shown_warnings: WarningClasses | None = None
         self.aliasing: dict[str, dict[tuple[str, str], bool]] = {}
         self.glm_specs: dict[str, dict[str, str]] = {}
         self.findings: tuple[TriageFinding, ...] = ()
         self.subject_values: frozenset[str] = frozenset()
-        self.copies = _PrivateCopies()
+        # The values no output of this run may show, in every byte form: the secrets from the
+        # start, the subject values once the external store is read (_subject_values).
+        self.protected = ProtectedValues.of(_secret_values())
+        # The bindings whose committed file failed the subject scan; no text quoted from such a
+        # file is shown (_shown_warning, _findings).
+        self.scan_rejected: set[tuple[str, str, str, str, str]] = set()
+        # Whether manifest.json or the evidence index, which no index row binds, failed the subject
+        # scan; nothing read from such a file is shown (_folder_scan, _result).
+        self.manifest_scan_failed = False
+        self.index_scan_failed = False
+        self.release: tuple[str, str] | None = None
+        self.store_reason: str | None = None
+        # The private copies are made on first use, outside the checkout and both stores as the
+        # caller gave them (AAP 0.8.3), so a folder refused before any native read needs none.
+        self.scratch_outside = (paths.repo_root, self.root, self.external)
+        self.copies: _PrivateCopies | None = None
 
     def add(self, row: str, text: str) -> None:
         self.reasons.append(_reason(row, text))
 
     # --- reading ------------------------------------------------------------------------------
 
+    def _copy(self, area: str, relative: str, data: bytes) -> Path:
+        """A private copy of verified bytes for a reader that takes a path.
+
+        Raises:
+            OutputPathError: The temporary directory lies inside the checkout or a store.
+            OSError: The copy cannot be made. Either is qualify's own I/O failure, never a fault
+                of the file, so it is not a reason.
+        """
+        if self.copies is None:
+            self.copies = _PrivateCopies(self.scratch_outside)
+        return self.copies.write(area, relative, data)
+
     def _native(self, area: str, relative: str, data: bytes) -> NativeTable | None:
         cache = (area, relative)
         if cache not in self.natives:
+            copy = self._copy(area, relative, data)
             try:
-                self.natives[cache] = _read_native(self.copies.write(area, relative, data))
+                self.natives[cache] = _read_native(copy)
             except Exception:  # noqa: BLE001 - any reader failure leaves the file unreadable
                 self.natives[cache] = None
         return self.natives[cache]
@@ -2952,10 +4439,19 @@ class _Admitter:
     # --- the stages ------------------------------------------------------------------------------
 
     def run(self) -> Admission:
+        """Admit the folder and remove the private copies.
+
+        Raises:
+            OutputPathError: The temporary directory for the private copies lies inside the
+                checkout or a store.
+            OSError: A private copy cannot be made or the copies cannot be removed.
+        """
         try:
             self._admit()
+            self._folder_scan()
         finally:
-            self.copies.close()
+            if self.copies is not None:
+                self.copies.close()
         return self._result()
 
     def _admit(self) -> None:
@@ -2967,18 +4463,24 @@ class _Admitter:
             self.add("5", f"the pinned cardinality cannot be read from the shipped log: {exc}")
             return
         self._committed_files()
-        self._evidence_file()
         if not self._index():
             return
+        self._evidence_file()
         self._external()
         self._catalog()
         self._tables()
+        # The pinned shapes and row counts hold in both scopes: committed-only validation checks
+        # every admitted table as full admission does (AAP 0.6.4 validate_references).
+        self._shapes()
         self._subject_values()
+        self._subject_scan()
         if self.scope == "full":
             self._bindings()
             self._acceptance()
+            self._sas_environment()
             self._bridge()
             self._aliasing()
+            self._freq_cross_check()
             self._findings()
 
     def _manifest(self) -> bool:
@@ -3008,44 +4510,73 @@ class _Admitter:
             return False
         self.manifest = manifest
         self.manifest_sha = _sha256(data)
+        self.manifest_bytes = data
         return True
 
     def _committed_files(self) -> None:
-        seen: set[str] = set()
-        for entry in self.manifest["files"]:
+        """Open, hash and count every committed ``files`` entry (row 3).
+
+        A listed path is unvalidated manifest text, so a reason names the entry by its ordinal,
+        ``files[N]`` as :func:`validate_manifest` counts them, and never repeats the path.
+        """
+        seen: dict[str, int] = {}
+        for number, entry in enumerate(self.manifest["files"], start=1):
             if not entry["committed"]:
                 continue
+            where = f"manifest files[{number}]"
             path = entry["path"]
-            if path in seen:
-                self.add("3", f"{path} is listed twice in the manifest")
+            try:
+                _relative_parts(path)
+            except InputDataError:
+                self.add(
+                    "3",
+                    f"{where} lists a path that is not golden-relative: it is absolute or holds "
+                    "an empty, '.' or '..' component",
+                )
                 continue
-            seen.add(path)
+            if path in seen:
+                self.add("3", f"{where} lists the same path as files[{seen[path]}]")
+                continue
+            seen[path] = number
             data, problem = self._read(self.root, path)
             if data is None:
-                self.add("3", f"the listed committed file {path} {problem}")
+                self.add("3", f"the committed file {where} lists {problem}")
                 continue
             if len(data) != entry["bytes"] or _sha256(data) != entry["sha256"]:
-                self.add("3", f"{path}: its SHA-256 or size differs from the manifest")
+                self.add("3", f"{where}: its SHA-256 or size differs from the manifest")
                 continue
             rows = self._rows("golden", path, entry["format"], data)
             if rows is None:
-                self.add("3", f"{path}: its rows cannot be counted as {entry['format']}")
+                self.add("3", f"{where}: its rows cannot be counted as {entry['format']}")
                 continue
             if rows != entry["rows"]:
-                self.add("3", f"{path}: its row count differs from the manifest")
+                self.add("3", f"{where}: its row count differs from the manifest")
                 continue
             self.committed_bytes[path] = data
 
     def _evidence_file(self) -> None:
+        """Bind the recomputation evidence to the indexed ``final recomputation_evidence json``
+        row (AAP 0.5.8, 0.6.4).
+
+        The bytes used are those :meth:`_committed_rows` read below the references root and
+        verified against that row; no manifest path opens a file. The manifest's ``evidence``
+        entry must name the row's path and SHA-256, and an explicit ``--evidence`` file, read
+        through the same no-follow walk, must hold the same bytes; either disagreement is row 3.
+        Without an ``evidence`` entry a present evidence file is ignored with a warning.
+        """
         entry = self.manifest.get("evidence")
+        identity = ("final", "recomputation_evidence", "", "json", "")
+        row = self.index_rows.get(identity)
+        bound = self.bound.get(identity)
+        explicit, problem = None, None
         if self.evidence_path is not None:
-            target = self.evidence_path
-        else:
-            target = self.root / (entry["path"] if entry else "recomputation_evidence.json")
-        absolute = Path(os.path.abspath(target))
-        data, problem = self._read(absolute.parent, absolute.name)
+            absolute = Path(os.path.abspath(self.evidence_path))
+            explicit, problem = self._read(absolute.parent, absolute.name)
         if entry is None:
-            if data is not None:
+            default = None
+            if self.evidence_path is None and bound is None:
+                default = self._read(self.root, _DEFAULT_EVIDENCE_NAME)[0]
+            if bound is not None or explicit is not None or default is not None:
                 self.reasons.append(
                     _warning(
                         "an evidence file is present but the manifest has no evidence entry, so "
@@ -3053,38 +4584,83 @@ class _Admitter:
                     )
                 )
             return
-        if data is None:
-            self.add("3", f"the evidence file the manifest's evidence entry names {problem}")
-        elif _sha256(data) != entry["sha256"]:
-            self.add("3", "the manifest's evidence entry does not match the evidence file opened")
-        else:
-            self.evidence_bytes = data
+        if row is None:
+            # The unbound or duplicated index row already stands as a missing required file.
+            return
+        if entry["path"] != row.path or entry["sha256"] != row.sha256:
+            self.add(
+                "3",
+                "the manifest's evidence entry does not match the indexed recomputation evidence: "
+                "its path or SHA-256 differs from the index row",
+            )
+            return
+        if bound is None:
+            self.add(
+                "3",
+                "the evidence file the manifest's evidence entry names is missing, is not a "
+                "contained regular file or does not match its index row",
+            )
+            return
+        if self.evidence_path is not None and explicit != bound:
+            self.add(
+                "3",
+                f"the --evidence file {problem}"
+                if explicit is None
+                else "the --evidence file is not the indexed evidence file the manifest's "
+                "evidence entry binds",
+            )
+            return
+        self.evidence_bytes = bound
 
     def _index(self) -> bool:
-        entries = [
-            entry
-            for entry in self.manifest["files"]
-            if entry["committed"]
-            and entry["format"] == "csv"
-            and entry["keys"] == list(_INDEX_KEYS)
-        ]
-        if len(entries) != 1:
-            self.add("5", f"the manifest binds {len(entries)} evidence indexes, not one")
+        # The index is identified by its verified contents, never by a manifest schema signature
+        # or a file name (AAP 0.2.6): exactly one hash-verified committed manifest entry must parse
+        # as a CSV with the evidence-index columns. Its manifest metadata is checked separately.
+        candidates: dict[str, dict[str, Any]] = {}
+        for entry in self.manifest["files"]:
+            path = entry["path"] if entry["committed"] else None
+            if (
+                path is not None
+                and path not in candidates
+                and _is_evidence_index(self.committed_bytes.get(path))
+            ):
+                candidates[path] = entry
+        if len(candidates) != 1:
+            self.add(
+                "5",
+                f"{len(candidates)} hash-verified committed manifest entries are evidence indexes "
+                "(a CSV with exactly the evidence-index columns), not one",
+            )
             return False
-        self.index_path = entries[0]["path"]
-        data = self.committed_bytes.get(self.index_path)
-        if data is None:
-            return False
-        rows = self._parse_index(data)
+        self.index_path, entry = next(iter(candidates.items()))
+        if entry["format"] != "csv" or entry["keys"] != list(_INDEX_KEYS):
+            self.add(
+                "5",
+                "the evidence index's manifest entry is not of format csv with the keys "
+                f"{' '.join(_INDEX_KEYS)}",
+            )
+        rows = self._parse_index(self.committed_bytes[self.index_path])
         if rows is None:
             return False
         counts = Counter(row.identity for row in rows)
-        duplicated = sum(1 for count in counts.values() if count > 1)
+        duplicated = sorted(identity for identity, count in counts.items() if count > 1)
         if duplicated:
-            self.add("5", f"{duplicated} evidence-index bindings are duplicated")
+            # Only labels of known bindings are shown; an unknown row's role and table are
+            # supplier text and stand counted under the unknown-role reason below.
+            shown = [_identity_label(i) for i in duplicated if i in _BINDING_BY_IDENTITY]
+            self.add(
+                "5",
+                _count(
+                    len(duplicated),
+                    "evidence-index binding is duplicated",
+                    "evidence-index bindings are duplicated",
+                )
+                + (f": {', '.join(shown)}" if shown else ""),
+            )
         unknown = [row for row in rows if row.identity not in _BINDING_BY_IDENTITY]
         if unknown:
-            self.add("5", f"{len(unknown)} evidence-index rows bind no known evidence role")
+            rows_text = _count(len(unknown), "evidence-index row binds", "evidence-index rows bind")
+            self.add("5", f"{rows_text} no known evidence role")
         for row in rows:
             binding = _BINDING_BY_IDENTITY.get(row.identity)
             if binding is not None and binding.committed != row.committed:
@@ -3106,8 +4682,13 @@ class _Admitter:
             )
         ]
         if missing:
-            names = ", ".join(sorted({f"{b.run} {b.role} {b.format}" for b in missing})[:12])
-            self.add("5", f"{len(missing)} required evidence files are not bound: {names}")
+            names = ", ".join(_identity_label(binding.identity) for binding in missing)
+            files = _count(
+                len(missing),
+                "required evidence file is not bound",
+                "required evidence files are not bound",
+            )
+            self.add("5", f"{files}: {names}")
         attempts: dict[str, set[str]] = {}
         for row in rows:
             attempts.setdefault(row.run, set()).add(row.attempt_id)
@@ -3138,10 +4719,29 @@ class _Admitter:
             except ValueError:
                 bad += 1
         if bad:
-            self.add("5", f"{bad} evidence-index rows are malformed")
+            self.add(
+                "5",
+                _count(bad, "evidence-index row is malformed", "evidence-index rows are malformed"),
+            )
         return rows
 
     def _committed_rows(self, rows: list[_IndexRow]) -> None:
+        # One file serves one binding. A file that rows of different identities name, in either
+        # store, would let one artefact stand for two (a listing as its own control), so none of
+        # those rows is bound.
+        identities: dict[tuple[bool, str], set[tuple[str, str, str, str, str]]] = {}
+        for row in rows:
+            identities.setdefault((row.committed, row.path), set()).add(row.identity)
+        shared = {place for place, found in identities.items() if len(found) > 1}
+        if shared:
+            self.add(
+                "5",
+                f"{_count(len(shared), 'file is', 'files are')} named by "
+                "evidence-index rows of more than one binding, so none of those rows is bound",
+            )
+            for row in rows:
+                if (row.committed, row.path) in shared:
+                    self.index_rows.pop(row.identity, None)
         manifest_paths = {
             entry["path"]: entry for entry in self.manifest["files"] if entry["committed"]
         }
@@ -3150,11 +4750,15 @@ class _Admitter:
             if not row.committed:
                 continue
             indexed.add(row.path)
+            if row.identity not in _BINDING_BY_IDENTITY:
+                # Counted by _index already; its role is unvalidated text, never named here.
+                continue
+            label = f"the {row.run} {row.role} {row.format} file"
             data = self.committed_bytes.get(row.path)
             if data is None and row.path not in manifest_paths:
                 data, problem = self._read(self.root, row.path)
                 if data is None:
-                    self.add("5", f"the indexed committed file {row.path} {problem}")
+                    self.add("5", f"{label} the index binds {problem}")
                     continue
             if data is None:
                 continue
@@ -3164,15 +4768,26 @@ class _Admitter:
                 entry = manifest_paths.get(row.path)
                 if entry is None or entry["sha256"] != row.sha256 or entry["format"] != row.format:
                     self.add(
-                        "5", f"the index binds {row.path}, which the manifest does not list so"
+                        "5",
+                        f"the index binds {label} to a path the manifest does not list with that "
+                        "digest and format",
                     )
                     continue
+                declared = _manifest_keys(row.role)
+                if declared is not None and entry["keys"] != list(declared):
+                    self.add(
+                        "5",
+                        f"{row.run} {row.table or row.role} {row.format}: the manifest's keys are "
+                        f"not the key {' '.join(declared)}",
+                    )
             if row.identity in self.index_rows:
                 self.bound[row.identity] = data
         unlisted_manifest = set(manifest_paths) - indexed - {self.index_path}
         if unlisted_manifest:
             self.add(
-                "5", f"the manifest lists {len(unlisted_manifest)} files the index does not bind"
+                "5",
+                f"the manifest lists {_count(len(unlisted_manifest), 'file')} the index does not "
+                "bind",
             )
         try:
             present = set(list_contained(self.root))
@@ -3181,7 +4796,12 @@ class _Admitter:
             return
         unlisted = present - indexed - {"manifest.json", self.index_path}
         if unlisted:
-            self.add("5", f"{len(unlisted)} files in the golden folder are not listed in the index")
+            files = _count(
+                len(unlisted),
+                "file in the golden folder is not listed",
+                "files in the golden folder are not listed",
+            )
+            self.add("5", f"{files} in the index")
         for table, name in zip(_LOADER_TABLES, LOADER_CSV_NAMES, strict=True):
             row = self.index_rows.get(("final", table, table, "csv", ""))
             if row is not None and row.path != name:
@@ -3214,9 +4834,21 @@ class _Admitter:
                 "no external evidence store was supplied (--external-evidence or "
                 "$WPCT_EXTERNAL_EVIDENCE), so the subject-level evidence cannot be admitted",
             )
+            self.store_reason = self.reasons[-1].text
             return
         if not _is_directory(self.external):
             self.add("5", "the external evidence store is not a directory reached without links")
+            self.store_reason = self.reasons[-1].text
+            self.external = None
+            return
+        placement = self._store_placement(self.external)
+        if placement is not None:
+            self.add(
+                "5",
+                f"the external evidence store {placement}, so no subject-level evidence is read "
+                "from it",
+            )
+            self.store_reason = self.reasons[-1].text
             self.external = None
             return
         # External entries carry no path (K17), so they pair with index rows as a multiset of
@@ -3252,7 +4884,29 @@ class _Admitter:
             self.bound[row.identity] = data
         unmatched = sum((external_entries - matched).values())
         if unmatched:
-            self.add("5", f"the manifest lists {unmatched} external files the index does not bind")
+            self.add(
+                "5",
+                f"the manifest lists {_count(unmatched, 'external file')} the index does not bind",
+            )
+
+    def _store_placement(self, external: Path) -> str | None:
+        """Why the external store ``external`` may not be read, or None (AAP 0.5.8, 0.8.3).
+
+        Subject-level files live outside the checkout and apart from the golden folder, so the
+        resolved store may not lie in the checkout, and it and ``--references`` may not lie one
+        in the other, compared both ways.
+        """
+        try:
+            store = Path(os.path.abspath(external)).resolve()
+            references = Path(os.path.abspath(self.root)).resolve()
+            checkout = Path(os.path.abspath(self.paths.repo_root)).resolve()
+        except (OSError, RuntimeError):
+            return "or --references cannot be resolved"
+        if store.is_relative_to(checkout):
+            return "lies inside the checkout"
+        if store.is_relative_to(references) or references.is_relative_to(store):
+            return "and --references lie one inside the other"
+        return None
 
     def _raw_copy(self, row: _IndexRow) -> None:
         committed = self.bound.get(row.identity)
@@ -3261,7 +4915,7 @@ class _Admitter:
         if not _SHA256.fullmatch(row.raw_sha256):
             self.add("5", f"the {row.run} {row.role} index row has no raw_sha256")
             return
-        data, problem = self._read(self.external, f"raw/{Path(row.path).name}")
+        data, problem = self._read(self.external, raw_copy_path(row.path))
         if data is None:
             self.add("5", f"the raw copy of the {row.run} {row.role} {problem}")
             return
@@ -3278,6 +4932,9 @@ class _Admitter:
         self.bound[("raw", *row.identity[1:])] = data
 
     def _catalog(self) -> None:
+        """Read ``external_columns.csv`` (row 5): every row names an external native binding, a
+        SAS column name, a type and a storage width SAS stores; each external table's columns
+        are listed once each, exactly its reference table's columns with their types."""
         data = self.bound.get(("final", "external_columns", "", "csv", ""))
         if data is None:
             return
@@ -3289,18 +4946,56 @@ class _Admitter:
         if tuple(header) != EXTERNAL_COLUMNS_COLUMNS:
             self.add("5", "external_columns.csv does not have the column-catalog columns")
             return
-        bad = 0
+        external = {
+            (binding.role, binding.run, binding.table, binding.stratum): binding
+            for binding in REQUIRED_EVIDENCE
+            if not binding.committed and binding.format == "sas7bdat"
+        }
+        bad = stray = 0
         for record in records:
             value = dict(zip(header, record, strict=True))
-            if value["type"] not in ("num", "char") or not value["length"].isdigit():
-                bad += 1
-                continue
             key = (value["role"], value["run"], value["table"], value["stratum"])
-            self.catalog.setdefault(key, []).append(
-                NativeColumn(value["column"], value["type"], int(value["length"]))
-            )
+            column = _catalog_column(value)
+            if key not in external:
+                stray += 1
+            elif column is None:
+                bad += 1
+            else:
+                self.catalog.setdefault(key, []).append(column)
         if bad:
-            self.add("5", f"external_columns.csv has {bad} malformed rows")
+            self.add("5", f"external_columns.csv has {_count(bad, 'malformed row')}")
+        if stray:
+            self.add(
+                "5",
+                f"external_columns.csv has {_count(stray, 'row')} on no external native table",
+            )
+        for key, binding in external.items():
+            label = f"{binding.run} {binding.table}"
+            if binding.stratum:
+                label = f"{label} ({binding.stratum})"
+            spec = REFERENCE_TABLES["glm_input" if binding.role == "glm_input" else binding.role]
+            columns = self.catalog.get(key, [])
+            names = Counter(column.name.upper() for column in columns)
+            repeated = sorted(name for name, count in names.items() if count > 1)
+            if repeated:
+                self.add(
+                    "5",
+                    f"external_columns.csv lists a column of the {label} more than once: "
+                    f"{', '.join(repeated)}",
+                )
+            described = {column.name.upper(): column.type for column in columns}
+            wanted = {column.name.upper(): column.type for column in spec.columns}
+            if described != wanted:
+                differing = sorted(
+                    name
+                    for name in set(described) | set(wanted)
+                    if described.get(name) != wanted.get(name)
+                )
+                self.add(
+                    "5",
+                    f"external_columns.csv does not describe exactly the columns and types of the "
+                    f"{label}: {', '.join(differing)}",
+                )
 
     def _table_files(self) -> list[tuple[str, str, str, str]]:
         """The (run, role, table, stratum) of every bound HEX16 table this scope admits."""
@@ -3339,11 +5034,27 @@ class _Admitter:
             if native is not None:
                 self.native_tables[(run, table)] = native
             spec = REFERENCE_TABLES["glm_input" if role == "glm_input" else role]
-            built = _build_sas_table(
-                table, spec, stratum, hex_table, native, self.decoder, self.reasons
-            )
+            decoder = self.decoder
+            if decoder is None and native is not None:
+                # Without the verified decoder no missing cell can be decoded: the pair is
+                # cross-checked through the table it gives itself, as a baseline pair is, so an
+                # undecodable missing cell is never counted as a HEX16 and native disagreement.
+                label = f"{table}{f' ({stratum})' if stratum else ''}"
+                decoder, problems = _pair_decoder(label, spec, hex_table, native)
+                for problem in problems:
+                    self.add("5", problem)
+            built = _build_sas_table(table, spec, stratum, hex_table, native, decoder, self.reasons)
             if built is not None:
                 self.tables[(run, table)] = built
+        if self.decoder is None:
+            # The one reason the checks that read HEX16 values stand on while they are not run.
+            self.add(
+                "5",
+                "missing cells cannot be decoded: the decoder check did not pass, so the HEX16 "
+                "values are not established; each HEX16 and native pair's missing cells are "
+                "checked only against one another, and the GLM input counts, the _FREQ_ "
+                "cross-check and aliasing are not evaluated",
+            )
 
     def _hex(self, run: str, role: str, table: str, stratum: str) -> HexTable | None:
         identity = (run, role, table, "hex16", stratum)
@@ -3356,27 +5067,94 @@ class _Admitter:
             parsed, problems = parse_hex16_file(data, spec.key)
             for problem in problems:
                 self.add("5", f"{run} {table}: {problem}")
+            if parsed is not None:
+                self._declared_columns(
+                    identity, parsed.header, self._bound_native(run, role, table, stratum)
+                )
         self.hex_cache[identity] = parsed
         return parsed
 
     def _csv_check(self, run: str, role: str, table: str, stratum: str) -> None:
-        data = self.bound.get((run, role, table, "csv", stratum))
+        """The table CSV check of :func:`check_table_csv` and its manifest columns (row 5)."""
+        identity = (run, role, table, "csv", stratum)
+        data = self.bound.get(identity)
         if data is None:
             return
         spec = REFERENCE_TABLES["glm_input" if role == "glm_input" else role]
+        native = self._bound_native(run, role, table, stratum)
+        rows = (
+            None
+            if self.cardinality is None
+            else spec.expected_rows(self.cardinality, stratum or None)
+        )
+        problems = check_table_csv(
+            data,
+            spec.name,
+            rows=rows,
+            native_columns=None if native is None else [column.name for column in native.columns],
+        )
+        for problem in problems:
+            self.add("5", f"{run} {table} CSV: {problem}")
         try:
             header = _parse_csv(data)[0]
-        except ValueError as exc:
-            self.add("5", f"{run} {table} CSV {exc}")
+        except ValueError:
             return
-        numeric = [
-            name
-            for name in header
-            if spec.column_type(name) == "num"
-            or (spec.extra_numeric and spec.column_type(name) is None)
-        ]
-        for problem in check_csv_bytes(data, numeric):
-            self.add("5", f"{run} {table} CSV: {problem}")
+        self._declared_columns(identity, header, native)
+
+    def _bound_native(self, run: str, role: str, table: str, stratum: str) -> NativeTable | None:
+        """The bound native file of a table, or ``None``; :meth:`_native_of` reports its faults."""
+        identity = (run, role, table, "sas7bdat", stratum)
+        data = self.bound.get(identity)
+        row = self.index_rows.get(identity)
+        if data is None or row is None:
+            return None
+        return self._native("golden" if row.committed else "external", row.path, data)
+
+    def _declared_columns(
+        self,
+        identity: tuple[str, str, str, str, str],
+        header: Sequence[str],
+        native: NativeTable | None,
+    ) -> None:
+        """The manifest's ``columns`` of a committed CSV or HEX16 table file (row 5).
+
+        As the driver declares them, they are the file's header, in order, each column with the
+        SAS type and storage length of its native column, or its reference type when the run binds
+        no native file; a HEX16 pattern column, ``<KEY>_hex16`` included, is text 16 wide.
+        """
+        run, role, table, file_format, _stratum = identity
+        row = self.index_rows.get(identity)
+        if row is None or not row.committed:
+            return
+        entry = next(
+            (e for e in self.manifest["files"] if e["committed"] and e["path"] == row.path), None
+        )
+        if entry is None or entry["format"] != file_format:
+            return
+        spec = REFERENCE_TABLES["glm_input" if role == "glm_input" else role]
+        stored = {} if native is None else {column.name.upper(): column for column in native.columns}
+        keys = {name.upper() for name in spec.key}
+        expected: list[tuple[str, str, int | None]] = []
+        for name in header:
+            if file_format == "hex16" and name.upper() not in keys:
+                expected.append((name, "char", 16))
+                continue
+            column = stored.get(name.upper())
+            if column is not None:
+                expected.append((name, column.type, column.length))
+            else:
+                kind = spec.column_type(name) or ("num" if spec.extra_numeric else "char")
+                expected.append((name, kind, None))
+        declared = [(column["name"], column["type"], column["length"]) for column in entry["columns"]]
+        if len(declared) != len(expected) or any(
+            have[:2] != want[:2] or (want[2] is not None and have[2] != want[2])
+            for have, want in zip(declared, expected, strict=True)
+        ):
+            self.add(
+                "5",
+                f"{run} {table} {file_format}: the manifest's columns are not the file's header "
+                "with its SAS types and storage lengths",
+            )
 
     def _native_of(self, run: str, role: str, table: str, stratum: str) -> NativeTable | None:
         identity = (run, role, table, "sas7bdat", stratum)
@@ -3411,7 +5189,8 @@ class _Admitter:
         return native
 
     def _bindings(self) -> None:
-        """Bind the inputs, the launcher and its settings copy to the capture revision (row 5)."""
+        """Bind the inputs, the launcher and its settings copy to the capture revision, and the
+        launcher instrumentation diff to its baseline revision and RUNBOOK section 11 (row 5)."""
         manifest = self.manifest
         inputs = manifest["inputs"]
         repo = self.paths.repo_root
@@ -3431,41 +5210,136 @@ class _Admitter:
             name for name, path in _MACRO_INPUTS.items() if digest(path) != inputs["macros"][name]
         ]
         if differing:
-            self.add("5", f"inputs.macros differs from the repository for {len(differing)} macros")
+            self.add(
+                "5",
+                f"inputs.macros differs from the repository for {_count(len(differing), 'macro')}",
+            )
         tested = manifest["run"]["git_sha_tested"]
-        launcher = _blob_bytes(tested, _LAUNCHER_RELATIVE, repo)
-        if launcher is None:
-            self.add("5", "the launcher has no blob at run.git_sha_tested")
-        elif _sha256(launcher) != inputs["launcher_sha256"]:
-            self.add("5", "inputs.launcher_sha256 is not the launcher's blob at run.git_sha_tested")
-        if not is_ancestor(tested, "HEAD", repo):
-            self.add("5", "run.git_sha_tested is not an ancestor of HEAD")
+        shown = _blob_run(tested, _LAUNCHER_RELATIVE, repo)
+        launcher = shown.stdout if shown is not None and shown.ok else None
+        # Once git gives no answer (not on PATH, not startable, timed out) nothing is known of
+        # run.git_sha_tested: one reason names that cause rather than reasons blaming the manifest,
+        # and no further git command is started, so a hanging git costs one timeout.
+        unanswered = None if shown is None or shown.answered else shown.cause
+        if unanswered is not None:
+            self.add(
+                "5",
+                f"the launcher and HEAD cannot be checked against run.git_sha_tested: {unanswered}",
+            )
+        else:
+            if launcher is None:
+                self.add("5", "the launcher has no blob at run.git_sha_tested")
+            elif _sha256(launcher) != inputs["launcher_sha256"]:
+                self.add(
+                    "5", "inputs.launcher_sha256 is not the launcher's blob at run.git_sha_tested"
+                )
+            ancestry = _ancestry_run(tested, "HEAD", repo)
+            if ancestry is None or ancestry.exit_status == 1:
+                self.add("5", "run.git_sha_tested is not an ancestor of HEAD")
+            elif not ancestry.ok:
+                self.add(
+                    "5",
+                    "git cannot tell whether run.git_sha_tested is an ancestor of HEAD: "
+                    f"{ancestry.cause}",
+                )
+                if not ancestry.answered:
+                    unanswered = ancestry.cause
         uploaded = self.bound.get(("final", "launcher_uploaded", "", "text", ""))
         raw_settings = self.bound.get(("raw", "launcher_settings_diff", "", "text", ""))
         if launcher is not None and uploaded is not None and raw_settings is not None:
             numfmt = manifest["sas"]["options"]["wpct_numfmt"]
-            for problem in _settings_problems(launcher, uploaded, raw_settings, numfmt):
+            for problem in _settings_problems(
+                launcher, uploaded, raw_settings, numfmt, attempt=manifest["run"]["attempt"]
+            ):
                 self.add("5", problem)
         if any(row.run == "baseline" for row in self.index_rows.values()):
             raw_instrumentation = self.bound.get(
                 ("raw", "launcher_instrumentation_diff", "", "text", "")
             )
-            runbook = _blob_bytes(tested, _RUNBOOK_RELATIVE, repo)
-            if raw_instrumentation is None or runbook is None:
-                self.add(
-                    "5", "the launcher instrumentation diff or RUNBOOK section 11 is unavailable"
-                )
-            elif _hunk_text(raw_instrumentation.decode("latin-1")) != _runbook_hunks(
-                runbook.decode("latin-1")
-            ):
+            runbook = (
+                None if unanswered is not None else _blob_bytes(tested, _RUNBOOK_RELATIVE, repo)
+            )
+            if raw_instrumentation is None or runbook is None or launcher is None:
                 self.add(
                     "5",
-                    "the launcher instrumentation diff differs from the RUNBOOK section 11 hunks",
+                    "the launcher instrumentation diff, or the launcher or RUNBOOK section 11 at "
+                    "run.git_sha_tested, is unavailable",
                 )
+            else:
+                _baseline, problems = bind_instrumentation_diff(
+                    tested, launcher, raw_instrumentation, runbook, repo
+                )
+                for problem in problems:
+                    self.add("5", problem)
 
     def _text(self, run: str, role: str) -> str | None:
         data = self.bound.get((run, role, "", "text", ""))
         return None if data is None else data.decode("latin-1")
+
+    def _sas_environment(self) -> None:
+        """Corroborate the manifest's ``sas`` block with the bound logs, and the bound control's and
+        baseline's environment with the final run's.
+
+        ``sas.sysvlong``, ``sas.sas_stat_release``, ``sas.encoding`` and the ``sas.options``
+        ``ENCODING``, ``LOCALE``, ``wpct_encoding`` and ``wpct_numfmt`` must each equal every value
+        the launcher's environment and settings records in the bound final program log state:
+        SYSVLONG, the SAS/STAT line of PROC PRODUCT_STATUS, SYSENCODING, ENCODING, LOCALE,
+        WPCT_ENCODING and WPCT_NUMFMT [WPCT-F.07.02_capture.sas:1168-1173]. ``java_version``,
+        ``saspy_version`` and ``iom_host_configured`` have no SAS-log record and stay recorded
+        strings. ``sas.host`` must equal every host record of the bound HEX16 log; a log without
+        one leaves the host a recorded string, as a supplier's may (AAP 0.5.8). The bound control
+        program log, and the baseline program log whenever baseline roles are bound, must state
+        the final run's environment (:func:`environment_agreement`, AAP 0.5.5, 0.5.6); a bound log
+        that is missing is acceptance's row-4 reason. A missing or disagreeing record is a row-5
+        reason naming the field, never its value. The verdict's release label is set only once
+        both release fields are corroborated (AAP 0.6.4, 0.6.6).
+        """
+        sas = self.manifest["sas"]
+        options = sas["options"]
+        hex16 = self._text("final", "hex16_log")
+        if hex16 is not None and any(host != sas["host"] for host in host_records(hex16)):
+            self.add(
+                "5", "sas.host differs from the SYSHOSTNAME of the bound HEX16 log's host record"
+            )
+        program = self._text("final", "program_log")
+        if program is None:
+            return
+        records = environment_records(program)
+        corroborated = set()
+        for key, expected, stated, record in (
+            ("sysvlong", sas["sysvlong"], "sysvlong", "SYSVLONG"),
+            (
+                "sas_stat_release",
+                sas["sas_stat_release"],
+                "sas_stat_release",
+                "SAS/STAT release of PROC PRODUCT_STATUS",
+            ),
+            ("encoding", sas["encoding"], "sysencoding", "SYSENCODING"),
+            ("options.ENCODING", options["ENCODING"], "encoding", "ENCODING"),
+            ("options.LOCALE", options["LOCALE"], "locale", "LOCALE"),
+            ("options.wpct_encoding", options["wpct_encoding"], "wpct_encoding", "WPCT_ENCODING"),
+            ("options.wpct_numfmt", options["wpct_numfmt"], "wpct_numfmt", "WPCT_NUMFMT"),
+        ):
+            values = records[stated]
+            if not values:
+                self.add(
+                    "5", f"sas.{key} is not corroborated: the bound program log states no {record}"
+                )
+            elif any(value != expected for value in values):
+                self.add("5", f"sas.{key} differs from the {record} the bound program log states")
+            else:
+                corroborated.add(key)
+        if {"sysvlong", "sas_stat_release"} <= corroborated:
+            self.release = (sas["sysvlong"], sas["sas_stat_release"])
+        bound_runs = [("control", "control_program_log")]
+        if any(row.run == "baseline" for row in self.index_rows.values()):
+            bound_runs.append(("baseline", "baseline_program_log"))
+        for run, role in bound_runs:
+            bound = self._text(run, role)
+            if bound is None:
+                continue
+            for problem in environment_agreement(program, bound, run="final", bound=run):
+                self.add("5", problem)
 
     def _acceptance(self) -> None:
         """Recompute every capture-acceptance condition from the bound artefacts (row 4)."""
@@ -3477,10 +5351,18 @@ class _Admitter:
         program = self._text("final", "program_log")
         hex16 = self._text("final", "hex16_log")
         listing = self._text("final", "program_listing")
-        if session is None or program is None or hex16 is None or listing is None:
-            self.add("4", "the final session, program or HEX16 log or the listing is missing")
-            return
-        for problem in completion_status(session):
+        # A missing artefact skips only the checks that read it; every other condition is still
+        # recomputed, so every admission reason is reported (AAP 0.6.4).
+        self._missing_texts(
+            "final",
+            (
+                ("session log", session),
+                ("program log", program),
+                ("HEX16 log", hex16),
+                ("program listing", listing),
+            ),
+        )
+        for problem in completion_status(session) if session is not None else ():
             self.add("4", problem)
         log = manifest["log"]
         session_row = self.index_rows.get(("final", "session_log", "", "text", ""))
@@ -3492,27 +5374,36 @@ class _Admitter:
             self.add("4", "the manifest's log entry does not name the bound session log")
         if log["syscc"] != 0:
             self.add("4", "the manifest's log.syscc is not 0")
-        errors = sum(len(error_lines(text)) for text in (session, program, hex16))
+        logs = [text for text in (session, program, hex16) if text is not None]
+        errors = sum(len(error_lines(text)) for text in logs)
         if log["error_count"] != 0:
             self.add("4", "the manifest's log.error_count is not 0 (a partial capture)")
         if errors:
-            self.add(
-                "4", f"{errors} lines beginning ERROR stand in the session, program or HEX16 log"
-            )
-        elif log["error_count"] != errors:
+            for problem in _error_line_problems(
+                (("session", session), ("program", program), ("HEX16", hex16))
+            ):
+                self.add("4", problem)
+        elif len(logs) == 3 and log["error_count"] != errors:
             self.add("4", "the manifest's log.error_count differs from the logs")
         for name, text in (("session", session), ("program", program), ("HEX16", hex16)):
+            if text is None:
+                continue
             lines = row_count_warnings(text)
             if lines:
-                self.add("4", f"the {name} log holds {len(lines)} launcher row-count warnings")
+                self.add(
+                    "4",
+                    f"the {name} log holds {_count(len(lines), 'launcher row-count warning')}",
+                )
         for problem in check_staged_diff(self._text("final", "staged_diff") or "", "instrumented"):
             self.add("4", f"final staged copy: {problem}")
         self._control_acceptance(program, listing)
         self._baseline_acceptance()
-        self._shapes()
         self._glm_input_consistency()
         control_program = self._text("control", "control_program_log")
-        self.warnings = classify_warnings(
+        if session is None or program is None or hex16 is None:
+            # The warning classes and the manifest's log.warnings need all three logs.
+            return
+        lines = _warning_lines(
             session_log=session,
             program_log=program,
             hex16_log=hex16,
@@ -3520,54 +5411,121 @@ class _Admitter:
             capture_attempt=self.attempts.get("final", ""),
             control_attempt=self.attempts.get("control", ""),
         )
+        self.warnings = _warning_classes(lines)
+        self.shown_warnings = _warning_classes(
+            (kind, log, self._shown_warning(log, text)) for kind, log, text in lines
+        )
         if self.warnings.rejecting:
-            self.add("4", f"{len(self.warnings.rejecting)} warnings reject the capture")
-        for text in self.warnings.unexpected:
-            self.reasons.append(
-                _warning(f"unexpected capture warning: {_shown_log_text(text, self)}")
-            )
+            rejecting = _count(len(self.warnings.rejecting), "warning rejects", "warnings reject")
+            self.add("4", f"{rejecting} the capture")
+        for text in self.shown_warnings.unexpected:
+            self.reasons.append(_warning(f"unexpected capture warning: {text}"))
         if list(self.warnings.expected) != list(log["warnings"]):
             self.add(
                 "4", "the manifest's log.warnings differs from the expected warnings in the logs"
             )
 
-    def _control_acceptance(self, program: str, listing: str) -> None:
+    def _shown_warning(self, log: str, text: str) -> str:
+        """A warning line of the final ``log`` as a reason or the report may show it.
+
+        No text of a log that failed the subject scan is shown, and a line that holds a secret
+        value of this run or a subject value of the external store, in any byte form either takes
+        (:meth:`ProtectedValues.held_by` over the line's bytes), is replaced by a note saying so.
+        """
+        if ("final", _WARNING_LOG_ROLES[log], "", "text", "") in self.scan_rejected:
+            return _NOT_SHOWN_SCANNED
+        if self.protected.held_by(text):
+            return _NOT_SHOWN_PROTECTED
+        return text
+
+    def _control_acceptance(self, program: str | None, listing: str | None) -> None:
+        """Control acceptance and agreement; each check runs when the artefacts it reads are
+        bound, and every missing one is named."""
         control_session = self._text("control", "control_session_log")
         control_program = self._text("control", "control_program_log")
         control_listing = self._text("control", "control_listing")
         control_diff = self._text("control", "control_staged_diff")
-        if None in (control_session, control_program, control_listing, control_diff):
-            self.add("4", "the control logs, listing or staged diff are missing")
-            return
-        for problem in check_staged_diff(control_diff, "control"):
-            self.add("4", f"control staged copy: {problem}")
-        for problem in control_accepted(
-            control_session, control_program, control_listing, paths=self.paths
+        self._missing_texts(
+            "control",
+            (
+                ("session log", control_session),
+                ("program log", control_program),
+                ("listing", control_listing),
+                ("staged diff", control_diff),
+            ),
+        )
+        if control_diff is not None:
+            for problem in check_staged_diff(control_diff, "control"):
+                self.add("4", f"control staged copy: {problem}")
+        if (
+            control_session is not None
+            and control_program is not None
+            and control_listing is not None
         ):
-            self.add("4", f"control: {problem}")
-        for problem in control_agreement(
-            program,
-            control_program,
-            capture_attempt=self.attempts.get("final", ""),
-            control_attempt=self.attempts.get("control", ""),
-        ):
-            self.add("4", f"control agreement: {problem}")
-        for problem in listing_agreement(listing, control_listing):
-            self.add("4", f"control agreement: {problem}")
+            for problem in control_accepted(
+                control_session, control_program, control_listing, paths=self.paths
+            ):
+                self.add("4", f"control: {problem}")
+        if program is not None and control_program is not None:
+            for problem in control_agreement(
+                program,
+                control_program,
+                capture_attempt=self.attempts.get("final", ""),
+                control_attempt=self.attempts.get("control", ""),
+            ):
+                self.add("4", f"control agreement: {problem}")
+        if listing is not None and control_listing is not None:
+            for problem in listing_agreement(listing, control_listing):
+                self.add("4", f"control agreement: {problem}")
+
+    def _missing_texts(self, run: str, texts: Sequence[tuple[str, str | None]]) -> None:
+        """One row-4 reason naming every text artefact of ``run`` that is not bound."""
+        missing = [name for name, text in texts if text is None]
+        if missing:
+            verb = "is" if len(missing) == 1 else "are"
+            self.add("4", f"the {run} {', '.join(missing)} {verb} missing")
 
     def _baseline_acceptance(self) -> None:
+        """The baseline's acceptance recomputed from its own bound logs and listing (AAP 0.5.5,
+        0.5.6) whenever baseline roles are bound: completion, no ERROR lines, no row-count warning,
+        and agreement of its program log and listing with the bound control's, before its HEX16
+        files serve as the noninterference reference (baseline agreement)."""
         if not any(row.run == "baseline" for row in self.index_rows.values()):
             return
         session = self._text("baseline", "baseline_session_log")
         program = self._text("baseline", "baseline_program_log")
-        if session is None or program is None:
-            self.add("4", "the baseline session or program log is missing")
-            return
-        for problem in completion_status(session):
+        listing = self._text("baseline", "baseline_listing")
+        self._missing_texts(
+            "baseline",
+            (("session log", session), ("program log", program), ("listing", listing)),
+        )
+        for problem in completion_status(session) if session is not None else ():
             self.add("4", f"baseline: {problem}")
-        errors = len(error_lines(session)) + len(error_lines(program))
-        if errors:
-            self.add("4", f"baseline: {errors} lines beginning ERROR stand in its logs")
+        for problem in _error_line_problems((("session", session), ("program", program))):
+            self.add("4", f"baseline: {problem}")
+        for name, text in (("session", session), ("program", program)):
+            if text is None:
+                continue
+            lines = row_count_warnings(text)
+            if lines:
+                self.add(
+                    "4",
+                    f"baseline: the {name} log holds "
+                    f"{_count(len(lines), 'launcher row-count warning')}",
+                )
+        control_program = self._text("control", "control_program_log")
+        control_listing = self._text("control", "control_listing")
+        if program is not None and control_program is not None:
+            for problem in control_agreement(
+                program,
+                control_program,
+                capture_attempt=self.attempts.get("baseline", ""),
+                control_attempt=self.attempts.get("control", ""),
+            ):
+                self.add("4", f"baseline control agreement: {problem}")
+        if listing is not None and control_listing is not None:
+            for problem in listing_agreement(listing, control_listing):
+                self.add("4", f"baseline control agreement: {problem}")
         capture = {
             name: self.hex_tables.get(("final", name))
             for name in ("css_stats", "parameter_estimates", "css_anadata")
@@ -3590,7 +5548,8 @@ class _Admitter:
             self.add("4", f"baseline agreement: {problem}")
 
     def _shapes(self) -> None:
-        """Each table's columns, types, rows and rows per stratum (AAP 0.5.6 Shapes, Row counts)."""
+        """Each table's columns, types, rows and rows per stratum, and each baseline HEX16 file's
+        rows, against the pinned cardinality (AAP 0.5.6 Shapes, Row counts), in both scopes."""
         for (run, name), table in self.tables.items():
             native = self.native_tables.get((run, name))
             if native is None:
@@ -3609,6 +5568,8 @@ class _Admitter:
                 shape_ok = set(present) == set(fixed)
             if not shape_ok or any(present.get(key, kind) != kind for key, kind in fixed.items()):
                 self.add("4", f"{name}: its columns or types differ from the reference table shape")
+            if spec.extra_numeric:
+                self._matrix_shape(run, table)
             hex_rows = self.hex_tables[(run, name)].rows
             expected = spec.expected_rows(self.cardinality, table.stratum or None)
             if table.rows != expected or hex_rows != expected or len(native.frame) != expected:
@@ -3622,6 +5583,14 @@ class _Admitter:
                 }
                 if dict(counts) != expected_strata:
                     self.add("4", f"{name}: its rows per stratum differ from the pinned strata")
+            elif spec.name == "glm_input":
+                self._glm_input_shape(name, table, expected)
+        for (run, name), hex_table in self.hex_tables.items():
+            if run != "baseline":
+                continue
+            expected = REFERENCE_TABLES[name].expected_rows(self.cardinality)
+            if hex_table.rows != expected:
+                self.add("4", f"baseline {name}: HEX16 rows differ from the {expected} expected")
         compared = [
             self.tables.get(("final", name))
             for name in ("css_anadata", "css_stats", "summary_sums", "parameter_estimates")
@@ -3630,6 +5599,49 @@ class _Admitter:
             self.add("5", "empty comparison: no captured table was admitted")
         elif not any(table is not None and table.rows for table in compared):
             self.add("5", "empty comparison: the compared SAS tables hold no rows")
+
+    def _glm_input_shape(self, name: str, table: _SasTable, expected: int) -> None:
+        """One ``glm_input`` file holds only its bound stratum's rows, its key-derived count being
+        that stratum's pinned count, and ``_WPCT_SEQ``, which keeps the SAS record order, numbers
+        them 1 to that count, each once (AAP 0.5.4)."""
+        outside = sum(1 for row in range(table.rows) if _row_stratum(table, row) != table.stratum)
+        if outside:
+            self.add(
+                "4",
+                f"{name}: rows lie outside its bound stratum {table.stratum} ({outside} of "
+                f"{table.rows})",
+            )
+        sequence = table.num.get("_WPCT_SEQ", ())
+        numbers = sorted(_bits_float(pattern) for pattern in sequence if not _non_finite(pattern))
+        if len(sequence) != expected or numbers != [float(n) for n in range(1, expected + 1)]:
+            self.add(
+                "4",
+                f"{name}: its _WPCT_SEQ is not a permutation of 1 to {expected}, so it does not "
+                "give the SAS record order",
+            )
+
+    def _matrix_shape(self, run: str, matrix: _SasTable) -> None:
+        """Bind each stratum's XPX or InvXPX rows and columns, by label, to the same run's
+        ParameterEstimates parameters and the pinned response (AAP 0.5.4, 0.5.6 Shapes): an
+        unrelated, extra or missing matrix row or column is a shape difference."""
+        estimates = self.tables.get((run, "parameter_estimates"))
+        dependent = wpct_f_07_02.Config().c_var
+        for label in _STRATUM_LABELS:
+            parameters = None if estimates is None else _parameter_rows(estimates, label)
+            if not parameters:
+                cause = (
+                    "parameter_estimates was not admitted"
+                    if estimates is None
+                    else "parameter_estimates gives the stratum no parameters, or a Parameter "
+                    "label that is blank, unsplittable or repeated"
+                )
+                self.add(
+                    "5", f"{matrix.name} ({label}): its rows and columns cannot be bound: {cause}"
+                )
+                continue
+            problem = _bind_matrix(matrix, label, parameters, dependent)[1]
+            if problem:
+                self.add("4", problem)
 
     def _glm_input_consistency(self) -> None:
         nobs = self.tables.get(("final", "glm_nobs"))
@@ -3645,9 +5657,12 @@ class _Admitter:
                 "table was not admitted",
             )
             return
-        frames = {label: table.frame() for label, table in inputs.items() if table is not None}
-        for problem in glm_input_consistency(frames, nobs.frame(), classlevels.frame()):
-            self.add("4", problem)
+        if self.decoder is not None:
+            # Without the verified decoder the HEX16 values the counts read are not established
+            # (AAP 0.5.7); _tables states that they are not evaluated.
+            frames = {label: table.frame() for label, table in inputs.items() if table is not None}
+            for problem in glm_input_consistency(frames, nobs.frame(), classlevels.frame()):
+                self.add("4", problem)
         for label in _STRATUM_LABELS:
             texts: dict[str, set[str]] = {"where": set(), "class": set(), "model": set()}
             for row in range(nobs.rows):
@@ -3674,7 +5689,9 @@ class _Admitter:
         listing = self.texts.get(("final", "program_listing"))
         if program is None or listing is None:
             return
-        self.bridge, problems = compute_bridge(program, listing, paths=self.paths)
+        self.bridge, problems = compute_bridge(
+            program, listing, paths=self.paths, scratch_outside=self.scratch_outside
+        )
         for problem in problems:
             self.add("5", f"historical bridge: {problem}")
         if self.bridge is not None and self.bridge.as_manifest() != self.manifest["bridge"]:
@@ -3685,33 +5702,95 @@ class _Admitter:
             )
 
     def _aliasing(self) -> None:
+        if self.decoder is None:
+            # The HEX16 bits aliasing reads are not established without the verified decoder
+            # (AAP 0.5.7); _tables states that it is not evaluated.
+            return
         estimates = self.tables.get(("final", "parameter_estimates"))
         replica = self.tables.get(("final", "glm_replica_estimates"))
         inverse = self.tables.get(("final", "glm_invxpx"))
+        absent = [
+            name
+            for name, table in (
+                ("parameter_estimates", estimates),
+                ("glm_replica_estimates", replica),
+                ("glm_invxpx", inverse),
+            )
+            if table is None
+        ]
+        dependent = wpct_f_07_02.Config().c_var
         for label in _STRATUM_LABELS:
-            established = None
+            established, problem = None, f"missing evidence: {', '.join(absent)}, not admitted"
             if estimates is not None and replica is not None and inverse is not None:
-                established = _established_aliasing(label, estimates, replica, inverse)
-            if established is None:
-                self.add(
-                    "5",
-                    f"aliasing unestablished for {label}: the replica fit does not reproduce the "
-                    "captured ParameterEstimates by key and bits, or glm_invxpx cannot be read "
-                    "(missing evidence: glm_replica_estimates, glm_invxpx)",
+                established, problem = _established_aliasing(
+                    label, estimates, replica, inverse, dependent
                 )
+            if established is None:
+                self.add("5", f"aliasing unestablished for {label}: {problem}")
             else:
                 self.aliasing[label] = established
 
+    def _freq_cross_check(self) -> None:
+        """``summary_sums._FREQ_`` must equal the external ``css_anadata`` counts (row 5).
+
+        Both sides are SAS evidence, so this is part of full admission: it runs whatever the
+        Python run gave and before any quantity is compared (AAP 0.6.1, entry #3). A table that
+        was not admitted, or that lacks a stratum column, already stands as its own reason, and
+        without the verified decoder the check is not evaluated, as :meth:`_tables` states.
+        """
+        sums = self.tables.get(("final", "summary_sums"))
+        anadata = self.tables.get(("final", "css_anadata"))
+        if (
+            self.decoder is None
+            or sums is None
+            or anadata is None
+            or not sums.has("_FREQ_")
+            or not all(anadata.has(column) for column in _SPEC_ANADATA.count_strata)
+        ):
+            return
+        positions = [
+            anadata.spec.key.index(column) if column in anadata.spec.key else None
+            for column in _SPEC_ANADATA.count_strata
+        ]
+        counts: Counter[tuple[Any, ...]] = Counter()
+        for row in range(anadata.rows):
+            parts = []
+            for column, position in zip(_SPEC_ANADATA.count_strata, positions, strict=True):
+                parts.append(
+                    anadata.keys[row][position]
+                    if position is not None
+                    else anadata.patterns(column)[row]
+                )
+            counts[tuple(parts)] += 1
+        freq = sums.patterns("_FREQ_")
+        differing = sum(
+            1
+            for row, key in enumerate(sums.keys)
+            if _non_finite(freq[row]) or _bits_float(freq[row]) != counts.get(key, 0)
+        )
+        if differing or set(counts) != set(sums.keys):
+            self.add(
+                "5",
+                "summary_sums._FREQ_ differs from the per-stratum counts of the external "
+                "css_anadata",
+            )
+
     def _findings(self) -> None:
+        """Admit the triage findings; a row whose cause or detail holds a secret value or a
+        subject value of the external store is rejected under row 5 and never admitted. No row of
+        a findings file that failed the subject scan, a row-5 reason already, is admitted, so
+        none of its text is shown."""
         if "evidence" not in self.manifest:
             return
-        data = self.bound.get(("final", "triage_findings", "", "csv", ""))
+        identity = ("final", "triage_findings", "", "csv", "")
+        data = self.bound.get(identity)
         if data is None:
             return
-        findings, problems = _parse_findings(data)
+        findings, problems = _parse_findings(data, protected=self.protected)
         for problem in problems:
             self.add("5", f"triage_findings.csv: {problem}")
-        self.findings = findings
+        if identity not in self.scan_rejected:
+            self.findings = findings
 
     # --- the result ---------------------------------------------------------------------------
 
@@ -3724,6 +5803,66 @@ class _Admitter:
                 if table.has(column):
                     values.update(value for value in table.texts(column) if value)
         self.subject_values = frozenset(values)
+        self.protected = ProtectedValues.of(_secret_values(), self.subject_values)
+
+    def _subject_scan(self) -> None:
+        """Back each committed index row's ``subject_scan`` label with the scan it records.
+
+        The index records ``pass`` for every row it admits (AAP 0.5.8); here a bound committed
+        file passes only when its bytes hold no subject value of the external store and no secret
+        value of this run (as a whole token), in any byte form either takes
+        (:meth:`ProtectedValues.held_by`), and a table file has no ``STUDYID`` or ``USUBJID``
+        column. A failure is row 5 and names the binding, never the value, and no text quoted from
+        the file is shown. In the committed scope no store is read, so only secrets and columns
+        are scanned.
+        """
+        for identity in sorted(self.index_rows):
+            row = self.index_rows[identity]
+            data = self.bound.get(identity)
+            if not row.committed or data is None:
+                continue
+            if self.protected.held_by(data) or {"STUDYID", "USUBJID"} & self._column_names(
+                row, data
+            ):
+                self.scan_rejected.add(identity)
+                self.add(
+                    "5",
+                    f"{_identity_label(identity)}: the committed file fails the subject scan its "
+                    "index row records as passed",
+                )
+
+    def _folder_scan(self) -> None:
+        """Scan the folder's own committed files, ``manifest.json`` and the evidence index, which
+        no index row binds (AAP 0.5.8), as :meth:`_subject_scan` scans the bound ones: neither may
+        hold a secret value of this run as a whole token or a subject value of the external store,
+        in any byte form (:meth:`ProtectedValues.held_by`). Neither is a table, so the column rule
+        does not apply.
+
+        It runs whichever stage admission stopped at, once the manifest is valid, and scans the
+        index once one is identified, with the subject values when the store was read. A failure
+        is row 5 naming the file by its role, never the value or the index's path, and nothing
+        read from the file is shown (:meth:`_result`).
+        """
+        if self.manifest_bytes is not None and self.protected.held_by(self.manifest_bytes):
+            self.manifest_scan_failed = True
+            self.add("5", "manifest.json: the committed file fails the subject scan")
+        index = self.committed_bytes.get(self.index_path) if self.index_path else None
+        if index is not None and self.protected.held_by(index):
+            self.index_scan_failed = True
+            self.add("5", "the evidence index: the committed file fails the subject scan")
+
+    def _column_names(self, row: _IndexRow, data: bytes) -> set[str]:
+        """The upper-cased column names of a committed table file; none for another format, or
+        for a file that does not parse, which its own check reports."""
+        if row.format in ("csv", "hex16"):
+            try:
+                return {name.upper() for name in _parse_csv(data)[0]}
+            except ValueError:
+                return set()
+        if row.format == "sas7bdat":
+            native = self._native("golden", row.path, data)
+            return set() if native is None else {column.name.upper() for column in native.columns}
+        return set()
 
     def _result(self) -> Admission:
         manifest = self.manifest
@@ -3757,8 +5896,16 @@ class _Admitter:
                 subject_values=self.subject_values,
                 attempts=MappingProxyType(dict(self.attempts)),
             )
+        # Nothing read from a manifest or an index that failed the subject scan is shown.
+        shown_manifest = valid and not self.manifest_scan_failed
+        shown_rows = {} if self.index_scan_failed else self.index_rows
+        # A committed path is named only once its file was opened and matched its index row.
         committed_files = tuple(
-            sorted((row.path, row.sha256) for row in self.index_rows.values() if row.committed)
+            sorted(
+                (_shown_committed_path(row, self), row.sha256)
+                for row in shown_rows.values()
+                if row.committed and row.identity in self.bound
+            )
         )
         external_files = tuple(
             sorted(
@@ -3766,12 +5913,12 @@ class _Admitter:
                     " ".join(part for part in (row.run, row.role, row.format, row.stratum) if part),
                     row.sha256,
                 )
-                for row in self.index_rows.values()
+                for row in shown_rows.values()
                 if not row.committed
             )
         )
         subject = None
-        hex_row = self.index_rows.get(("final", "css_anadata", "css_anadata", "hex16", ""))
+        hex_row = shown_rows.get(("final", "css_anadata", "css_anadata", "hex16", ""))
         if hex_row is not None:
             strata: tuple[tuple[str, int], ...] = ()
             if anadata is not None:
@@ -3788,16 +5935,15 @@ class _Admitter:
             reasons=tuple(self.reasons),
             evidence=evidence,
             manifest_valid=valid,
-            release=(manifest["sas"]["sysvlong"], manifest["sas"]["sas_stat_release"])
-            if valid
-            else None,
-            manifest_sha256=self.manifest_sha,
+            release=self.release if shown_manifest else None,
+            manifest_sha256=self.manifest_sha if shown_manifest else None,
             bridge=self.bridge,
             committed_files=committed_files,
             external_files=external_files,
-            warnings=self.warnings,
+            warnings=self.shown_warnings,
             subject_evidence=subject,
-            capture_revision=manifest["run"]["git_sha_tested"] if valid else None,
+            capture_revision=manifest["run"]["git_sha_tested"] if shown_manifest else None,
+            store_reason=self.store_reason,
         )
 
 
@@ -3842,6 +5988,48 @@ def _index_row(value: Mapping[str, str]) -> _IndexRow:
     )
 
 
+def _is_evidence_index(data: bytes | None) -> bool:
+    """Whether ``data`` parses as a CSV whose header is exactly :data:`EVIDENCE_INDEX_COLUMNS`."""
+    if data is None:
+        return False
+    try:
+        header = _parse_csv(data)[0]
+    except ValueError:
+        return False
+    return tuple(header) == EVIDENCE_INDEX_COLUMNS
+
+
+def _identity_label(identity: tuple[str, str, str, str, str]) -> str:
+    """A binding's ``run role table format stratum`` label; the table is shown when it is not the
+    role's own name, and empty parts are left out."""
+    run, role, table, file_format, stratum = identity
+    parts = (run, role, "" if table == role else table, file_format, stratum)
+    return " ".join(part for part in parts if part)
+
+
+#: A SAS column name (``VALIDVARNAME=V7``) and a storage width as ``external_columns.csv`` writes
+#: them; SAS stores a numeric in 3 to 8 bytes and a character value in 1 to 32,767.
+_SAS_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,31}")
+_CATALOG_LENGTH = re.compile(r"[1-9][0-9]{0,4}")
+_STORAGE_WIDTHS: Mapping[str, range] = MappingProxyType(
+    {"num": range(3, 9), "char": range(1, 32768)}
+)
+
+
+def _catalog_column(value: Mapping[str, str]) -> NativeColumn | None:
+    """The column one ``external_columns.csv`` row describes, or ``None`` when its name is no SAS
+    name, or its type or storage width is one SAS does not store."""
+    kind, length = value["type"], value["length"]
+    if (
+        kind not in _STORAGE_WIDTHS
+        or not _SAS_NAME.fullmatch(value["column"])
+        or not _CATALOG_LENGTH.fullmatch(length)
+        or int(length) not in _STORAGE_WIDTHS[kind]
+    ):
+        return None
+    return NativeColumn(value["column"], kind, int(length))
+
+
 def _row_stratum(table: _SasTable, row: int) -> str:
     """The stratum label of one row of a table carrying ``PARAMCD`` and ``ATPTN``."""
     if not table.has("PARAMCD") or not table.has("ATPTN"):
@@ -3852,17 +6040,40 @@ def _row_stratum(table: _SasTable, row: int) -> str:
     return _stratum_label(table.texts("PARAMCD")[row], _bits_float(pattern))
 
 
-def _shown_log_text(text: str, admitter: _Admitter) -> str:
-    """A log line for a report or a reason: its text when it holds no subject value."""
-    if any(value and value in text for value in admitter.subject_values):
-        return "(text not shown: it holds a subject value)"
-    return text
+#: The final logs whose WARNING lines are classified, by the log name :func:`_warning_lines` gives.
+_WARNING_LOG_ROLES: Mapping[str, str] = MappingProxyType(
+    {"session": "session_log", "program": "program_log", "hex16": "hex16_log"}
+)
+#: The notes that stand for a warning line no output shows (:meth:`_Admitter._shown_warning`).
+_NOT_SHOWN_PROTECTED = "(text not shown: it holds a secret or a subject value)"
+_NOT_SHOWN_SCANNED = "(text not shown: its log fails the subject scan)"
+
+
+def _shown_committed_path(row: _IndexRow, admitter: _Admitter) -> str:
+    """A bound committed path for the report: the path when it holds no secret or subject value
+    in any byte form (:meth:`ProtectedValues.held_by`), else its role."""
+    if admitter.protected.held_by(row.path):
+        label = f"{row.run} {row.role} {row.format}"
+        return f"(the {label} path is not shown: it holds a secret or a subject value)"
+    return row.path
+
+
+#: The ``references`` label of stdout, ``--json`` and the report when the ``--references`` path
+#: holds a secret or a subject value (:func:`_shown_references`).
+_REFERENCES_NOT_SHOWN = "(the --references path is not shown: it holds a secret or a subject value)"
+
+
+def _shown_references(label: str, protected: ProtectedValues) -> str:
+    """A ``--references`` path for an output, or :data:`_REFERENCES_NOT_SHOWN` when it holds a
+    ``SODA_USER`` or ``SODA_PASSWORD`` value or a subject value of the admitted store in any byte
+    form (:meth:`ProtectedValues.held_by`)."""
+    return _REFERENCES_NOT_SHOWN if protected.held_by(label) else label
 
 
 # --- Capture acceptance (AAP 0.5.6): the functions the driver applies and admission recomputes ---
 
 _CAPTURE_SUCCESS = re.compile(r"^NOTE: \(WPCT CAPTURE\) Capture finished with SYSCC=(\d+):")
-_CAPTURE_FAILURE = re.compile(r"^ERROR: \(WPCT CAPTURE\) Capture failed with SYSCC=")
+_CAPTURE_FAILURE = re.compile(r"^ERROR: \(WPCT CAPTURE\) Capture failed with SYSCC=(\d*)")
 _ROW_COUNT_WARNING = re.compile(
     r"^WARNING: \(WPCT CAPTURE\) (?:.* has -?\d+ rows, but the shipped SAS log reports"
     r"|.* reads back with -?\d+ data rows, but)"
@@ -3873,38 +6084,132 @@ _READBACK_WARNING = re.compile(
 )
 #: The first source line of an included file as ``%include ... / source2`` echoes it.
 _INCLUDED_ECHO = re.compile(r"^\d+ +\+")
-_LAUNCHER_RECORD = re.compile(r"^(?:NOTE|WARNING|ERROR): \((?:WPCT CAPTURE|WPCT ODA)\)")
+#: Any echoed line of an included file: ``<n> +<source>``, or ``<n> !+<source>`` continuing a long
+#: one.
+_INCLUDED_SOURCE = re.compile(r"^\d+ +!?\+")
+#: Any echoed source line, its text in ``text``: an included file's (:data:`_INCLUDED_SOURCE`), or
+#: a line the job itself echoes (``<n> <source>``, ``<n> ! <source>`` continuing it), as in the
+#: 2016 log.
+_ECHOED_SOURCE = re.compile(r"^\d+ +!?\+?(?P<text>.*)$")
+
+
+class _Finish(NamedTuple):
+    """What runs after the included copy in one run kind's program log (AAP 0.5.6)."""
+
+    #: The finish as a reason names it.
+    name: str
+    #: Any record of it: an MPRINT line of its macro, or its call as the job echoes it.
+    record: re.Pattern[str]
+    #: Its call as the job echoes it, at level 0 and never as a line of the included copy.
+    call: re.Pattern[str]
+    #: The first MPRINT record of one invocation: the OPTIONS statement the macro opens with, which
+    #: restores the saved SYNTAXCHECK setting and occurs nowhere else in the macro.
+    opening: re.Pattern[str]
+
+
+def _finish(name: str, macro: str) -> _Finish:
+    mprint = rf"^MPRINT\((?:[^)]*\.)?{macro}\):"
+    call = rf"^\d+ +%{macro}\b"
+    return _Finish(
+        name,
+        re.compile(rf"{mprint}|{call}", re.IGNORECASE),
+        re.compile(call, re.IGNORECASE),
+        re.compile(rf"{mprint} +options +(?:no)?syntaxcheck *;", re.IGNORECASE),
+    )
+
+
+#: What runs after the included copy, by the run kind whose program log it ends: the launcher's
+#: ``%wpct_finish`` [WPCT-F.07.02_capture.sas:1605-1612] for a capture or baseline, the driver's
+#: control epilogue ``%wpct_oda_control_finish`` for the control. The launcher's call is not
+#: echoed, so its first record is the MPRINT line of the OPTIONS statement the macro opens with;
+#: the control job echoes its call before that line.
+_FINISH_RECORDS: Mapping[bool, _Finish] = MappingProxyType(
+    {
+        False: _finish("%wpct_finish", "WPCT_FINISH"),
+        True: _finish("the control epilogue", "WPCT_ODA_CONTROL_FINISH"),
+    }
+)
+#: SAS's records of the %INCLUDE nesting that close the included copy. Their level is the depth
+#: at which the job includes the copy (1 for the control, 2 under the launcher), not program output.
+_INCLUDE_LEVEL_NOTE = re.compile(r"^NOTE: %INCLUDE \(level \d+\) (?:ending|resuming)\.$")
+#: Any %INCLUDE record of SAS: a file opened, ending or resuming.
+_INCLUDE_RECORD = re.compile(r"^NOTE: %INCLUDE \(level \d+\) ")
+#: The process-time note that completes a step, naming its kind: ``DATA statement`` or
+#: ``PROCEDURE <name>``.
+_STEP_COMPLETION = re.compile(
+    r"^NOTE: (?:(?P<data>DATA) statement|PROCEDURE (?P<proc>\w+)) used \(Total process time\):$"
+)
+#: The first word of a DATA or PROC statement, either of which opens a step; ``proc`` captures the
+#: procedure's name when the statement names it on the same line.
+_STEP_OPENING = re.compile(
+    r"(?:(?P<data>data)|proc(?:\s+(?P<proc>\w+))?)(?=[\s;]|$)", re.IGNORECASE
+)
+_MACRO_WORD = re.compile(r"%(\w+)")
+#: The macro statements, each of which ends at its semicolon. Any other ``%name`` that starts a
+#: statement is a macro call, which ends with its argument list.
+_MACRO_STATEMENTS = frozenset(
+    {
+        "abort", "copy", "display", "do", "else", "end", "global", "goto", "if", "include",
+        "input", "keydef", "let", "local", "put", "return", "symdel", "syscall", "sysexec",
+        "sysmacdelete", "sysmstoreclear", "sysrput", "then", "until", "while", "window",
+    }
+)
 _STEP_END = re.compile(r"^NOTE: .*used \(Total process time\):$")
 _MPRINT = re.compile(r"^MPRINT\(([^)]*)\): +(.*)$")
 _RESERVED_NOTE = re.compile(r"\b(?:WORK\._WPCT_\w*|WPCTCAP\.\w+)", re.IGNORECASE)
 _CONTROL_FINISHED = "NOTE: (WPCT ODA) Control finished with SYSCC=0."
+_CONTROL_SUCCESS = re.compile(r"^NOTE: \(WPCT ODA\) Control finished with SYSCC=(\d+)\.$")
 _CONTROL_HALTED = re.compile(r"^ERROR: \(WPCT ODA\) Control halted")
 _ATTEMPT_MASK = "<ATTEMPT>"
+#: The folder below its attempt folder that a run's program writes into (AAP 0.5.2, 0.5.3): the
+#: launcher's ``wpct_workdir`` ``work/`` for a capture or baseline, ``control/`` for the control.
+_LAUNCHER_RUN_FOLDER = "work"
+_CONTROL_RUN_FOLDER = "control"
+_RUN_FOLDER_MASK = f"{_ATTEMPT_MASK}/<RUN>"
 #: A page-header date-time stamp, in either of two forms. The first is the traditional
 #: ``HH:MM Weekday, Month D, YYYY``. The second, ``Weekday, Month DD, YYYY HH:MM:SS AM`` with the
 #: day right-aligned in two characters, is the page header observed on SAS 9.4M9
 #: (9.04.01M9P060525) on SAS OnDemand.
-_DATE_TIME = re.compile(
-    r"\b\d{1,2}:\d{2} (?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), "
+_DATE_TIME = (
+    r"(?:\d{1,2}:\d{2} (?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), "
     r"(?:January|February|March|April|May|June|July|August|September|October|November|December) "
-    r"\d{1,2}, \d{4}\b"
-    r"|\b(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), "
+    r"\d{1,2}, \d{4}"
+    r"|(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), "
     r"(?:January|February|March|April|May|June|July|August|September|October|November|December)"
-    r" +\d{1,2}, \d{4} \d{2}:\d{2}:\d{2} [AP]M\b"
+    r" +\d{1,2}, \d{4} \d{2}:\d{2}:\d{2} [AP]M)"
 )
+#: The first line of a listing page as SAS prints it after the page's form feed: the title, then
+#: the date-time stamp and the page number at the right margin, as observed on SAS 9.4M9
+#: (``The SAS System ... Wednesday, December  2, 2026 12:29:00 AM   1``) and in the 2016 listing.
+_PAGE_HEADER = re.compile(rf"^\f?(?:.*\S +| *){_DATE_TIME} +\d+ *$")
+#: The two-line form, used when the stamp does not fit beside a long title: the title and the page
+#: number, then the next line (blank or the second title) ending with the stamp at the right margin,
+#: as on the 2016 listings' later pages.
+_PAGE_NUMBER_LINE = re.compile(r"^\f?.*\S +\d+ *$")
+_PAGE_DATE_LINE = re.compile(rf"^(?:.*\S +| *){_DATE_TIME} *$")
 
 
-def completion_status(session_log: str) -> tuple[str, ...]:
-    """Check the launcher's completion record in a session log (AAP 0.5.6 Completion).
+def _syscc_value(text: str) -> int | None:
+    """The SYSCC a completion record prints, as SAS prints an integer; ``None`` for any other
+    text, so a value no check reads as 0 is never recorded as 0."""
+    return int(text) if re.fullmatch(r"0|[1-9][0-9]{0,17}", text) else None
+
+
+def completion_record(session_log: str) -> CompletionRecord:
+    """Parse the launcher's completion records in a session log (AAP 0.5.6 Completion).
 
     The log must hold exactly one launcher status record, in the success form ``NOTE: (WPCT
     CAPTURE) Capture finished with SYSCC=0:``, and no ``ERROR: (WPCT CAPTURE) Capture failed with
     SYSCC=`` record anywhere. The record alone never shows the program ran without ERRORs; the logs
     are scanned for those separately (:func:`error_lines`).
+
+    The SYSCC is the last failure record's whenever one stands, so a success record beside it is
+    never taken; else the success record's when it is the only status record; else ``None``.
     """
     lines = _text_lines(session_log)
     successes = [match for match in map(_CAPTURE_SUCCESS.match, lines) if match]
-    failures = sum(1 for line in lines if _CAPTURE_FAILURE.match(line))
+    failed = [match for match in map(_CAPTURE_FAILURE.match, lines) if match]
+    failures = len(failed)
     problems = []
     if failures:
         problems.append(f"the session log holds {failures} 'Capture failed' records")
@@ -3916,7 +6221,45 @@ def completion_status(session_log: str) -> tuple[str, ...]:
         problems.append("the session log lacks 'Capture finished with SYSCC=0'")
     elif any(match[1] != "0" for match in successes):
         problems.append("the launcher's completion record does not read SYSCC=0")
-    return tuple(problems)
+    if failed:
+        syscc = _syscc_value(failed[-1][1])
+    elif len(successes) == 1:
+        syscc = _syscc_value(successes[0][1])
+    else:
+        syscc = None
+    return CompletionRecord(syscc, tuple(problems))
+
+
+def completion_status(session_log: str) -> tuple[str, ...]:
+    """Check the launcher's completion record in a session log (AAP 0.5.6 Completion): the
+    problems :func:`completion_record` finds, none when the condition holds."""
+    return completion_record(session_log).problems
+
+
+def control_completion(session_log: str) -> CompletionRecord:
+    """Parse the control epilogue's completion records in a control session log (AAP 0.5.6
+    Control acceptance).
+
+    The log's last ``(WPCT ODA)`` record must be ``Control finished with SYSCC=0.``, and no
+    ``Control halted`` record may stand anywhere. The SYSCC is the one that last record prints when
+    it is a ``Control finished`` record; a halted control prints none, so it is ``None`` whenever a
+    ``Control halted`` record stands, and when the log ends with no ``Control finished`` record.
+    """
+    lines = _text_lines(session_log)
+    oda_records = [
+        line for line in lines if line.startswith(("NOTE: (WPCT ODA)", "ERROR: (WPCT ODA)"))
+    ]
+    problems = []
+    if not oda_records or oda_records[-1] != _CONTROL_FINISHED:
+        problems.append(
+            "the control session log does not end with 'Control finished with SYSCC=0.'"
+        )
+    halted = any(_CONTROL_HALTED.match(line) for line in lines)
+    if halted:
+        problems.append("the control session log holds a 'Control halted' record")
+    finished = _CONTROL_SUCCESS.match(oda_records[-1]) if oda_records else None
+    syscc = None if halted or finished is None else _syscc_value(finished[1])
+    return CompletionRecord(syscc, tuple(problems))
 
 
 def error_lines(text: str) -> tuple[int, ...]:
@@ -3930,6 +6273,22 @@ def error_lines(text: str) -> tuple[int, ...]:
     )
 
 
+def _error_line_problems(logs: Iterable[tuple[str, str | None]]) -> tuple[str, ...]:
+    """One problem per named log with lines beginning ``ERROR`` (AAP 0.5.6 No ERROR lines): the
+    log, the count and the first line's number. A log that is not bound (``None``) is skipped."""
+    problems = []
+    for name, text in logs:
+        numbers = error_lines(text) if text is not None else ()
+        if len(numbers) == 1:
+            problems.append(f"the {name} log holds 1 line beginning ERROR, at line {numbers[0]}")
+        elif numbers:
+            problems.append(
+                f"the {name} log holds {len(numbers)} lines beginning ERROR, the first at line "
+                f"{numbers[0]}"
+            )
+    return tuple(problems)
+
+
 def row_count_warnings(text: str) -> tuple[int, ...]:
     """The 1-based lines of the launcher's row-count warnings [WPCT-F.07.02_capture.sas:288,370]."""
     return tuple(
@@ -3937,29 +6296,208 @@ def row_count_warnings(text: str) -> tuple[int, ...]:
     )
 
 
-def program_region(lines: Sequence[str]) -> tuple[int, int] | None:
-    """The program region of a capture or control program log, as 0-based ``(start, end)``.
+# The environment records of the launcher [WPCT-F.07.02_capture.sas:1168-1173] and the driver, and
+# the host record of the driver's HEX16 job (AAP 0.5.4, 0.5.8).
+_ENV_RELEASE = re.compile(
+    r"^NOTE: \((?:WPCT CAPTURE|WPCT ODA)\) SYSVLONG=(?P<sysvlong>\S+) .*?"
+    r"SYSENCODING=(?P<sysencoding>\S+)"
+)
+_ENV_OPTIONS = re.compile(
+    r"^NOTE: \((?:WPCT CAPTURE|WPCT ODA)\) ENCODING=(?P<encoding>\S+) LOCALE=(?P<locale>\S+)"
+)
+_ENV_SETTINGS = re.compile(
+    r"^NOTE: \(WPCT CAPTURE\) WPCT_ENCODING=(?P<wpct_encoding>\S+) WPCT_NUMFMT=(?P<wpct_numfmt>\S+)"
+)
+_SAS_STAT_PRODUCT = re.compile(r"^For SAS/STAT \.\.\.")
+_CUSTOM_VERSION = re.compile(r"^\s+Custom version information: (?P<release>\S+)")
+_HOST_RECORD = re.compile(r"^NOTE: \(WPCT ODA\) .*\bSYSHOSTNAME=(?P<host>\S+)")
+_ENVIRONMENT_FIELDS = (
+    "sysvlong",
+    "sysencoding",
+    "encoding",
+    "locale",
+    "wpct_encoding",
+    "wpct_numfmt",
+    "sas_stat_release",
+)
 
-    It runs from the first echoed line of the included copy (``<n> +<source>``, the
-    ``%include ... / source2`` echo) to the first launcher record after it (``(WPCT CAPTURE)``
-    or ``(WPCT ODA)``), which opens ``%wpct_finish`` or the control epilogue; ``end`` is
-    exclusive. ``None`` when no included line is echoed.
+
+def environment_records(text: str) -> dict[str, tuple[str, ...]]:
+    """Every value the environment records of a SAS log state, per field, in log order.
+
+    ``sysvlong`` and ``sysencoding`` come from the ``SYSVLONG=... SYSENCODING=...`` record of the
+    launcher (``WPCT CAPTURE``) or the driver (``WPCT ODA``); ``encoding`` and ``locale`` from its
+    ``ENCODING=... LOCALE=...`` record; ``wpct_encoding`` and ``wpct_numfmt`` from the launcher's
+    settings record; ``sas_stat_release`` from the ``Custom version information`` line that follows
+    PROC PRODUCT_STATUS's ``For SAS/STAT ...`` line. The driver records the first value of each
+    (:func:`sas_environment`), and admission requires every value to equal the manifest's.
     """
+    found: dict[str, list[str]] = {key: [] for key in _ENVIRONMENT_FIELDS}
+    lines = _text_lines(text)
+    for number, line in enumerate(lines):
+        for pattern in (_ENV_RELEASE, _ENV_OPTIONS, _ENV_SETTINGS):
+            match = pattern.match(line)
+            if match:
+                for key, value in match.groupdict().items():
+                    found[key].append(value)
+        if _SAS_STAT_PRODUCT.match(line) and number + 1 < len(lines):
+            release = _CUSTOM_VERSION.match(lines[number + 1])
+            if release:
+                found["sas_stat_release"].append(release["release"])
+    return {key: tuple(values) for key, values in found.items()}
+
+
+def sas_environment(text: str) -> dict[str, str | None]:
+    """The first value each environment field of a SAS log states, or ``None`` when none does."""
+    return {key: values[0] if values else None for key, values in environment_records(text).items()}
+
+
+#: The environment fields a bound control or baseline run shares with the run it is bound to,
+#: each with the record that states it (AAP 0.5.5): both match in SYSVLONG, SYSENCODING, ENCODING
+#: and LOCALE, and a baseline, which runs the launcher, also in WPCT_NUMFMT. The control job never
+#: runs the launcher, so its program log has no settings record.
+_BOUND_ENVIRONMENT: Mapping[str, tuple[tuple[str, str], ...]] = MappingProxyType(
+    {
+        "control": (
+            ("sysvlong", "SYSVLONG"),
+            ("sysencoding", "SYSENCODING"),
+            ("encoding", "ENCODING"),
+            ("locale", "LOCALE"),
+        ),
+        "baseline": (
+            ("sysvlong", "SYSVLONG"),
+            ("sysencoding", "SYSENCODING"),
+            ("encoding", "ENCODING"),
+            ("locale", "LOCALE"),
+            ("wpct_numfmt", "WPCT_NUMFMT"),
+        ),
+    }
+)
+
+
+def environment_agreement(
+    program_log: str, bound_log: str, *, run: str, bound: str
+) -> tuple[str, ...]:
+    """The problems of a bound run's environment against the run it is bound to (AAP 0.5.5).
+
+    ``program_log`` is the program log of the run ``run`` names, and ``bound_log`` that of its
+    bound ``"control"`` or ``"baseline"`` run, which ``bound`` names and whose fields
+    (``_BOUND_ENVIRONMENT``) it selects. The bound log must state each field, and every value the
+    two logs state for it must be one and the same. A field ``program_log`` states no value for is
+    not compared: the run's own environment check reports it, admission's corroboration of the
+    manifest and the driver's environment condition alike. The driver applies this at binding and
+    after the run, and admission applies it again from the bound program logs (AAP 0.5.6). A
+    problem names the field and the logs, never a value.
+
+    Raises:
+        KeyError: ``bound`` is neither ``"control"`` nor ``"baseline"``.
+    """
+    fields = _BOUND_ENVIRONMENT[bound]
+    mine, theirs = environment_records(program_log), environment_records(bound_log)
+    problems = []
+    for key, record in fields:
+        if not mine[key]:
+            continue
+        if not theirs[key]:
+            problems.append(f"the bound {bound} program log states no {record}")
+        elif len({*mine[key], *theirs[key]}) != 1:
+            problems.append(
+                f"the {record} the bound {bound} program log states differs from the {run} "
+                "program log's"
+            )
+    return tuple(problems)
+
+
+def host_records(text: str) -> tuple[str, ...]:
+    """Every ``SYSHOSTNAME=`` value the driver's ``NOTE: (WPCT ODA)`` records state, in order."""
+    return tuple(match["host"] for line in _text_lines(text) if (match := _HOST_RECORD.match(line)))
+
+
+def _region_bounds(
+    lines: Sequence[str], control: bool
+) -> tuple[tuple[int, int] | None, str | None]:
+    """:func:`program_region`'s ``(start, end)``, or ``None`` with the reason there is none; a
+    reason names the 1-based line that breaks the boundary."""
+    finish = _FINISH_RECORDS[control]
+    other = _FINISH_RECORDS[not control]
     start = next((number for number, line in enumerate(lines) if _INCLUDED_ECHO.match(line)), None)
     if start is None:
-        return None
+        return None, "no line of an included copy is echoed, so there is no program region"
+    foreign = next((number for number, line in enumerate(lines) if other.record.match(line)), None)
+    if foreign is not None:
+        return None, (
+            f"it holds a record of {other.name}, which no such run executes, at line {foreign + 1}"
+        )
+    early = next((number for number in range(start) if finish.record.match(lines[number])), None)
+    if early is not None:
+        return None, (
+            f"a record of {finish.name} stands before the included copy, at line {early + 1}"
+        )
     end = next(
-        (number for number in range(start, len(lines)) if _LAUNCHER_RECORD.match(lines[number])),
-        len(lines),
+        (number for number in range(start, len(lines)) if finish.record.match(lines[number])), None
     )
-    return start, end
+    if end is None:
+        return None, f"no record of {finish.name} follows the included copy"
+    invocations: list[int] = []
+    called = False
+    for number in range(end, len(lines)):
+        line = lines[number]
+        mprint = _MPRINT.match(line)
+        if (
+            _INCLUDED_SOURCE.match(line)
+            or _INCLUDE_RECORD.match(line)
+            or (mprint is not None and not _reserved_macro(mprint[1]))
+        ):
+            return None, (
+                f"the included copy continues at line {number + 1}, after the first record of "
+                f"{finish.name} at line {end + 1}"
+            )
+        if finish.call.match(line):
+            invocations.append(number)
+            called = True
+        elif finish.opening.match(line):
+            if not called:
+                invocations.append(number)
+            called = False
+    if len(invocations) > 1:
+        return None, (
+            f"it holds {len(invocations)} invocations of {finish.name}, the second at line "
+            f"{invocations[1] + 1}"
+        )
+    return (start, end), None
+
+
+def program_region(lines: Sequence[str], *, control: bool = False) -> tuple[int, int] | None:
+    """The program region of a capture, baseline or control program log, as 0-based
+    ``(start, end)`` with ``end`` exclusive (AAP 0.5.6).
+
+    It runs from the first echoed line of the included copy (``<n> +<source>``, the
+    ``%include ... / source2`` echo) to the first record of the launcher's ``%wpct_finish`` or,
+    with ``control``, of the control epilogue: its echoed call or its macro's first MPRINT line.
+    ``None`` when the region would not prove that the scan reached the finish after the whole
+    copy: either boundary is missing; the log holds a record of the other run kind's finish, or of
+    its own before the included copy; the copy continues after the end (an echoed line of it, an
+    MPRINT line of a macro other than a reserved ``WPCT_*`` one, or a %INCLUDE record); or the log
+    holds more than one invocation of the finish.
+    """
+    return _region_bounds(lines, control)[0]
 
 
 def _step_targets(code: Sequence[str]) -> list[str]:
-    """The data sets a step's generated code writes: DATA targets, ``out=``, ``base=`` and ODS."""
+    """The data sets a step's generated code writes: DATA targets, ``out=``, ``base=``, ODS, and
+    the members a PROC DATASETS ``delete`` statement removes from its library (WORK by default)."""
     targets: list[str] = []
+    library: str | None = None
     for statement in " ".join(code).split(";"):
         text = statement.strip()
+        datasets = re.match(r"^proc\s+datasets\b(.*)$", text, re.IGNORECASE)
+        if datasets:
+            named = re.search(r"\b(?:library|lib)\s*=\s*(\w+)", datasets[1], re.IGNORECASE)
+            library = named[1] if named else "work"
+        delete = re.match(r"^delete\s+(.+)$", text, re.IGNORECASE)
+        if delete and library is not None:
+            members = re.sub(r"\([^)]*\)", " ", delete[1]).split()
+            targets.extend(f"{library}.{member}" for member in members)
         data_statement = re.match(r"^data\s+(.+)$", text, re.IGNORECASE)
         if data_statement:
             names = re.sub(r"\([^)]*\)", " ", data_statement[1]).split()
@@ -3970,74 +6508,305 @@ def _step_targets(code: Sequence[str]) -> list[str]:
     return targets
 
 
-def _instrumentation_step(code: Sequence[str], macros: Sequence[str]) -> bool:
-    """Whether a step's generated code names only reserved objects (AAP 0.5.6 exclusion (a))."""
-    if not code:
-        return False
-    if macros and all(name.split(".")[-1].upper().startswith("WPCT_") for name in macros):
-        return True
+def _instrumentation_step(code: Sequence[str]) -> bool:
+    """Whether a step's generated code names only reserved objects (AAP 0.5.6 exclusion (a)).
+
+    The objects are the concrete data sets the code writes (:func:`_step_targets`): at least one
+    must be found, and every one must be ``work._wpct_*`` or ``wpctcap.*``. The macro that
+    generated the code never decides this on its own name.
+    """
     targets = _step_targets(code)
     return bool(targets) and all(_RESERVED_NAME.match(target) for target in targets)
 
 
-def _mask_attempts(text: str, attempts: Iterable[str]) -> str:
-    """Replace each run's attempt folder, and its ``/work`` or ``/control`` folder, by one token."""
-    for attempt in attempts:
+def _reserved_macro(name: str) -> bool:
+    """Whether an MPRINT macro name, innermost last, names a reserved ``WPCT_*`` macro."""
+    return name.split(".")[-1].upper().startswith("WPCT_")
+
+
+def _reserved_note(line: str) -> bool:
+    """Whether a log line is a NOTE naming a ``WORK._WPCT_*`` or ``WPCTCAP.*`` data set."""
+    return line.startswith("NOTE") and _RESERVED_NOTE.search(line) is not None
+
+
+#: Where reading inside a statement stops: its semicolon, a quote or a block comment.
+_STATEMENT_STOP = re.compile(r"[;'\"]|/\*")
+
+
+class _StepOpenings:
+    """Finds the DATA and PROC statements that open a step in SAS source fed to it line by line
+    (AAP 0.5.6, record attribution).
+
+    The source is read as SAS reads statements: a block comment, a ``*`` or ``%*`` comment
+    statement and a quoted string never start one; a macro statement (:data:`_MACRO_STATEMENTS`)
+    ends at its semicolon, a macro call with its argument list; and nothing between ``%macro`` and
+    ``%mend`` opens a step, because a macro definition runs only when the macro is called, which
+    the log shows as MPRINT lines. The state carries from line to line, so one instance reads the
+    echoed source of one log in order; an MPRINT line is a generated statement read on its own.
+    """
+
+    def __init__(self) -> None:
+        self._comment = False
+        self._quote: str | None = None
+        self._mode: Literal["start", "statement", "skip", "call"] = "start"
+        self._parens = 0
+        self._definitions = 0
+
+    def feed(self, text: str) -> list[tuple[str, str | None]]:
+        """The steps the statements starting in ``text`` open, in order: ``("DATA", None)`` or
+        ``("PROCEDURE", NAME)``, ``NAME`` being ``None`` when the line does not name it."""
+        openings: list[tuple[str, str | None]] = []
+        position = 0
+        while position < len(text):
+            if self._comment or self._quote is not None or self._mode == "skip":
+                closing = "*/" if self._comment else self._quote or ";"
+                close = text.find(closing, position)
+                if close < 0:
+                    break
+                position = close + len(closing)
+                if self._comment:
+                    self._comment = False
+                elif self._quote is not None:
+                    self._quote = None
+                else:
+                    self._mode = "start"
+            elif self._mode == "start":
+                position = self._statement(text, position, openings)
+            elif self._mode == "call":
+                position = self._call(text, position)
+            else:
+                stop = _STATEMENT_STOP.search(text, position)
+                if stop is None:
+                    break
+                position = stop.end()
+                if stop[0] == ";":
+                    self._mode = "start"
+                elif stop[0] == "/*":
+                    self._comment = True
+                else:
+                    self._quote = stop[0]
+        return openings
+
+    def _statement(self, text: str, position: int, openings: list[tuple[str, str | None]]) -> int:
+        """Read what starts at ``position`` where a statement may start; where reading goes on."""
+        char = text[position]
+        if char.isspace() or char == ";":
+            return position + 1
+        if text.startswith("/*", position):
+            self._comment = True
+            return position + 2
+        if text.startswith(("*", "%*"), position):
+            self._mode = "skip"
+            return position + 1
+        word = _MACRO_WORD.match(text, position)
+        if word is not None:
+            name = word[1].lower()
+            if name == "macro":
+                self._definitions += 1
+            elif name == "mend":
+                self._definitions = max(0, self._definitions - 1)
+            known = name in ("macro", "mend") or name in _MACRO_STATEMENTS
+            self._mode = "skip" if known else "call"
+            return word.end()
+        opening = _STEP_OPENING.match(text, position)
+        if opening is not None and self._definitions == 0:
+            procedure = opening["proc"]
+            openings.append(
+                ("DATA", None)
+                if opening["data"]
+                else ("PROCEDURE", procedure.upper() if procedure else None)
+            )
+        self._mode = "statement"
+        return position
+
+    def _call(self, text: str, position: int) -> int:
+        """Read on through a macro call: its argument list, if any, ends it."""
+        char = text[position]
+        if self._parens == 0 and char.isspace():
+            return position + 1
+        if self._parens == 0 and char != "(":
+            self._mode = "start"
+            return position
+        if char in "'\"":
+            self._quote = char
+        elif char == "(":
+            self._parens += 1
+        elif char == ")":
+            self._parens -= 1
+            if self._parens == 0:
+                self._mode = "start"
+        return position + 1
+
+
+@dataclass
+class _OpenStep:
+    """A step the attribution walk has seen open and not yet seen complete (AAP 0.5.6)."""
+
+    #: What the opening statement opens, as :meth:`_StepOpenings.feed` gives it.
+    kind: tuple[str, str | None]
+    #: The text of its MPRINT lines and their macro names.
+    code: list[str] = field(default_factory=list)
+    macros: list[str] = field(default_factory=list)
+    #: Whether any of its code is echoed source rather than generated code.
+    echoed: bool = False
+    #: Its records, with their 0-based line numbers.
+    records: list[tuple[int, str]] = field(default_factory=list)
+
+    def add(self, mprint: re.Match[str] | None) -> None:
+        """Add one line of its code: an MPRINT line, or (``None``) an echoed source line."""
+        if mprint is None:
+            self.echoed = True
+        else:
+            self.macros.append(mprint[1])
+            self.code.append(mprint[2])
+
+    def completed_by(self, completion: re.Match[str]) -> bool:
+        """Whether a :data:`_STEP_COMPLETION` note names this kind of step."""
+        kind, name = self.kind
+        if completion["data"]:
+            return kind == "DATA"
+        return kind == "PROCEDURE" and name in (None, completion["proc"].upper())
+
+    def owner(self) -> Literal["instrumentation", "program"] | None:
+        """Who owns the step once it completes: instrumentation when its code is all generated and
+        names only reserved objects, ``None`` when a reserved macro generated any of it otherwise
+        (it is not told apart from the program), else the program."""
+        if not self.echoed and _instrumentation_step(self.code):
+            return "instrumentation"
+        if any(_reserved_macro(name) for name in self.macros):
+            return None
+        return "program"
+
+
+def _run_attempts(capture_attempt: str, control_attempt: str) -> tuple[tuple[str, str], ...]:
+    """The ``(attempt, run folder)`` pairs :func:`_mask_attempts` masks for a launcher run (a
+    capture or baseline) compared with its control."""
+    return ((capture_attempt, _LAUNCHER_RUN_FOLDER), (control_attempt, _CONTROL_RUN_FOLDER))
+
+
+def _mask_attempts(text: str, attempts: Iterable[tuple[str, str]]) -> str:
+    """Mask the attempt folders of the compared runs with one token (AAP 0.5.6).
+
+    ``attempts`` pairs each run's attempt identifier with the folder below it that the run's
+    program writes into (:func:`_run_attempts`). ``<folder>/<attempt>/<run folder>`` becomes
+    ``<ATTEMPT>/<RUN>`` and any other ``<folder>/<attempt>`` becomes ``<ATTEMPT>``; the rest of
+    every path is kept. Distinct paths below an attempt folder therefore stay distinct, while the
+    outputs the two programs write to the same place in their own run folders (the launcher's
+    ``work/pdf``, the control's ``control/pdf``) compare equal.
+    """
+    for attempt, folder in attempts:
         if not attempt:
             continue
-        escaped = re.escape(attempt)
-        text = re.sub(
-            rf"(?:<ODA_HOME>/[^/\s\"']+|<WORK_ROOT>)/{escaped}(?:/(?:work|control)(?=[/\s\"']|$))?",
-            _ATTEMPT_MASK,
-            text,
-        )
+        attempt_folder = rf"(?:<ODA_HOME>/[^/\s\"']+|<WORK_ROOT>)/{re.escape(attempt)}"
+        text = re.sub(rf"{attempt_folder}/{re.escape(folder)}(?![\w.-])", _RUN_FOLDER_MASK, text)
+        text = re.sub(rf"{attempt_folder}(?![\w.-])", _ATTEMPT_MASK, text)
     return text
 
 
-def _region_records(lines: Sequence[str], region: tuple[int, int]) -> list[tuple[int, str]]:
-    """The program records of a region with their 0-based line numbers (AAP 0.5.6).
+def _attributed_records(
+    lines: Sequence[str], region: tuple[int, int]
+) -> tuple[list[tuple[int, str]], list[int]]:
+    """The program records of a region with their 0-based line numbers (AAP 0.5.6), and the
+    lines of those among them that cannot be attributed.
 
-    Records are the NOTE lines holding a decimal number and every WARNING line. Excluded, and
-    only these: the records of a step whose generated code names only reserved objects, NOTE lines
-    naming ``WORK._WPCT_*`` or ``WPCTCAP.*`` inside a program step, and the process-time notes.
+    Records are the NOTE lines holding a decimal number and every WARNING line; SAS's
+    ``%INCLUDE (level n) ending.`` and ``resuming.`` records are not program output, and neither
+    are the process-time notes. Each record has exactly one owner, read from the log's own
+    structure: the code (echoed source or MPRINT lines) that precedes it.
+
+    - A DATA or PROC statement in that code (:class:`_StepOpenings`) opens a step, which owns
+      every record up to its process-time note, through any further code that opens no step (a
+      ``quit;``, a global statement). A completed step whose generated code names only reserved
+      objects is instrumentation (:func:`_instrumentation_step`); one holding code a reserved
+      ``WPCT_*`` macro generated is not told apart from the program; any other is a program step.
+    - A record outside any open step belongs to the code just before it: a global statement, a
+      macro's ``%put``, or a step a macro generated without MPRINT showing it.
+
+    Excluded, and only these: the records of an instrumentation step, and NOTE lines naming
+    ``WORK._WPCT_*`` or ``WPCTCAP.*`` inside a program step. Every other record is kept, and these
+    cannot be attributed, so their lines are returned as well: a record in a step that never
+    completes before the next step opens or the region ends, or whose process-time note names
+    another kind of step; a record in a step not told apart from the program, or after one, or
+    after a reserved macro's own code; a record outside a program step naming a reserved data
+    set; and a record before any code.
     """
     start, end = region
     records: list[tuple[int, str]] = []
-    step: list[tuple[int, str]] = []
-    code: list[str] = []
-    macros: list[str] = []
+    unattributable: list[int] = []
+    source = _StepOpenings()
+    step: _OpenStep | None = None
+    #: Whether the program's code owns a record outside any open step: the code just before it is
+    #: the program's.
+    program_owned = False
 
-    def close_step() -> None:
-        if not _instrumentation_step(code, macros):
-            records.extend(step)
-        step.clear()
-        code.clear()
-        macros.clear()
+    def keep(number: int, line: str, attributable: bool) -> None:
+        records.append((number, line))
+        if not attributable:
+            unattributable.append(number)
+
+    def settle(done: _OpenStep, completed: bool) -> bool:
+        """Keep or exclude the records of a step that ends; whether the program owns what follows
+        it before the next code."""
+        owner = done.owner() if completed else None
+        for number, line in done.records:
+            if owner == "instrumentation" or (owner == "program" and _reserved_note(line)):
+                continue
+            keep(number, line, owner == "program")
+        return owner == "program"
 
     for number in range(start, end):
         line = lines[number]
         mprint = _MPRINT.match(line)
-        if mprint:
-            macros.append(mprint[1])
-            code.append(mprint[2])
+        echo = None if mprint is not None else _ECHOED_SOURCE.match(line)
+        if mprint is not None:
+            openings = _StepOpenings().feed(mprint[2])
+        elif echo is not None:
+            openings = source.feed(echo["text"])
+        else:
+            if _STEP_END.match(line):
+                if step is not None:
+                    completion = _STEP_COMPLETION.match(line)
+                    program_owned = settle(
+                        step, completion is not None and step.completed_by(completion)
+                    )
+                    step = None
+            elif not _INCLUDE_LEVEL_NOTE.match(line) and (
+                line.startswith("WARNING") or (line.startswith("NOTE") and re.search(r"\d", line))
+            ):
+                if step is not None:
+                    step.records.append((number, line))
+                else:
+                    keep(number, line, program_owned and not _reserved_note(line))
             continue
-        if _STEP_END.match(line):
-            close_step()
-            continue
-        if line.startswith("WARNING") or (line.startswith("NOTE") and re.search(r"\d", line)):
-            if line.startswith("NOTE") and _RESERVED_NOTE.search(line):
-                continue
-            step.append((number, line))
-    close_step()
-    return sorted(records)
+        if openings:
+            if step is not None:
+                program_owned = settle(step, False)
+            step = _OpenStep(openings[-1])
+        if step is not None:
+            step.add(mprint)
+        else:
+            program_owned = mprint is None or not _reserved_macro(mprint[1])
+    if step is not None:
+        settle(step, False)
+    return sorted(records), unattributable
+
+
+def _region_records(lines: Sequence[str], region: tuple[int, int]) -> list[tuple[int, str]]:
+    """The program records of a region with their 0-based line numbers (AAP 0.5.6), as
+    :func:`_attributed_records` finds them."""
+    return _attributed_records(lines, region)[0]
 
 
 def program_records(
-    lines: Sequence[str], region: tuple[int, int], *, attempts: Iterable[str] = ()
+    lines: Sequence[str],
+    region: tuple[int, int],
+    *,
+    attempts: Iterable[tuple[str, str]] = (),
 ) -> tuple[str, ...]:
-    """The program records of ``region``, attempt folders masked with one token (AAP 0.5.6)."""
-    attempt_ids = tuple(attempts)
-    return tuple(_mask_attempts(text, attempt_ids) for _, text in _region_records(lines, region))
+    """The program records of ``region``, attempt folders masked with one token (AAP 0.5.6);
+    ``attempts`` holds ``(attempt, run folder)`` pairs as :func:`_mask_attempts` takes them."""
+    pairs = tuple(attempts)
+    return tuple(_mask_attempts(text, pairs) for _, text in _region_records(lines, region))
 
 
 def control_agreement(
@@ -4045,52 +6814,92 @@ def control_agreement(
 ) -> tuple[str, ...]:
     """Compare the program records of the capture and control program logs (AAP 0.5.6).
 
-    The two sequences must have equal length and be equal element by element, each run's attempt
-    folder masked with the same token; a reduced intersection is never compared.
+    Each log must have its program region (:func:`program_region`: the capture's ends at
+    ``%wpct_finish``, the control's at the control epilogue), and every record in it must be
+    attributable to a step. The two sequences must have equal length and be equal element by
+    element, each run's attempt folder masked with the same token; a reduced intersection is never
+    compared.
     """
     capture_lines = _text_lines(capture_log)
     control_lines = _text_lines(control_log)
-    capture_region = program_region(capture_lines)
-    control_region = program_region(control_lines)
+    capture_region, capture_problem = _region_bounds(capture_lines, False)
+    control_region, control_problem = _region_bounds(control_lines, True)
     if capture_region is None or control_region is None:
-        return ("a program log has no echoed included copy, so no program region",)
-    attempts = (capture_attempt, control_attempt)
-    capture = program_records(capture_lines, capture_region, attempts=attempts)
-    control = program_records(control_lines, control_region, attempts=attempts)
+        return tuple(
+            f"the {name} program log: {problem}"
+            for name, problem in (("capture", capture_problem), ("control", control_problem))
+            if problem is not None
+        )
+    attempts = _run_attempts(capture_attempt, control_attempt)
+    problems = []
+    sequences = []
+    for name, lines, region in (
+        ("capture", capture_lines, capture_region),
+        ("control", control_lines, control_region),
+    ):
+        records, unattributable = _attributed_records(lines, region)
+        if unattributable:
+            problems.append(
+                f"the {name} program log holds {_count(len(unattributable), 'program record')} "
+                f"that cannot be attributed to a step, the first at line {unattributable[0] + 1}"
+            )
+        sequences.append(tuple(_mask_attempts(text, attempts) for _, text in records))
+    capture, control = sequences
     if len(capture) != len(control):
-        return (f"the capture has {len(capture)} program records and the control {len(control)}",)
+        records_text = _count(len(capture), "program record")
+        return (*problems, f"the capture has {records_text} and the control {len(control)}")
     differing = [position for position, (a, b) in enumerate(zip(capture, control), 1) if a != b]
     if differing:
-        return (
-            (
-                f"{len(differing)} program records differ from the control's, the first at record "
-                f"{differing[0]}"
-            ),
+        records_text = _count(len(differing), "program record differs", "program records differ")
+        problems.append(
+            f"{records_text} from the control's, the first at record {differing[0]}"
         )
-    return ()
+    return tuple(problems)
+
+
+def _listing_lines(text: str) -> list[str]:
+    """Listing lines split on LF with only the line ending normalized: a CR before the LF is
+    dropped and every other character, trailing blanks included, is kept."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line.removesuffix("\r") for line in lines]
 
 
 def _page_header_lines(lines: Sequence[str]) -> set[int]:
-    """Listing lines that carry the page header: the date-time stamp, the page number line."""
-    headers = {number for number, line in enumerate(lines) if _DATE_TIME.search(line)}
-    for number in list(headers):
-        if (
-            number > 0
-            and _DATE_TIME.fullmatch(lines[number].strip())
-            and re.search(r"\s{2,}\d+$", lines[number - 1])
+    """The page header lines of a listing: only a complete header at the top of a page.
+
+    A page begins at the first line and at each line that starts with a form feed. Its header is
+    either one line holding the title, the date-time stamp and the page number
+    (:data:`_PAGE_HEADER`), or the title and page number line followed by the line that ends with
+    the stamp (:data:`_PAGE_NUMBER_LINE`, :data:`_PAGE_DATE_LINE`). Any other line is a body line,
+    whatever date or time it prints.
+    """
+    headers: set[int] = set()
+    for number, line in enumerate(lines):
+        if number > 0 and not line.startswith("\f"):
+            continue
+        if _PAGE_HEADER.match(line):
+            headers.add(number)
+        elif (
+            _PAGE_NUMBER_LINE.match(line)
+            and number + 1 < len(lines)
+            and _PAGE_DATE_LINE.match(lines[number + 1])
         ):
-            headers.add(number - 1)
+            headers.update((number, number + 1))
     return headers
 
 
 def listing_agreement(capture_listing: str, control_listing: str) -> tuple[str, ...]:
     """Compare two listings line for line once page header lines are removed (AAP 0.5.6).
 
-    This covers every printed cell, every ``B`` flag and the difference between a blank and ``.``.
+    Only the complete header at the top of each page is removed (:func:`_page_header_lines`);
+    every other line is compared as printed, trailing blanks included. This covers every printed
+    cell, every ``B`` flag and the difference between a blank and ``.``.
     """
     bodies = []
     for text in (capture_listing, control_listing):
-        lines = _text_lines(text)
+        lines = _listing_lines(text)
         headers = _page_header_lines(lines)
         bodies.append([line for number, line in enumerate(lines) if number not in headers])
     capture, control = bodies
@@ -4113,24 +6922,18 @@ def control_accepted(
     listing holds both ParameterEstimates tables; the bridge scanner finds all 15 checkpoints in the
     program log.
     """
-    problems = []
-    session_lines = _text_lines(session_log)
-    oda_records = [
-        line for line in session_lines if line.startswith(("NOTE: (WPCT ODA)", "ERROR: (WPCT ODA)"))
-    ]
-    if not oda_records or oda_records[-1] != _CONTROL_FINISHED:
-        problems.append(
-            "the control session log does not end with 'Control finished with SYSCC=0.'"
+    problems = list(control_completion(session_log).problems)
+    problems.extend(
+        _error_line_problems(
+            (("control session", session_log), ("control program", program_log))
         )
-    if any(_CONTROL_HALTED.match(line) for line in session_lines):
-        problems.append("the control session log holds a 'Control halted' record")
-    errors = len(error_lines(session_log)) + len(error_lines(program_log))
-    if errors:
-        problems.append(f"{errors} lines beginning ERROR stand in the control logs")
+    )
     if len(scan_glm_tables(_text_lines(listing))) != len(sas_reference.GLM_TABLE_MAP[PROGRAM]):
         problems.append("the control listing does not hold both ParameterEstimates tables")
     lines = _text_lines(program_log)
-    region = program_region(lines)
+    region, region_problem = _region_bounds(lines, True)
+    if region_problem is not None:
+        problems.append(f"the control program log: {region_problem}")
     found = 0
     if region is not None:
         scanned = scan_log_checkpoints(lines, region)
@@ -4171,8 +6974,8 @@ def baseline_agreement(
         theirs_index = {key: row for row, key in enumerate(theirs.keys)}
         if set(mine_index) != set(theirs_index):
             problems.append(
-                f"{name}: {len(set(mine_index) - set(theirs_index))} keys only in the capture, "
-                f"{len(set(theirs_index) - set(mine_index))} only in the baseline"
+                f"{name}: {_count(len(set(mine_index) - set(theirs_index)), 'key')} only in the "
+                f"capture, {len(set(theirs_index) - set(mine_index))} only in the baseline"
             )
             continue
         differing = 0
@@ -4182,7 +6985,8 @@ def baseline_agreement(
                 1 for key, row in mine_index.items() if patterns[row] != other[theirs_index[key]]
             )
         if differing:
-            problems.append(f"{name}: {differing} cells differ from the baseline's bits")
+            cells = _count(differing, "cell differs", "cells differ")
+            problems.append(f"{name}: {cells} from the baseline's bits")
     return tuple(problems)
 
 
@@ -4202,16 +7006,50 @@ def classify_warnings(
     Rejecting: the row-count warnings [WPCT-F.07.02_capture.sas:288,370]. Every other warning is
     unexpected and is listed without rejecting. Texts have attempt folders masked.
     """
-    attempts = (capture_attempt, control_attempt)
-    expected: list[str] = []
-    unexpected: list[str] = []
-    rejecting: list[str] = []
+    return _warning_classes(
+        _warning_lines(
+            session_log=session_log,
+            program_log=program_log,
+            hex16_log=hex16_log,
+            control_program_log=control_program_log,
+            capture_attempt=capture_attempt,
+            control_attempt=control_attempt,
+        )
+    )
+
+
+#: The classes of :class:`WarningClasses`, in its field order.
+_WARNING_CLASSES = ("expected", "unexpected", "rejecting")
+
+
+def _warning_classes(lines: Iterable[tuple[str, str, str]]) -> WarningClasses:
+    """The :class:`WarningClasses` of ``(class, log, text)`` lines, in their order."""
+    kept = tuple(lines)
+    return WarningClasses(
+        *(tuple(text for kind, _log, text in kept if kind == wanted) for wanted in _WARNING_CLASSES)
+    )
+
+
+def _warning_lines(
+    *,
+    session_log: str,
+    program_log: str,
+    hex16_log: str,
+    control_program_log: str | None,
+    capture_attempt: str,
+    control_attempt: str,
+) -> tuple[tuple[str, str, str], ...]:
+    """Each WARNING line of a capture as ``(class, log, text)``, in the order
+    :func:`classify_warnings` lists them: the class of :data:`_WARNING_CLASSES`, the log it stands
+    in (``session``, ``program`` or ``hex16``) and its text with attempt folders masked."""
+    attempts = _run_attempts(capture_attempt, control_attempt)
+    lines: list[tuple[str, str, str]] = []
     program_lines = _text_lines(program_log)
     region = program_region(program_lines)
     matched_positions: set[int] = set()
     if region is not None and control_program_log is not None:
         control_lines = _text_lines(control_program_log)
-        control_region = program_region(control_lines)
+        control_region = program_region(control_lines, control=True)
         if control_region is not None:
             mine = _region_records(program_lines, region)
             theirs = program_records(control_lines, control_region, attempts=attempts)
@@ -4229,36 +7067,74 @@ def classify_warnings(
                 continue
             masked = _mask_attempts(line, attempts)
             if _ROW_COUNT_WARNING.match(line):
-                rejecting.append(masked)
+                lines.append(("rejecting", name, masked))
             elif _READBACK_WARNING.match(line) or (
                 name == "program" and number in matched_positions
             ):
-                expected.append(masked)
+                lines.append(("expected", name, masked))
             else:
-                unexpected.append(masked)
-    return WarningClasses(tuple(expected), tuple(unexpected), tuple(rejecting))
+                lines.append(("unexpected", name, masked))
+    return tuple(lines)
 
 
-_WHERE_TEXT = re.compile(
-    r"^\(?\s*([A-Za-z_]\w*)\s*(?:=|eq)\s*([-+]?(?:\d+\.?\d*|\.\d+))\s*\)?$", re.IGNORECASE
+#: The program's PROC GLM [whitepapers/WPCT/WPCT-F.07.02.sas:268-279], ``where avisitn = &e_visn;
+#: class &tn_var (ref="&ref_trtn"); model &c_var = &b_var &tn_var / solution;``, under the default
+#: settings ``Config()`` mirrors [whitepapers/WPCT/WPCT-F.07.02.sas:108-124]. The launcher records
+#: the three resolved texts in ``glm_nobs`` [WPCT-F.07.02_capture.sas:1492-1498]. Each recorded text
+#: must be exactly its statement here: names and keywords in any case, blanks only between tokens,
+#: so the evidence never chooses a column. The ODA driver's replica fit validates the texts with
+#: the same patterns (SAS ``PRXMATCH`` with ``/.../i``) and runs these statements, never the texts.
+_GLM_CONFIG = wpct_f_07_02.Config()
+_GLM_VISIT = "AVISITN"
+_GLM_STATEMENTS: Mapping[str, str] = MappingProxyType(
+    {
+        "where": f"{_GLM_VISIT} = {_number_text(_GLM_CONFIG.e_visn)}",
+        "class": f'{_GLM_CONFIG.tn_var} (ref="{_number_text(_GLM_CONFIG.ref_trtn)}")',
+        "model": f"{_GLM_CONFIG.c_var} = {_GLM_CONFIG.b_var} {_GLM_CONFIG.tn_var} / solution",
+    }
 )
-_MODEL_TEXT = re.compile(r"^\s*([A-Za-z_]\w*)\s*=\s*([^/]*?)\s*(?:/.*)?$")
-_CLASS_TEXT = re.compile(r"^\s*([A-Za-z_]\w*)\b")
+_GLM_TEXT_PATTERNS: Mapping[str, str] = MappingProxyType(
+    {
+        "where": (
+            rf"^\s*{_GLM_VISIT}\s*=\s*{re.escape(_number_text(_GLM_CONFIG.e_visn))}\s*$"
+        ),
+        "class": (
+            rf"^\s*{_GLM_CONFIG.tn_var}\s*\(\s*ref\s*=\s*"
+            rf'"{re.escape(_number_text(_GLM_CONFIG.ref_trtn))}"\s*\)\s*$'
+        ),
+        "model": (
+            rf"^\s*{_GLM_CONFIG.c_var}\s*=\s*{_GLM_CONFIG.b_var}\s+{_GLM_CONFIG.tn_var}"
+            r"\s*\/\s*solution\s*$"
+        ),
+    }
+)
+#: The columns of the pinned fit, spelled as the ``glm_input`` tables store them:
+#: ``((WHERE variable, endpoint), CLASS variable, (response, *regressors))``.
+_GLM_FIT: tuple[tuple[str, float], str, tuple[str, ...]] = (
+    (_GLM_VISIT, float(_GLM_CONFIG.e_visn)),
+    _GLM_CONFIG.tn_var,
+    (_GLM_CONFIG.c_var, str(_GLM_CONFIG.b_var), _GLM_CONFIG.tn_var),
+)
+
+
+def _unpinned_glm_texts(where: str, class_text: str, model: str) -> tuple[str, ...]:
+    """``WHERE``, ``CLASS`` or ``MODEL`` for each recorded text that is not the pinned fit's."""
+    texts = {"where": where, "class": class_text, "model": model}
+    return tuple(
+        key.upper()
+        for key, pattern in _GLM_TEXT_PATTERNS.items()
+        if re.fullmatch(pattern, texts[key], re.IGNORECASE | re.ASCII) is None
+    )
 
 
 def _parse_glm_texts(
     where: str, class_text: str, model: str
 ) -> tuple[tuple[str, float], str, tuple[str, ...]] | None:
-    """``((variable, value), class variable, (response, *terms))`` of the recorded texts or None."""
-    where_match = _WHERE_TEXT.match(where.strip())
-    model_match = _MODEL_TEXT.match(model.strip())
-    class_match = _CLASS_TEXT.match(class_text.strip())
-    if where_match is None or model_match is None or class_match is None:
+    """The pinned fit's columns (:data:`_GLM_FIT`) when the recorded texts are exactly its
+    statements, else None: the counts and the refit never use a column the texts name."""
+    if _unpinned_glm_texts(where, class_text, model):
         return None
-    terms = tuple(model_match[2].split())
-    if not terms:
-        return None
-    return (where_match[1], float(where_match[2])), class_match[1], (model_match[1], *terms)
+    return _GLM_FIT
 
 
 def _column(frame: pd.DataFrame, name: str) -> pd.Series | None:
@@ -4272,10 +7148,11 @@ def glm_input_consistency(
     """Check each stratum's GLM input against its NObs and ClassLevels (AAP 0.5.6).
 
     ``glm_input`` maps a stratum label to its decoded table; ``glm_nobs`` and ``glm_classlevels``
-    are decoded, missing numerics NaN. NObs Read must equal the rows satisfying the recorded WHERE
-    text (only ``<name> = <number>`` or ``eq``, optionally parenthesized, is evaluated), NObs Used
-    those among them with the response and every MODEL term non-missing, and ClassLevels must list
-    exactly the CLASS levels of the used rows. Python's NOBS plays no part.
+    are decoded, missing numerics NaN. The recorded WHERE, CLASS and MODEL texts must be exactly
+    the pinned fit's statements (:data:`_GLM_TEXT_PATTERNS`), and the counts use its columns. NObs
+    Read must equal the rows satisfying the WHERE (``AVISITN`` equal to the endpoint visit), NObs
+    Used those among them with CHG, BASE and TRTPN all non-missing, and ClassLevels must list
+    exactly the TRTPN levels of the used rows. Python's NOBS plays no part.
     """
     problems = []
     for label, frame in glm_input.items():
@@ -4293,11 +7170,18 @@ def glm_input_consistency(
         if any(len(values) != 1 for values in texts.values()):
             problems.append(f"{label}: glm_nobs does not record one WHERE, CLASS and MODEL text")
             continue
-        parsed = _parse_glm_texts(*(next(iter(texts[key])) for key in ("where", "class", "model")))
-        if parsed is None:
-            problems.append(f"{label}: WHERE text not evaluable")
+        unpinned = _unpinned_glm_texts(
+            *(next(iter(texts[key])) for key in ("where", "class", "model"))
+        )
+        if unpinned:
+            problems.append(
+                f"{label}: the recorded {' and '.join(unpinned)} "
+                f"{'text differs' if len(unpinned) == 1 else 'texts differ'} from the pinned "
+                f"fit's (where {_GLM_STATEMENTS['where']}; class {_GLM_STATEMENTS['class']}; "
+                f"model {_GLM_STATEMENTS['model']})"
+            )
             continue
-        (where_variable, where_value), class_variable, model_variables = parsed
+        (where_variable, where_value), class_variable, model_variables = _GLM_FIT
         selector = _column(frame, where_variable)
         if selector is None or any(_column(frame, name) is None for name in model_variables):
             problems.append(f"{label}: glm_input lacks a WHERE or MODEL variable")
@@ -4456,16 +7340,41 @@ def _checkpoint_ordinals(
     return result
 
 
+#: The pinned checkpoints as the bridge reads them, in map order. Every dataset and table NOTE
+#: prints its variable count, so the bridge parses and compares it on both logs for each of the
+#: 15, the eight whose tolerance entry leaves ``has_nvars`` False included (AAP 0.6.6). The
+#: tolerance map itself is unchanged.
+_BRIDGE_LOG_MAP = tuple(
+    dataclasses.replace(spec, has_nvars=spec.kind != sas_reference.KIND_WARNING_COUNT)
+    for spec in _LOG_MAP
+)
+
+
 def compute_bridge(
-    program_log: str, listing: str, *, paths: RepoPaths | None = None
+    program_log: str,
+    listing: str,
+    *,
+    paths: RepoPaths | None = None,
+    scratch_outside: Iterable[str | os.PathLike[str] | None] = (),
 ) -> tuple[BridgeResult | None, tuple[str, ...]]:
     """The bridge of a capture's program log and listing to the 2016 references (AAP 0.6.6).
 
     The scanner's self-check runs first: on the 2016 log it must reproduce the 15 pinned lines,
     and on the 2016 listing the two pinned tables. A checkpoint matches when its line is a NOTE
-    naming its dataset and every number it prints equals the 2016 value; a listing cell matches
+    naming its dataset and every number it prints, its observation count and its variable count
+    (:data:`_BRIDGE_LOG_MAP`), equals the 2016 value as printed; a listing cell matches
     when its displayed token equals the 2016 token, ``<.0001`` and blank versus ``.`` included.
-    ``B`` flags are not bridge cells. Returns ``None`` with the problem when the self-check fails.
+    ``B`` flags are not bridge cells. Returns ``None`` with the problem when the self-check fails,
+    or when the log or listing holds a character outside Latin-1, the encoding both are read in.
+
+    The parsers read private copies of the two texts, made outside the checkout and every
+    directory of ``scratch_outside`` (the reference stores) and removed before returning.
+
+    Raises:
+        OutputPathError: The temporary directory for the private copies lies inside the checkout
+            or a directory of ``scratch_outside``.
+        OSError: The private copies cannot be made or removed.
+        InputDataError: A private copy cannot be read back.
     """
     paths = RepoPaths.checkout() if paths is None else paths
     table_map = sas_reference.GLM_TABLE_MAP[PROGRAM]
@@ -4474,7 +7383,7 @@ def compute_bridge(
         reference_tables = scan_glm_tables(_reference_lines(paths, paths.listing_file(PROGRAM)))
         if reference_tables != tuple(spec.lines for spec in table_map):
             raise ValueError("the scanner does not reproduce the pinned listing tables")
-        old_points = sas_reference.parse_log_checkpoints(paths.log_file(PROGRAM), _LOG_MAP)
+        old_points = sas_reference.parse_log_checkpoints(paths.log_file(PROGRAM), _BRIDGE_LOG_MAP)
         old_tables = sas_reference.parse_glm_listing(paths.listing_file(PROGRAM), table_map)
     except (InputDataError, OSError, ValueError) as exc:
         return None, (f"the scanner's self-check failed: {exc}",)
@@ -4482,15 +7391,21 @@ def compute_bridge(
     lines = _text_lines(program_log)
     region = program_region(lines)
     scanned = scan_log_checkpoints(lines, region) if region is not None else MappingProxyType({})
-    with _private_copies() as copies:
+    try:
+        log_bytes, listing_bytes = program_log.encode("latin-1"), listing.encode("latin-1")
+    except UnicodeEncodeError:
+        return None, ("the program log or listing holds a character outside Latin-1",)
+    with _private_copies((paths.repo_root, *scratch_outside)) as copies:
         new_specs = []
-        for spec, ordinal in ordinals:
+        for (spec, ordinal), bridge_spec in zip(ordinals, _BRIDGE_LOG_MAP, strict=True):
             numbers = scanned.get((spec.kind, spec.SAS_DATASET), ())
             new_specs.append(
-                dataclasses.replace(spec, line=numbers[ordinal]) if ordinal < len(numbers) else None
+                dataclasses.replace(bridge_spec, line=numbers[ordinal])
+                if ordinal < len(numbers)
+                else None
             )
         present = [spec for spec in new_specs if spec is not None]
-        log_copy = copies.write("bridge", "program.log", program_log.encode("latin-1"))
+        log_copy = copies.write("bridge", "program.log", log_bytes)
         parsed = iter(sas_reference.parse_log_checkpoints(log_copy, present) if present else ())
         matched_logs = 0
         for spec, old in zip(new_specs, old_points, strict=True):
@@ -4499,7 +7414,7 @@ def compute_bridge(
                 new is not None
                 and new.ok
                 and new.NOBS == old.NOBS
-                and (not old.spec.has_nvars or new.NVARS == old.NVARS)
+                and new.NVARS == old.NVARS
             )
             if same:
                 matched_logs += 1
@@ -4511,7 +7426,7 @@ def compute_bridge(
             for position, spec in enumerate(table_map)
             if position < len(found)
         ]
-        listing_copy = copies.write("bridge", "listing.lst", listing.encode("latin-1"))
+        listing_copy = copies.write("bridge", "listing.lst", listing_bytes)
         new_tables = sas_reference.parse_glm_listing(listing_copy, specs) if specs else ()
     matched_cells = 0
     for position, spec in enumerate(table_map):
@@ -4576,66 +7491,201 @@ def _alnum(text: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", text.upper())
 
 
+class _MatrixBinding(NamedTuple):
+    """One stratum's ``glm_xpx`` or ``glm_invxpx`` cells, bound by label (AAP 0.5.4, 0.6.1).
+
+    ``rows`` and ``columns`` map each parameter's ``(EFFECT, LEVEL)`` to its row position and its
+    upper-cased matrix column; ``response_row`` and ``response_column`` are the dependent's.
+    """
+
+    rows: Mapping[tuple[str, str], int]
+    columns: Mapping[tuple[str, str], str]
+    response_row: int
+    response_column: str
+
+
+def _bind_matrix(
+    matrix: _SasTable, label: str, parameters: Iterable[tuple[str, str]], dependent: str
+) -> tuple[_MatrixBinding | None, str]:
+    """Bind one stratum's XPX or InvXPX rows and columns, by label, to its parameters.
+
+    The rows of stratum ``label`` must name through ``Parameter`` each ``(EFFECT, LEVEL)`` of
+    ``parameters`` and the response ``dependent`` exactly once. The matrix columns, every column
+    the table's spec does not fix, must be numeric and bind one-to-one to those rows by label,
+    compared upper-cased without the characters other than letters and digits, so the row
+    ``TRTPN 54`` binds the V7 column ``TRTPN_54``. Two labels or two columns that collapse to one
+    name, a column no row names, or a row no column names refuse the binding: a storage position
+    never stands in for a label.
+
+    Returns the binding and an empty text, or ``None`` and the problem, which names the table and
+    the stratum but no label.
+    """
+    where = f"{matrix.name} ({label})"
+    if not matrix.has("Parameter"):
+        return None, f"{where}: there is no Parameter column"
+    fixed = {column.name.upper() for column in matrix.spec.columns}
+    matrix_columns = [upper for upper in matrix.names if upper not in fixed]
+    if any(upper not in matrix.num for upper in matrix_columns):
+        return None, f"{where}: a matrix column is not numeric"
+    texts = matrix.texts("Parameter")
+    response = sas_reference.split_parameter(dependent)
+    keys: dict[tuple[str, str], int] = {}
+    for row in matrix.native_order:
+        if _row_stratum(matrix, row) != label:
+            continue
+        try:
+            key = sas_reference.split_parameter(texts[row])
+        except ValueError:
+            return None, f"{where}: a Parameter label names no parameter"
+        if key in keys:
+            return None, f"{where}: two Parameter labels name one parameter"
+        keys[key] = row
+    expected = set(parameters)
+    if response in expected or set(keys) != expected | {response}:
+        return None, (
+            f"{where}: its rows are not the stratum's ParameterEstimates parameters and the "
+            f"response {dependent}, once each"
+        )
+    by_label = {_alnum(texts[row]): key for key, row in keys.items()}
+    if len(by_label) != len(keys):
+        return None, f"{where}: two Parameter labels collapse to one name, so no column binds them"
+    by_column = {_alnum(upper): upper for upper in matrix_columns}
+    if len(by_column) != len(matrix_columns):
+        return None, f"{where}: two matrix columns collapse to one name, so no label binds them"
+    unbound = len(set(by_column) - set(by_label))
+    unmatched = len(set(by_label) - set(by_column))
+    if unbound or unmatched:
+        return None, (
+            f"{where}: its matrix columns do not bind one-to-one to its rows by label (columns "
+            f"naming no row: {unbound}; rows naming no column: {unmatched})"
+        )
+    columns = {key: by_column[name] for name, key in by_label.items()}
+    response_row = keys.pop(response)
+    response_column = columns.pop(response)
+    return (
+        _MatrixBinding(
+            MappingProxyType(keys), MappingProxyType(columns), response_row, response_column
+        ),
+        "",
+    )
+
+
 def _established_aliasing(
-    label: str, estimates: _SasTable, replica: _SasTable, inverse: _SasTable
-) -> dict[tuple[str, str], bool] | None:
-    """The SAS aliasing of one stratum, or None when the evidence cannot establish it.
+    label: str, estimates: _SasTable, replica: _SasTable, inverse: _SasTable, dependent: str
+) -> tuple[dict[tuple[str, str], bool] | None, str]:
+    """The SAS aliasing of one stratum, or None and the evidence that cannot establish it.
 
     It is established only when the replica fit's estimates equal the captured ParameterEstimates
-    by key and bits; a parameter is then aliased exactly when its InvXPX row and column are all
-    zero bits. A zero estimate, missing SE, t and p, a singularity note or row order are never
-    evidence of aliasing.
+    by key and bits, and the stratum's InvXPX rows and columns bind one-to-one, by label, to those
+    parameters and the response ``dependent`` (:func:`_bind_matrix`). A parameter is then aliased
+    exactly when its whole InvXPX row and column, the response cells included, are zero bits. A
+    storage position, a zero estimate, missing SE, t and p, a singularity note or row order are
+    never evidence of aliasing. The problem text names the missing evidence but no label.
     """
     captured = _parameter_rows(estimates, label)
+    if not captured:
+        return None, (
+            "the captured parameter_estimates gives the stratum no parameters, or a Parameter "
+            "label that is blank, unsplittable or repeated (missing evidence: parameter_estimates)"
+        )
     replicated = _parameter_rows(replica, label)
-    if not captured or replicated is None or set(captured) != set(replicated):
-        return None
+    if replicated is None or set(captured) != set(replicated):
+        return None, (
+            "the replica fit does not reproduce the captured ParameterEstimates by key (missing "
+            "evidence: glm_replica_estimates)"
+        )
     for column, patterns in estimates.num.items():
         other = replica.num.get(column)
         if other is None or any(
             patterns[captured[key]] != other[replicated[key]] for key in captured
         ):
-            return None
-    inverse_rows = [row for row in inverse.native_order if _row_stratum(inverse, row) == label]
-    fixed = {column.name.upper() for column in inverse.spec.columns}
-    matrix_columns = [
-        upper for upper in inverse.names if upper in inverse.num and upper not in fixed
-    ]
-    if len(matrix_columns) != len(inverse_rows) or not inverse.has("Parameter"):
-        return None
-    labels = [inverse.texts("Parameter")[row] for row in inverse_rows]
-    by_name = {_alnum(inverse.names[upper]): upper for upper in matrix_columns}
-    if all(_alnum(text) in by_name for text in labels) and len(by_name) == len(matrix_columns):
-        column_of = {
-            row: by_name[_alnum(text)] for row, text in zip(inverse_rows, labels, strict=True)
-        }
-    else:
-        column_of = dict(zip(inverse_rows, matrix_columns, strict=True))
-    parameter_rows: dict[tuple[str, str], int] = {}
-    for row, text in zip(inverse_rows, labels, strict=True):
-        try:
-            key = sas_reference.split_parameter(text)
-        except ValueError:
-            continue
-        if key in captured:
-            parameter_rows[key] = row
-    if set(parameter_rows) != set(captured):
-        return None
-    parameter_columns = [column_of[row] for row in parameter_rows.values()]
+            return None, (
+                "the replica fit does not reproduce the captured ParameterEstimates by bits "
+                "(missing evidence: glm_replica_estimates)"
+            )
+    binding, problem = _bind_matrix(inverse, label, captured, dependent)
+    if binding is None:
+        return None, f"{problem} (missing evidence: glm_invxpx)"
+    matrix_rows = [*binding.rows.values(), binding.response_row]
+    matrix_columns = [*binding.columns.values(), binding.response_column]
     aliased = {}
-    for key, row in parameter_rows.items():
-        own = column_of[row]
-        in_row = all(inverse.num[column][row] == 0 for column in parameter_columns)
-        in_column = all(inverse.num[own][other] == 0 for other in parameter_rows.values())
+    for key, row in binding.rows.items():
+        own = binding.columns[key]
+        in_row = all(inverse.num[column][row] == 0 for column in matrix_columns)
+        in_column = all(inverse.num[own][other] == 0 for other in matrix_rows)
         aliased[key] = in_row and in_column
-    return aliased
+    return aliased, ""
 
 
 # --- Triage findings as committed (AAP 0.6.5) -----------------------------------------------------
 
 
-def _parse_findings(data: bytes) -> tuple[tuple[TriageFinding, ...], tuple[str, ...]]:
-    """Parse ``triage_findings.csv``; every malformed row is a problem naming its position."""
+#: The most digits a count field of ``triage_findings.csv`` may have: a ULP distance is below
+#: 2**64, so 20 digits hold every valid count and ``int`` never meets an unbounded digit string.
+_FINDING_COUNT_DIGITS = 20
+
+
+def _finding_problem(
+    value: Mapping[str, str], strata: set[tuple[str, str]], protected: ProtectedValues
+) -> str | None:
+    """Why one ``triage_findings.csv`` row breaks the triage schema (AAP 0.6.5), or None.
+
+    ``cause`` and ``detail`` are checked as every output boundary checks text
+    (:meth:`ProtectedValues.held_by`): a subject value in any byte form wherever it stands, a
+    secret value in any byte form where it stands as a whole token. The problem names the rule
+    the row fails and never repeats a field's text.
+    """
+
+    def count(text: str) -> bool:
+        return text.isdigit() and len(text) <= _FINDING_COUNT_DIGITS
+
+    if not (
+        value["quantity_id"] in _ENTRY_BY_ID
+        and (value["paramcd"], value["atptn"]) in strata
+        and count(value["stage"])
+        and int(value["stage"]) in STAGES
+        and value["outcome"] in _OUTCOMES
+        and count(value["attempts"])
+        and (not value["ulp_max"] or count(value["ulp_max"]))
+        and count(value["cells"])
+        and _OBJECT_ID.fullmatch(value["revision"]) is not None
+    ):
+        return "is malformed"
+    if any(protected.held_by(value[column]) for column in ("cause", "detail")):
+        return "holds a secret or a subject value in its cause or detail (text not shown)"
+    if value["fix_commit"] and _OBJECT_ID.fullmatch(value["fix_commit"]) is None:
+        return "has a fix_commit that is neither empty nor a git object ID"
+    attempts = int(value["attempts"])
+    if attempts > _FIX_ATTEMPT_CAP:
+        return (
+            f"records more fix attempts than the cap of {_FIX_ATTEMPT_CAP} per quantity class"
+        )
+    if value["fix_commit"] and attempts == 0:
+        return "has a fix_commit but records no fix attempt"
+    if int(value["cells"]) < 1:
+        return "counts no differing cell"
+    if value["outcome"] == "residue" and (
+        not value["ulp_max"] or int(value["ulp_max"]) > RESIDUE_THRESHOLD_ULPS
+    ):
+        return f"is residue without a maximum ULP distance of at most {RESIDUE_THRESHOLD_ULPS}"
+    return None
+
+
+def _parse_findings(
+    data: bytes, *, protected: ProtectedValues
+) -> tuple[tuple[TriageFinding, ...], tuple[str, ...]]:
+    """Parse ``triage_findings.csv``; every rejected row is a problem naming its position and rule.
+
+    A row is admitted only under the schema of AAP 0.6.5 (:func:`_finding_problem`): a
+    coverage-map quantity and a pinned stratum, a stage from 1 to 7, an outcome of
+    :data:`_OUTCOMES`, the revision and any ``fix_commit`` as git object IDs, a ``fix_commit``
+    only with a fix attempt, ``attempts`` within :data:`_FIX_ATTEMPT_CAP`, at least one differing
+    cell, and a residue row's maximum ULP distance within the 4-ULP threshold. ``cause`` and
+    ``detail`` must hold none of the ``protected`` values, the secret values and the subject
+    values of the external store, in any byte form (:meth:`ProtectedValues.held_by`), so a row
+    that does is never admitted and its text reaches no output. :func:`write_triage_outputs`
+    applies the same rules before it writes.
+    """
     try:
         header, records = _parse_csv(data)
     except ValueError as exc:
@@ -4647,19 +7697,9 @@ def _parse_findings(data: bytes) -> tuple[tuple[TriageFinding, ...], tuple[str, 
     problems = []
     for number, record in enumerate(records, start=1):
         value = dict(zip(header, record, strict=True))
-        valid = (
-            value["quantity_id"] in _ENTRY_BY_ID
-            and (value["paramcd"], value["atptn"]) in strata
-            and value["stage"].isdigit()
-            and int(value["stage"]) in STAGES
-            and value["outcome"] in _OUTCOMES
-            and value["attempts"].isdigit()
-            and (not value["ulp_max"] or value["ulp_max"].isdigit())
-            and value["cells"].isdigit()
-            and _OBJECT_ID.fullmatch(value["revision"]) is not None
-        )
-        if not valid:
-            problems.append(f"data row {number} is malformed")
+        problem = _finding_problem(value, strata, protected)
+        if problem is not None:
+            problems.append(f"data row {number} {problem}")
             continue
         findings.append(
             TriageFinding(
@@ -4697,8 +7737,15 @@ def admit_references(
     ``scope="committed"`` checks the manifest, the index, committed hashes and row counts, keys,
     HEX16 coverage, the native cross-check of committed pairs and the decoder. ``scope="full"``
     adds the external files and their raw copies, the git bindings, the acceptance recomputation,
-    the bridge recomputation and the established aliasing. Every file is read through
+    the corroboration of the manifest's release, encodings, locale, settings and host with the
+    bound logs, the bound control's and baseline's environment against the final run's, the bridge
+    recomputation and the established aliasing. Every file is read through
     :func:`read_contained` and nothing is written into either store.
+
+    Raises:
+        OutputPathError: The temporary directory for the private copies of verified bytes lies
+            inside the checkout, ``references_dir`` or ``external_evidence``.
+        OSError: A private copy cannot be made, or the copies cannot be removed afterwards.
     """
     return _Admitter(
         references_dir,
@@ -4747,7 +7794,9 @@ _OUTCOME_ROWS = {
     _NON_FINITE: "9",
     _UNVERIFIED: "5",
 }
-_PARAMETER_KEY = ("PARAMCD", "ATPTN", "EFFECT", "LEVEL")
+#: The ParameterEstimates matching key, the Python export's ``PARAMCD ATPTN EFFECT LEVEL``; the
+#: stored SAS key keeps the raw ``Parameter`` (``REFERENCE_TABLES["parameter_estimates"].key``).
+_PARAMETER_KEY = _SPEC_PE.key
 
 
 @dataclass(frozen=True)
@@ -4842,16 +7891,32 @@ def _compare_numeric(python_value: object, pattern: int, decoder: DecoderTable) 
     return _SAME if float_bits(number) == pattern else _DIFFERS
 
 
+def _finite_float(value: Fraction) -> float | None:
+    """``value`` rounded once to float64, or None when it lies beyond the float64 range."""
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
 class _Stats:
-    """The exactness statistics of one quantity as its cells are compared."""
+    """The exactness statistics of one quantity as its cells are compared.
+
+    ``not_evaluated`` holds the reason when the quantity's values could not be compared, and its
+    result then says ``not evaluated`` with that reason instead of statistics.
+    """
 
     def __init__(self, entry: CoverageEntry, expected: int) -> None:
         self.entry = entry
         self.expected = expected
+        self.not_evaluated: str | None = None
         self.matched = self.differing = self.bit_identical = self.finite = self.missing = 0
         self.max_ulp: int | None = None
         self.max_abs: float | None = None
         self.max_rel: float | None = None
+        # Set once a cell's difference lies beyond the float64 range: that maximum is undefined.
+        self.beyond_abs = self.beyond_rel = False
         self.first: tuple[str, str, str | None] | None = None
         self.first_key: tuple[Any, ...] | None = None
         self.first_differing: tuple[str, str, str | None] | None = None
@@ -4880,11 +7945,21 @@ class _Stats:
         sas_value = _bits_float(pattern)
         number = float(python_value)
         distance = ulp_distance(float_bits(number), pattern)
-        difference = abs(number - sas_value)
         self.max_ulp = max(self.max_ulp or 0, distance)
-        self.max_abs = max(self.max_abs or 0.0, difference)
+        # Exact rational differences, each rounded once: two finite operands can differ by more
+        # than the float64 range, where float arithmetic would give inf.
+        exact = abs(Fraction(number) - Fraction(sas_value))
+        difference = _finite_float(exact)
+        if difference is None:
+            self.beyond_abs = True
+        else:
+            self.max_abs = max(self.max_abs or 0.0, difference)
         if sas_value != 0:
-            self.max_rel = max(self.max_rel or 0.0, difference / abs(sas_value))
+            relative = _finite_float(exact / abs(Fraction(sas_value)))
+            if relative is None:
+                self.beyond_rel = True
+            else:
+                self.max_rel = max(self.max_rel or 0.0, relative)
         if outcome == _SAME:
             self.bit_identical += 1
         else:
@@ -4896,6 +7971,14 @@ class _Stats:
             self.differing += 1
 
     def result(self) -> QuantityResult:
+        if self.not_evaluated is not None:
+            return QuantityResult(
+                self.entry.quantity_id,
+                self.entry.report_id,
+                False,
+                self.not_evaluated,
+                self.expected,
+            )
         discrete = self.entry.discrete
         aggregate = not self.entry.subject
         return QuantityResult(
@@ -4909,17 +7992,35 @@ class _Stats:
             bit_identical=0 if discrete else self.bit_identical,
             finite_matched=0 if discrete else self.finite,
             max_ulp=None if discrete else self.max_ulp,
-            max_abs=None if discrete else self.max_abs,
-            max_rel=None if discrete else self.max_rel,
+            max_abs=None if discrete or self.beyond_abs else self.max_abs,
+            max_rel=None if discrete or self.beyond_rel else self.max_rel,
             matched_missing=self.missing,
             first_key_value=self.first if aggregate else None,
             first_differing_value=self.first_differing if aggregate else None,
         )
 
 
+def _python_columns(entry: CoverageEntry) -> tuple[str, ...]:
+    """The Python columns an entry's values are read from: its table's key and its fields, or,
+    for the per-stratum counts, the stratum columns its rows are grouped by."""
+    if entry.quantity_id == "css_anadata.counts":
+        return _SPEC_ANADATA.count_strata
+    return (*schemas.export_spec(PROGRAM, entry.table).key, *entry.fields)
+
+
+def _aliased_flag(value: object) -> bool | None:
+    """A Python ``ALIASED`` value as a flag: a boolean, or the integer 0 or 1; otherwise None."""
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)) and value in (0, 1):
+        return bool(value)
+    return None
+
+
 @dataclass(frozen=True)
 class _LogicCell:
-    """One cell that differs in a count, code, flag, missingness or finiteness (rows 8, 9).
+    """One cell that differs in a count, code, flag, missingness or finiteness (rows 8, 9), or one
+    missing, extra or duplicated key of a pinned stratum (row 7, ``field`` ``key set``).
 
     It has no ULP distance; the 6b walk names its divergence stage. Kept in memory only.
     """
@@ -4937,6 +8038,9 @@ class _ComparisonOutcome:
     cells: tuple[_Cell, ...]
     paired: int
     logic_cells: tuple[_LogicCell, ...] = ()
+    #: ``(table, key columns, key)`` of every missing, extra or duplicated Python key (row 7), of
+    #: any stratum: every cell at that key differs in its key, whatever its field.
+    key_differences: frozenset[tuple[str, tuple[str, ...], tuple[Any, ...]]] = frozenset()
 
 
 class _Comparator:
@@ -4951,7 +8055,12 @@ class _Comparator:
         self.reasons: list[Reason] = []
         self.cells: list[_Cell] = []
         self.logic_cells: list[_LogicCell] = []
+        self.key_differences: set[tuple[str, tuple[str, ...], tuple[Any, ...]]] = set()
         self.columns: dict[tuple[str, str], np.ndarray] = {}
+        #: quantity ID -> why its values cannot be compared (a Python table or column is absent).
+        self.unavailable: dict[str, str] = {}
+        #: Python table -> each repeated occurrence of a key (row 7), kept for the 6b walk.
+        self.duplicates: dict[str, list[tuple[Any, ...]]] = {}
 
     def note(
         self,
@@ -4965,10 +8074,17 @@ class _Comparator:
     ) -> None:
         """Count one finding; reasons name the quantity, stratum, field and count, never a key.
 
-        A row-8 or row-9 cell given with its ``key`` is also kept for the 6b walk.
+        A row-8 or row-9 cell given with its ``key`` is also kept for the 6b walk, and so is a
+        row-7 key of a pinned stratum: triage findings name only the pinned strata, and a key
+        outside them stands in its reason, which names its stratum. A row-7 key of any stratum is
+        kept among the key differences, which an evidence record naming a cell there is held to.
         """
         self.counts[(row, entry.report_id if entry else "", stratum, field_name, what, noun)] += 1
-        if entry is not None and key is not None and row in ("8", "9"):
+        if entry is None or key is None:
+            return
+        if row == "7":
+            self.key_differences.add((entry.table, entry.key, key))
+        if row in ("8", "9") or (row == "7" and stratum in _STRATUM_LABELS):
             self.logic_cells.append(_LogicCell(entry, field_name, stratum, key))
 
     def column(self, table: str, name: str) -> np.ndarray:
@@ -4985,42 +8101,63 @@ class _Comparator:
         for entry in COVERAGE_MAP:
             stats.append(self._entry(entry, python_rows, sas_rows))
         self._parameter_checks(python_rows, sas_rows)
-        self._freq_cross_check()
         for (row, report_id, stratum, field_name, what, noun), count in sorted(self.counts.items()):
             where = ": ".join(part for part in (report_id, stratum, field_name) if part)
-            self.reasons.append(
-                _reason(row, f"{where}: {count} {noun}{'' if count == 1 else 's'}: {what}")
-            )
+            self.reasons.append(_reason(row, f"{where}: {_count(count, noun)}: {what}"))
         quantities = tuple(item.result() for item in stats)
         paired = sum(quantity.matched for quantity in quantities)
-        if paired == 0:
-            self.reasons.append(_reason("5", "empty comparison: no cell could be paired by key"))
+        if not any(table is not None and table.rows for table, _index in sas_rows.values()):
+            # Only an empty SAS side is an empty comparison (row 5); SAS rows that no Python key
+            # pairs with are missing keys (row 7), and their quantities say not evaluated.
+            self.reasons.append(
+                _reason("5", "empty comparison: the compared SAS tables hold no rows")
+            )
         return _ComparisonOutcome(
-            quantities, tuple(self.reasons), tuple(self.cells), paired, tuple(self.logic_cells)
+            quantities,
+            tuple(self.reasons),
+            tuple(self.cells),
+            paired,
+            tuple(self.logic_cells),
+            frozenset(self.key_differences),
         )
 
     # --- keys -------------------------------------------------------------------------------
 
     def _python_keys(self) -> dict[str, dict[tuple[Any, ...], int]]:
-        """Each Python table's normalized key per row; rows 7 coverage problems are counted."""
+        """Each Python table's normalized key per row; rows 7 coverage problems are counted.
+
+        A table that is absent or lacks a key column has no keys: it is left out, its row-7
+        reason stands, and no SAS key is counted missing for it.
+        """
         keyed: dict[str, dict[tuple[Any, ...], int]] = {}
         for name in _PYTHON_TABLES:
             spec = schemas.export_spec(PROGRAM, name)
             frame = self.frames.get(name)
+            entries = [entry for entry in COVERAGE_MAP if entry.table == name]
             if not isinstance(frame, pd.DataFrame):
                 self.reasons.append(_reason("7", f"the Python output lacks the {name} table"))
-                keyed[name] = {}
+                for entry in entries:
+                    self.unavailable[entry.quantity_id] = f"the Python output lacks the {name} table"
                 continue
             needed = list(spec.key)
-            for entry in COVERAGE_MAP:
-                if entry.table == name and entry.quantity_id != "css_anadata.counts":
-                    needed.extend(entry.fields)
+            for entry in entries:
+                needed.extend(_python_columns(entry))
+                needed.extend(python for python, _source in entry.discrete_fields)
             absent = sorted({column for column in needed if column not in frame.columns})
             if absent:
                 self.reasons.append(
                     _reason("7", f"the Python {name} lacks the compared columns {' '.join(absent)}")
                 )
-                keyed[name] = {}
+            # A quantity whose own columns are absent is not evaluated; the others go on. A
+            # missing discrete field beside the values stands as the reason above, and its
+            # comparison is never made against a column that is not there.
+            for entry in entries:
+                lacking = sorted(set(_python_columns(entry)) - set(frame.columns))
+                if lacking:
+                    self.unavailable[entry.quantity_id] = (
+                        f"the Python {name} lacks the compared columns {' '.join(lacking)}"
+                    )
+            if any(column not in frame.columns for column in spec.key):
                 continue
             rows: dict[tuple[Any, ...], int] = {}
             invalid = duplicated = 0
@@ -5039,17 +8176,18 @@ class _Comparator:
                 key = tuple(parts)
                 if key in rows:
                     duplicated += 1
+                    self.duplicates.setdefault(name, []).append(key)
                 rows[key] = position
             if invalid:
-                self.reasons.append(
-                    _reason(
-                        "7",
-                        f"the Python {name} has {invalid} numeric keys that are not integer-valued",
-                    )
+                keys_text = _count(
+                    invalid,
+                    "numeric key that is not integer-valued",
+                    "numeric keys that are not integer-valued",
                 )
+                self.reasons.append(_reason("7", f"the Python {name} has {keys_text}"))
             if duplicated:
                 self.reasons.append(
-                    _reason("7", f"the Python {name} has {duplicated} duplicated keys")
+                    _reason("7", f"the Python {name} has {_count(duplicated, 'duplicated key')}")
                 )
             self._python_cardinality(name, frame, rows, spec)
             keyed[name] = rows
@@ -5067,7 +8205,7 @@ class _Comparator:
             self.reasons.append(
                 _reason(
                     "7",
-                    f"the Python {name} has {len(frame)} rows, the pinned cardinality "
+                    f"the Python {name} has {_count(len(frame), 'row')}, the pinned cardinality "
                     f"{expected_total}",
                 )
             )
@@ -5079,8 +8217,8 @@ class _Comparator:
                 self.reasons.append(
                     _reason(
                         "7",
-                        f"the Python {name} has {counts.get(label, 0)} rows in {label}, the "
-                        f"pinned {expected}",
+                        f"the Python {name} has {_count(counts.get(label, 0), 'row')} in {label}, "
+                        f"the pinned {expected}",
                     )
                 )
 
@@ -5101,44 +8239,67 @@ class _Comparator:
     def _pairs(
         self, entry: CoverageEntry, python_rows, sas_rows
     ) -> tuple[list[tuple[tuple[Any, ...], int, int]], _SasTable | None]:
-        """The keys present on both sides, with SAS-only and Python-only keys counted (row 7)."""
+        """The keys present on both sides, with SAS-only and Python-only keys counted (row 7).
+
+        Key coverage is counted under the entry that compares its table's key set: #1 for the
+        ``css_anadata`` record keys, #3 for its per-stratum count keys, #13 for the ``css_stats``
+        rows and #14 for the ParameterEstimates rows, each per stratum and on its own.
+        """
         sas_name = "summary_sums" if entry.quantity_id == "css_anadata.counts" else entry.table
         table, sas_index = sas_rows[sas_name]
         if entry.quantity_id == "css_anadata.counts":
             python_index = self._python_strata()
         else:
-            python_index = python_rows.get(entry.table, {})
+            python_index = python_rows.get(entry.table)
         if table is None:
             return [], None
-        if entry.number in (1, 3, 4, 14):
+        if python_index is None:
+            return [], table
+        if entry.number in (1, 3, 13, 14):
             spec_key = entry.key if entry.table != "parameter_estimates" else _PARAMETER_KEY
             for key in set(sas_index) - set(python_index):
                 self.note(
                     "7",
-                    None,
+                    entry,
                     _key_stratum(spec_key, key),
-                    entry.table,
+                    "key set",
                     "missing key (SAS only)",
                     "key",
+                    key=key,
                 )
             for key in set(python_index) - set(sas_index):
                 self.note(
                     "7",
-                    None,
+                    entry,
                     _key_stratum(spec_key, key),
-                    entry.table,
+                    "key set",
                     "extra key (Python only)",
                     "key",
+                    key=key,
                 )
+            if entry.number != 3:
+                # A repeated Python key stands as its table's row-7 reason; it is walked as a
+                # key-set difference of the quantity that compares the table's keys.
+                for key in self.duplicates.get(entry.table, ()):
+                    stratum = _key_stratum(spec_key, key)
+                    self.key_differences.add((entry.table, entry.key, key))
+                    if stratum in _STRATUM_LABELS:
+                        self.logic_cells.append(_LogicCell(entry, "key set", stratum, key))
         common = sorted(set(sas_index) & set(python_index), key=_key_sort)
         return [(key, python_index[key], sas_index[key]) for key in common], table
 
-    def _python_strata(self) -> dict[tuple[Any, ...], int]:
-        """Python per-stratum record counts of ``css_anadata``, keyed like ``summary_sums``."""
+    def _python_strata(self) -> dict[tuple[Any, ...], int] | None:
+        """Python per-stratum record counts of ``css_anadata``, keyed like ``summary_sums``.
+
+        None when the table or one of its stratum columns is absent: that stands as a row-7
+        reason already, and the counts cannot be formed.
+        """
         frame = self.frames.get("css_anadata")
         counts: Counter[tuple[Any, ...]] = Counter()
-        if not isinstance(frame, pd.DataFrame):
-            return {}
+        if not isinstance(frame, pd.DataFrame) or any(
+            column not in frame.columns for column in _SPEC_ANADATA.count_strata
+        ):
+            return None
         columns = [frame[column].to_numpy(dtype=object) for column in _SPEC_ANADATA.count_strata]
         kinds = [_python_kind(_SPEC_ANADATA, column) for column in _SPEC_ANADATA.count_strata]
         for position in range(len(frame)):
@@ -5160,6 +8321,15 @@ class _Comparator:
             expected_rows = self.card.total(entry.table)
         stats = _Stats(entry, expected_rows * len(entry.fields))
         pairs, table = self._pairs(entry, python_rows, sas_rows)
+        unavailable = self.unavailable.get(entry.quantity_id)
+        if unavailable is not None:
+            stats.not_evaluated = unavailable
+            return stats
+        if table is not None and table.rows and not pairs:
+            # SAS holds the quantity but no Python key pairs with it: that is key coverage
+            # (row 7, counted by _pairs), not an empty comparison, and no value is compared.
+            stats.not_evaluated = "no Python key pairs with a SAS key (key coverage, row 7)"
+            return stats
         if table is None or self.decoder is None:
             return stats
         key_columns = _PARAMETER_KEY if entry.table == "parameter_estimates" else entry.key
@@ -5251,43 +8421,13 @@ class _Comparator:
             self.note("8", entry, stratum, "_FREQ_", "a per-stratum record count differs", key=key)
         stats.offer_first(key, value, not same)
 
-    def _freq_cross_check(self) -> None:
-        """``summary_sums._FREQ_`` must equal the external ``css_anadata`` counts (row 5)."""
-        sums = self.evidence.table("summary_sums")
-        anadata = self.evidence.table("css_anadata")
-        if sums is None or anadata is None:
-            return
-        positions = [
-            anadata.spec.key.index(column) if column in anadata.spec.key else None
-            for column in _SPEC_ANADATA.count_strata
-        ]
-        counts: Counter[tuple[Any, ...]] = Counter()
-        for row in range(anadata.rows):
-            parts = []
-            for column, position in zip(_SPEC_ANADATA.count_strata, positions, strict=True):
-                parts.append(
-                    anadata.keys[row][position]
-                    if position is not None
-                    else anadata.patterns(column)[row]
-                )
-            counts[tuple(parts)] += 1
-        freq = sums.patterns("_FREQ_")
-        differing = sum(
-            1
-            for row, key in enumerate(sums.keys)
-            if _non_finite(freq[row]) or _bits_float(freq[row]) != counts.get(key, 0)
-        )
-        if differing or set(counts) != set(sums.keys):
-            self.reasons.append(
-                _reason(
-                    "5",
-                    "summary_sums._FREQ_ differs from the per-stratum counts of the external "
-                    "css_anadata",
-                )
-            )
-
     def _parameter_checks(self, python_rows, sas_rows) -> None:
-        """Raw ``Parameter`` text and ``ALIASED`` against the established SAS aliasing (row 8)."""
+        """Raw ``Parameter`` text and ``ALIASED`` against the established SAS aliasing (row 8).
+
+        Both are discrete fields of entry #14 compared on every paired key, apart from its 40
+        value cells. A Python column that is absent already stands as a row-7 reason; an
+        ``ALIASED`` value that is not a flag differs from any SAS flag.
+        """
         entry = _ENTRY_BY_ID["parameter_estimates.values"]
         table, sas_index = sas_rows["parameter_estimates"]
         frame = self.frames.get("parameter_estimates")
@@ -5308,7 +8448,26 @@ class _Comparator:
             if aliasing is None or "ALIASED" not in frame.columns:
                 continue
             sas_aliased = aliasing.get((key[2], key[3]))
-            if sas_aliased is not None and bool(frame["ALIASED"].iloc[python_row]) != sas_aliased:
+            if sas_aliased is None:
+                self.note(
+                    "5",
+                    entry,
+                    stratum,
+                    "ALIASED",
+                    "the established SAS aliasing has no flag for the parameter",
+                )
+                continue
+            python_aliased = _aliased_flag(frame["ALIASED"].iloc[python_row])
+            if python_aliased is None:
+                self.note(
+                    "8",
+                    entry,
+                    stratum,
+                    "ALIASED",
+                    "ALIASED is not a flag (a boolean, or the integer 0 or 1)",
+                    key=key,
+                )
+            elif python_aliased != sas_aliased:
                 self.note(
                     "8",
                     entry,
@@ -5320,6 +8479,40 @@ class _Comparator:
 
 
 # --- Stage inputs and the 6a recomputations (AAP 0.6.5) -------------------------------------------
+
+#: The program's full PROC SUMMARY BY list, ``by avisitn &tn_var avisit &t_var``
+#: [whitepapers/WPCT/WPCT-F.07.02.sas:259], under the default ``Config()``: the two numeric BY
+#: variables, then the two character ones. A BY group's key holds the numerics' patterns and the
+#: texts without trailing blanks, so operands group as BY processing groups the records.
+_SUMMARY_BY = (_GLM_VISIT, _GLM_CONFIG.tn_var, "AVISIT", _GLM_CONFIG.t_var)
+#: The ``summary_sums`` columns of the capture's ``output out=work._wpct_sums sum=sum css=css
+#: uss=uss;``, the stage-4 sums compared with the sums Python forms from its own operands.
+_SUMMARY_SUMS = ("sum", "css", "uss")
+#: A 6a match of the mean (SUM / N) or the standard deviation (sqrt(CSS / (N - 1))) is read only
+#: after Python's own SUM or CSS is compared with SAS's (AAP 0.6.5, 6a).
+_SUMMARY_FOLLOW_UP: Mapping[str, str] = MappingProxyType({"mean": "SUM", "std": "CSS"})
+#: The coverage entry of the GLM values, whose Python fields pair with its SAS fields.
+_ESTIMATES_ENTRY = _ENTRY_BY_ID["parameter_estimates.values"]
+#: The stage-6 values each field is computed from beyond stage 5's inputs: the standard error
+#: and t through MSE on the error DF; a p-value, PROBT or the merged ``pval``, from its TRTPN
+#: row's t and the error DF (AAP 0.6.5, 6a p-value). An estimate needs none.
+_STAGE6_INPUTS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "STDERR": ("DFE",),
+        "TVALUE": ("DFE",),
+        "PROBT": ("DFE", "TVALUE"),
+        "pval": ("DFE", "TVALUE"),
+    }
+)
+
+
+def _by_group(
+    groups: Mapping[tuple[Any, ...], object], key: tuple[Any, ...]
+) -> tuple[Any, ...] | None:
+    """The one full BY group in ``groups`` with the ``(AVISITN, TRTPN)`` of a ``css_stats`` key,
+    or None when there is none or more than one, so a ``css_stats`` row never stands for two."""
+    matches = [group for group in groups if group[:2] == (key[2], key[3])]
+    return matches[0] if len(matches) == 1 else None
 
 
 class _StageInputs:
@@ -5340,8 +8533,12 @@ class _StageInputs:
     # --- per-stratum data ----------------------------------------------------------------------
 
     def _python_stratum(self, label: str) -> pd.DataFrame | None:
+        """The Python ``css_anadata`` rows of one stratum, or None when the table or one of the
+        columns the stages read is absent (the comparison reports that under row 7)."""
         frame = self.frames.get("css_anadata")
-        if not isinstance(frame, pd.DataFrame):
+        if not isinstance(frame, pd.DataFrame) or any(
+            column not in frame.columns for column in _SPEC_ANADATA.columns
+        ):
             return None
         paramcd, atptn = label.split("/")
         mask = [
@@ -5421,48 +8618,82 @@ class _StageInputs:
                     return False
         return True
 
-    def _python_groups(self, label: str) -> dict[tuple[int, int], list[float]] | None:
+    def _python_groups(self, label: str) -> dict[tuple[Any, ...], list[float]] | None:
+        """The Python ``CHG`` values of each BY group of one stratum, keyed by the full BY list
+        (:data:`_SUMMARY_BY`), or None when the table or one of its columns is absent."""
+        if ("python_groups", label) in self._cache:
+            return self._cache[("python_groups", label)]
         python = self._python_stratum(label)
-        if python is None:
-            return None
-        groups: dict[tuple[int, int], list[float]] = {}
-        for avisitn, trtpn, change in zip(
-            python["AVISITN"], python["TRTPN"], python[self.config.c_var], strict=True
-        ):
-            groups.setdefault((float_bits(float(avisitn)), float_bits(float(trtpn))), []).append(
-                float(change)
-            )
+        groups: dict[tuple[Any, ...], list[float]] | None = None
+        if python is not None:
+            groups = {}
+            avisitn, trtpn, avisit, short = (python[name] for name in _SUMMARY_BY)
+            for number, level, visit, text, change in zip(
+                avisitn, trtpn, avisit, short, python[self.config.c_var], strict=True
+            ):
+                key = (
+                    float_bits(float(number)),
+                    float_bits(float(level)),
+                    _trim(visit),
+                    _trim(text),
+                )
+                groups.setdefault(key, []).append(float(change))
+        self._cache[("python_groups", label)] = groups
         return groups
 
-    def _sas_groups(self, label: str) -> dict[tuple[int, int], list[int]] | None:
+    def _sas_groups(self, label: str) -> dict[tuple[Any, ...], list[int]] | None:
+        """The SAS ``CHG`` patterns of each BY group of one stratum's GLM input, keyed as
+        :meth:`_python_groups` keys them, or None when the input or one of its columns is absent."""
         glm_input = self._glm_input(label)
-        if glm_input is None or self.decoder is None:
+        numbers, texts = _SUMMARY_BY[:2], _SUMMARY_BY[2:]
+        if (
+            glm_input is None
+            or self.decoder is None
+            or any(name.upper() not in glm_input.num for name in (*numbers, self.config.c_var))
+            or any(name.upper() not in glm_input.char for name in texts)
+        ):
             return None
-        groups: dict[tuple[int, int], list[int]] = {}
+        avisitn, trtpn = (glm_input.patterns(name) for name in numbers)
+        avisit, short = (glm_input.texts(name) for name in texts)
+        change = glm_input.patterns(self.config.c_var)
+        groups: dict[tuple[Any, ...], list[int]] = {}
         for row in range(glm_input.rows):
-            key = (glm_input.patterns("AVISITN")[row], glm_input.patterns("TRTPN")[row])
-            groups.setdefault(key, []).append(glm_input.patterns("CHG")[row])
+            key = (avisitn[row], trtpn[row], avisit[row], short[row])
+            groups.setdefault(key, []).append(change[row])
         return groups
 
     def stage3(self, label: str) -> bool | None:
-        """Group membership and strata: ``_FREQ_`` per BY group and the GLM input's key set."""
+        """Group membership and strata: ``_FREQ_`` per full BY group and the GLM input's key set."""
         sums = self.evidence.table("summary_sums")
         python_groups = self._python_groups(label)
         glm_input = self._glm_input(label)
         python = self._python_stratum(label)
-        if sums is None or python_groups is None or glm_input is None or python is None:
+        texts = _SUMMARY_BY[2:]
+        if (
+            sums is None
+            or python_groups is None
+            or glm_input is None
+            or python is None
+            or any(name.upper() not in sums.char for name in texts)
+        ):
             return None
+        avisit, short = (sums.texts(name) for name in texts)
         sas_counts = {}
         for row in self._sas_stratum_rows(sums, label):
             key = sums.keys[row]
-            sas_counts[(key[2], key[3])] = _bits_float(sums.patterns("_FREQ_")[row])
+            sas_counts[(key[2], key[3], avisit[row], short[row])] = _bits_float(
+                sums.patterns("_FREQ_")[row]
+            )
         python_counts = {key: float(len(values)) for key, values in python_groups.items()}
         if sas_counts != python_counts:
             return False
         return set(glm_input.keys) == set(self._python_keys(python))
 
-    def operands(self, label: str, group: tuple[int, int]) -> tuple[list[int], list[int]] | None:
-        """The SUMMARY operands of one BY group: SAS and Python non-missing CHG patterns, sorted."""
+    def operands(
+        self, label: str, group: tuple[Any, ...]
+    ) -> tuple[list[int], list[int]] | None:
+        """The SUMMARY operands of one full BY group (a :meth:`_python_groups` key): SAS's and
+        Python's non-missing CHG patterns, each sorted ascending."""
         sas_groups = self._sas_groups(label)
         python_groups = self._python_groups(label)
         if sas_groups is None or python_groups is None or self.decoder is None:
@@ -5477,12 +8708,20 @@ class _StageInputs:
         return sas, sorted(python, key=_bits_float)
 
     def stage4(self, label: str, group: tuple[int, int] | None = None) -> bool | None:
-        """PROC SUMMARY operands: equal multisets of bit patterns (input equality only)."""
+        """PROC SUMMARY inputs: each full BY group's operands are equal multisets of bit patterns.
+
+        This shows input equality only; SAS's accumulation order is observed by no table and never
+        inferred, and the sums and statistics are compared by :meth:`summary_outputs`. ``group``,
+        the ``(AVISITN, TRTPN)`` patterns of a ``css_stats`` key, restricts the check to the BY
+        groups that carry them, so a BY group with operands on one side only differs.
+        """
         sas_groups = self._sas_groups(label)
         python_groups = self._python_groups(label)
         if sas_groups is None or python_groups is None:
             return None
-        groups = [group] if group is not None else sorted(set(sas_groups) | set(python_groups))
+        groups = sorted(set(sas_groups) | set(python_groups), key=_key_sort)
+        if group is not None:
+            groups = [key for key in groups if key[:2] == tuple(group)]
         for key in groups:
             pair = self.operands(label, key)
             if pair is None:
@@ -5490,6 +8729,88 @@ class _StageInputs:
             if Counter(pair[0]) != Counter(pair[1]):
                 return False
         return True
+
+    def _python_stats_row(self, key: tuple[Any, ...]) -> int | None:
+        """The position of the one Python ``css_stats`` row with a ``css_stats`` key, or None."""
+        frame = self.frames.get("css_stats")
+        if not isinstance(frame, pd.DataFrame) or any(
+            column not in frame.columns for column in _SPEC_STATS.key
+        ):
+            return None
+        if ("python_stats", None) not in self._cache:
+            index: dict[tuple[Any, ...], list[int]] = {}
+            columns = [frame[column] for column in _SPEC_STATS.key]
+            for position, values in enumerate(zip(*columns, strict=True)):
+                parts = []
+                for column, value in zip(_SPEC_STATS.key, values, strict=True):
+                    ok, part = _python_key_value(value, _python_kind(_SPEC_STATS, column))
+                    parts.append(part if ok else None)
+                index.setdefault(tuple(parts), []).append(position)
+            self._cache[("python_stats", None)] = index
+        positions = self._cache[("python_stats", None)].get(tuple(key), [])
+        return positions[0] if len(positions) == 1 else None
+
+    def summary_outputs(self, label: str, key: tuple[Any, ...]) -> tuple[str, ...] | None:
+        """The stage-4 outputs of one ``css_stats`` key that differ from SAS's, bit for bit.
+
+        Python's SUM, CSS and USS are formed from its own operands of the key's BY group as
+        ``summary.proc_summary`` forms the statistics [python/wpct/wpct/summary.py:94-111]:
+        ``np.mean`` sums the sorted non-missing values pairwise, ``np.std(ddof=1)`` sums their
+        squared deviations from that SUM / N, and the USS sums their squares the same way; a group
+        without operands has them missing, as SAS does. They are compared with ``summary_sums``
+        ``sum``, ``css`` and ``uss``, and each Python ``css_stats`` statistic with SAS's. SAS's own
+        accumulation order is never inferred. Returns the differing names (``SUM``, ``CSS`` and
+        ``USS``, then the statistics), or None when the key's BY group, its ``summary_sums`` row
+        or a ``css_stats`` row on either side is absent or not unique, or a column is absent.
+        """
+        sums = self.evidence.table("summary_sums")
+        stats = self.evidence.table("css_stats")
+        python_groups = self._python_groups(label)
+        python_stats = self.frames.get("css_stats")
+        if (
+            sums is None
+            or stats is None
+            or python_groups is None
+            or self.decoder is None
+            or not isinstance(python_stats, pd.DataFrame)
+            or any(name.upper() not in sums.num for name in _SUMMARY_SUMS)
+            or any(
+                name.upper() not in stats.num or name not in python_stats.columns
+                for name in schemas.STATISTICS
+            )
+        ):
+            return None
+        group = _by_group(python_groups, key)
+        sums_row = sums.index().get(key)
+        stats_row = stats.index().get(key)
+        python_row = self._python_stats_row(key)
+        if group is None or sums_row is None or stats_row is None or python_row is None:
+            return None
+        values = np.sort(
+            np.array([value for value in python_groups[group] if not math.isnan(value)])
+        ).astype("float64")
+        formed = dict.fromkeys(_SUMMARY_SUMS, math.nan)
+        if values.size:
+            total = np.add.reduce(values)
+            deviation = values - total / values.size
+            formed = {
+                "sum": float(total),
+                "css": float(np.add.reduce(deviation * deviation)),
+                "uss": float(np.add.reduce(values * values)),
+            }
+        differing = [
+            name.upper()
+            for name in _SUMMARY_SUMS
+            if not self._numeric_same(formed[name], sums.patterns(name)[sums_row])
+        ]
+        differing.extend(
+            name
+            for name in schemas.STATISTICS
+            if not self._numeric_same(
+                python_stats[name].iloc[python_row], stats.patterns(name)[stats_row]
+            )
+        )
+        return tuple(differing)
 
     def _sas_model_rows(self, label: str) -> dict[tuple[Any, ...], tuple[int, ...]] | None:
         specs = self.evidence.glm_specs.get(label)
@@ -5526,33 +8847,172 @@ class _StageInputs:
                 rows[key] = tuple(float_bits(value) for value in values)
         return rows
 
-    def stage5(self, label: str) -> bool | None:
-        """GLM input rows and complete cases, CLASS level order and the established aliasing."""
-        sas_rows = self._sas_model_rows(label)
-        python_rows = self._python_model_rows(label)
-        estimates = self.evidence.table("parameter_estimates")
-        aliasing = self.evidence.aliasing.get(label)
+    def _python_estimates(self, label: str) -> pd.DataFrame | None:
+        """The Python ``parameter_estimates`` rows of one stratum, or None when the table, a key
+        column or ``ALIASED`` is absent."""
         frame = self.frames.get("parameter_estimates")
-        if (
-            sas_rows is None
-            or python_rows is None
-            or estimates is None
-            or aliasing is None
-            or not isinstance(frame, pd.DataFrame)
+        if not isinstance(frame, pd.DataFrame) or any(
+            column not in frame.columns for column in (*_PARAMETER_KEY, "ALIASED")
         ):
             return None
-        if sas_rows != python_rows:
-            return False
-        sas_order = [
-            sas_reference.split_parameter(estimates.texts("Parameter")[row])
-            for row in self._sas_stratum_rows(estimates, label)
-        ]
         paramcd, atptn = label.split("/")
         mask = [
             _trim(code) == paramcd and _number_text(float(point)) == atptn
             for code, point in zip(frame["PARAMCD"], frame["ATPTN"], strict=True)
         ]
-        python_frame = frame[mask]
+        return frame[mask]
+
+    def _sas_design(
+        self, label: str
+    ) -> tuple[tuple[str, ...], str, list[tuple[str, str]]] | None:
+        """SAS's design for one stratum, built from the recorded texts and ``glm_classlevels``.
+
+        Returns the MODEL variables (the response first), the CLASS variable and each design
+        column's ``(EFFECT, LEVEL)`` in design order: the intercept, then each MODEL effect, the
+        CLASS variable as one column per level in the order of its ClassLevels ``Values`` text,
+        which PROC GLM writes in design order, the REF= level last (observed on SAS
+        9.04.01M9P060525 with SAS/STAT 15.4). None when a text is not the pinned fit's or the
+        stratum has no one ClassLevels row for the CLASS variable. ParameterEstimates rows never
+        stand in for the CLASS order.
+        """
+        specs = self.evidence.glm_specs.get(label)
+        levels = self.evidence.table("glm_classlevels")
+        if specs is None or levels is None or not (levels.has("Class") and levels.has("Values")):
+            return None
+        parsed = _parse_glm_texts(specs["where"], specs["class"], specs["model"])
+        if parsed is None:
+            return None
+        _where, class_variable, variables = parsed
+        rows = [
+            row
+            for row in self._sas_stratum_rows(levels, label)
+            if levels.texts("Class")[row].upper() == class_variable.upper()
+        ]
+        values = levels.texts("Values")[rows[0]].split() if len(rows) == 1 else []
+        if not values or len(set(values)) != len(values):
+            return None
+        design = [sas_reference.split_parameter("Intercept")]
+        for name in variables[1:]:
+            if name.upper() == class_variable.upper():
+                design.extend((name.upper(), value) for value in values)
+            else:
+                design.append((name.upper(), ""))
+        return variables, class_variable, design
+
+    @staticmethod
+    def _design_values(
+        key: tuple[str, str], variables: Sequence[str], rows: Sequence[Sequence[float]]
+    ) -> list[float] | None:
+        """One design column over ``rows`` (each holding the ``variables`` in order): ones for
+        the intercept, a CLASS level's 0/1 indicator, or a covariate's values; None when the
+        column names no MODEL variable or a level that reads as no number."""
+        effect, level = key
+        if key == sas_reference.split_parameter("Intercept"):
+            return [1.0] * len(rows)
+        position = next(
+            (index for index, name in enumerate(variables) if name.upper() == effect), None
+        )
+        if position is None:
+            return None
+        if not level:
+            return [row[position] for row in rows]
+        try:
+            value = float(level)
+        except ValueError:
+            return None
+        return [1.0 if row[position] == value else 0.0 for row in rows]
+
+    def _cross_products(
+        self,
+        label: str,
+        variables: Sequence[str],
+        design: Sequence[tuple[str, str]],
+        python_design: Sequence[tuple[str, str]],
+        python_rows: Sequence[Sequence[float]],
+    ) -> bool | None:
+        """Python's X'X against ``glm_xpx``, keyed by ``(EFFECT, LEVEL)``, bit for bit.
+
+        Python's design (its columns ``python_design`` over its complete cases ``python_rows``,
+        with the response as the last row and column) gives each cross product exactly, rounded
+        once to float64, so no accumulation order is assumed. The XPX rows and columns bind by
+        label (:func:`_bind_matrix`) to SAS's ``design`` and the response. A cell that differs is
+        decisive when every float64 accumulation of that cross product is exact, its products
+        and partial sums integer multiples of one power of two, at most 2**53 of them in
+        magnitude; otherwise it may be SAS's rounding and leaves the check unestablished. SAS's
+        XPX holds every design column, aliased ones included. Returns False on a decisive
+        difference or a differing column set, None when the matrix does not bind or a difference
+        is not decisive, True when every cell has the same bits.
+        """
+        xpx = self.evidence.table("glm_xpx")
+        if xpx is None:
+            return None
+        binding, _problem = _bind_matrix(xpx, label, design, variables[0])
+        if binding is None:
+            return None
+        if set(python_design) != set(binding.rows):
+            return False
+        response = (variables[0].upper(), "")
+        columns: dict[tuple[str, str], list[float]] = {}
+        for key in python_design:
+            values = self._design_values(key, variables, python_rows)
+            if values is None:
+                return None
+            columns[key] = values
+        columns[response] = [row[0] for row in python_rows]
+        sas_rows = {**binding.rows, response: binding.response_row}
+        sas_columns = {**binding.columns, response: binding.response_column}
+        keys = [*python_design, response]
+        decided = True
+        for first, left in enumerate(keys):
+            for right in keys[first:]:
+                products = [
+                    Fraction(a) * Fraction(b)
+                    for a, b in zip(columns[left], columns[right], strict=True)
+                ]
+                pattern = float_bits(float(sum(products, Fraction(0))))
+                cells = (
+                    xpx.num[sas_columns[right]][sas_rows[left]],
+                    xpx.num[sas_columns[left]][sas_rows[right]],
+                )
+                if all(cell == pattern for cell in cells):
+                    continue
+                scale = max((product.denominator for product in products), default=1)
+                if sum(abs(product) for product in products) * scale <= 2**53:
+                    return False
+                decided = False
+        return True if decided else None
+
+    def stage5(self, label: str) -> bool | None:
+        """GLM input rows and complete cases, design and CLASS level order, X'X and aliasing.
+
+        SAS's complete cases under the recorded WHERE text must be Python's, key by key and bit
+        for bit; SAS's design, in the CLASS order of ``glm_classlevels`` (:meth:`_sas_design`),
+        must be the order of Python's ParameterEstimates rows, which ``model.py`` emits in its
+        design order with ``_class_levels``; Python's X'X must be ``glm_xpx``
+        (:meth:`_cross_products`); and Python's ``ALIASED`` must be the established aliasing.
+        False on any difference, None when the evidence cannot establish one of them.
+        """
+        if ("stage5", label) not in self._cache:
+            self._cache[("stage5", label)] = self._stage5(label)
+        return self._cache[("stage5", label)]
+
+    def _stage5(self, label: str) -> bool | None:
+        sas_rows = self._sas_model_rows(label)
+        python_rows = self._python_model_rows(label)
+        aliasing = self.evidence.aliasing.get(label)
+        design = self._sas_design(label)
+        python_frame = self._python_estimates(label)
+        if (
+            sas_rows is None
+            or python_rows is None
+            or aliasing is None
+            or design is None
+            or python_frame is None
+        ):
+            return None
+        if sas_rows != python_rows:
+            return False
+        variables, _class_variable, sas_order = design
         python_order = [
             (_trim(effect), _trim(level))
             for effect, level in zip(python_frame["EFFECT"], python_frame["LEVEL"], strict=True)
@@ -5560,12 +9020,82 @@ class _StageInputs:
         if sas_order != python_order:
             return False
         python_aliased = {
-            (_trim(effect), _trim(level)): bool(flag)
+            (_trim(effect), _trim(level)): _aliased_flag(flag)
             for effect, level, flag in zip(
                 python_frame["EFFECT"], python_frame["LEVEL"], python_frame["ALIASED"], strict=True
             )
         }
-        return python_aliased == dict(aliasing)
+        if python_aliased != dict(aliasing):
+            return False
+        cases = [
+            [_bits_float(pattern) for pattern in python_rows[key]]
+            for key in sorted(python_rows, key=_key_sort)
+        ]
+        return self._cross_products(label, variables, sas_order, python_order, cases)
+
+    def python_dfe(self, label: str) -> float | None:
+        """Python's error DF as ``model.py`` forms it, ``DFE = NOBS - RANK``
+        [python/wpct/wpct/model.py:182-184]: its complete cases less its non-aliased parameters.
+        None when the frames cannot give them or an ``ALIASED`` value is no flag."""
+        rows = self._python_model_rows(label)
+        frame = self._python_estimates(label)
+        if rows is None or frame is None or frame.empty:
+            return None
+        flags = [_aliased_flag(flag) for flag in frame["ALIASED"]]
+        if None in flags:
+            return None
+        return float(len(rows) - flags.count(False))
+
+    def stage6(self, label: str, cell: _Cell | _LogicCell) -> bool | None:
+        """The stage-6 values a cell is computed from, Python's against SAS's, bit for bit.
+
+        A standard error or t value is computed with the error DF (through MSE); a p-value, the
+        PROBT of its parameter row or the merged ``pval`` of an endpoint ``css_stats`` row, from
+        that TRTPN row's t value and the error DF (AAP 0.6.5, 6a p-value). Python's DFE is
+        :meth:`python_dfe`, SAS's the Error DF of ``glm_overallanova``; an estimate, and a
+        ``pval`` row the merge gives no p-value, depend on no other stage-6 value. None when a
+        value or its parameter row cannot be read on either side.
+        """
+        needs = _STAGE6_INPUTS.get(cell.field, ())
+        target: tuple[str, str] | None = None
+        if cell.entry.table == "parameter_estimates" and len(cell.key) == len(_PARAMETER_KEY):
+            target = (cell.key[2], cell.key[3])
+        elif cell.field == "pval" and len(cell.key) == len(_SPEC_STATS.key):
+            if cell.key[2] != float_bits(_GLM_FIT[0][1]):
+                needs = ()
+            target = (self.config.tn_var.upper(), _number_text(_bits_float(cell.key[3])))
+        if "DFE" in needs:
+            sas_dfe, python_dfe = self.error_df(label), self.python_dfe(label)
+            if sas_dfe is None or python_dfe is None:
+                return None
+            if float_bits(sas_dfe) != float_bits(python_dfe):
+                return False
+        if "TVALUE" in needs:
+            estimates = self.evidence.table("parameter_estimates")
+            frame = self._python_estimates(label)
+            sas_column = dict(
+                zip(_ESTIMATES_ENTRY.fields, _ESTIMATES_ENTRY.sas_fields, strict=True)
+            )
+            sas_rows = None if estimates is None else _parameter_rows(estimates, label)
+            if target is None or sas_rows is None or frame is None or "TVALUE" not in frame:
+                return None
+            positions = [
+                position
+                for position, (effect, level) in enumerate(
+                    zip(frame["EFFECT"], frame["LEVEL"], strict=True)
+                )
+                if (_trim(effect), _trim(level)) == target
+            ]
+            if target not in sas_rows or len(positions) != 1 or not estimates.has(
+                sas_column["TVALUE"]
+            ):
+                return None
+            if not self._numeric_same(
+                frame["TVALUE"].iloc[positions[0]],
+                estimates.patterns(sas_column["TVALUE"])[sas_rows[target]],
+            ):
+                return False
+        return True
 
     def stage7(self, label: str, trtpn: int) -> bool | None:
         """Merged p-value inputs: the TRTPN row's Probt against Python's PROBT, bit for bit."""
@@ -5594,66 +9124,145 @@ class _StageInputs:
             frame["PROBT"].iloc[python_rows[0]], estimates.patterns("Probt")[sas_rows[0]]
         )
 
-    def merge_relation(self, label: str) -> tuple[bool, bool] | None:
-        """Whether ``pval`` equals the TRTPN row's p-value at the endpoint, on SAS and on Python."""
+    def merge_rows(
+        self, label: str
+    ) -> dict[tuple[int, int], tuple[bool | None, bool | None]] | None:
+        """The merge relation at every merged ``css_stats`` row of a stratum, on SAS and on Python.
+
+        The DATA steps at WPCT-F.07.02.sas:289-305 give each TRTPN parameter row the endpoint
+        ``AVISITN``, its level as ``TRTPN`` and ``pval = Probt``, and MERGE BY ``AVISITN TRTPN``
+        brings that p-value to the matching ``css_stats`` row and leaves every other row's
+        ``pval`` missing. So every row of the stratum, not only the endpoint rows, has the value
+        the merge gives it: the Probt (Python: PROBT) of the one TRTPN parameter row of its
+        ``(AVISITN, TRTPN)``, or missing where none matches. The relation holds at a row when its
+        ``pval`` is that value: the same bits on SAS (``.`` where none matches), the same bits or
+        both NaN on Python. Two parameter rows of one level fail it at the row they target; a
+        level that reads as no finite number targets no row, as ``input(..., best8.)`` reads it
+        missing.
+
+        Returns ``(AVISITN, TRTPN)`` patterns -> ``(SAS holds, Python holds)``, a side None where
+        it has no such row or more than one; None when a table, a column or the decoder is
+        absent, or the recorded WHERE text is not the pinned fit's.
+        """
+        if ("merge", label) not in self._cache:
+            self._cache[("merge", label)] = self._merge_rows(label)
+        return self._cache[("merge", label)]
+
+    @staticmethod
+    def _merge_level(level: str) -> int | None:
+        """The ``TRTPN`` pattern a CLASS level reads as, or None when it is no finite number."""
+        try:
+            value = float(level)
+        except ValueError:
+            return None
+        return float_bits(value) if math.isfinite(value) else None
+
+    @staticmethod
+    def _merge_keys(
+        frame: pd.DataFrame, spec: schemas.ExportSpec, column: str, label: str
+    ) -> Iterator[tuple[tuple[Any, ...], float]]:
+        """Each Python row of the stratum whose key is valid, with its ``column`` as a float."""
+        columns = (*spec.key, column)
+        for values in zip(*(frame[name] for name in columns), strict=True):
+            parts = []
+            for name, value in zip(spec.key, values[:-1], strict=True):
+                ok, part = _python_key_value(value, _python_kind(spec, name))
+                parts.append(part if ok else None)
+            key = tuple(parts)
+            if None in key or _key_stratum(spec.key, key) != label:
+                continue
+            try:
+                number = float(values[-1])
+            except (TypeError, ValueError):
+                number = math.nan
+            yield key, number
+
+    def _merge_rows(
+        self, label: str
+    ) -> dict[tuple[int, int], tuple[bool | None, bool | None]] | None:
         stats = self.evidence.table("css_stats")
         estimates = self.evidence.table("parameter_estimates")
         python_stats = self.frames.get("css_stats")
         python_pe = self.frames.get("parameter_estimates")
         specs = self.evidence.glm_specs.get(label)
         if (
-            None in (stats, estimates, specs)
+            stats is None
+            or estimates is None
+            or specs is None
+            or self.decoder is None
+            or not stats.has("pval")
+            or not estimates.has("Parameter")
+            or not estimates.has("Probt")
             or not isinstance(python_stats, pd.DataFrame)
             or not isinstance(python_pe, pd.DataFrame)
+            or any(column not in python_stats.columns for column in (*_SPEC_STATS.key, "pval"))
+            or any(column not in python_pe.columns for column in (*_PARAMETER_KEY, "PROBT"))
         ):
             return None
         parsed = _parse_glm_texts(specs["where"], specs["class"], specs["model"])
         if parsed is None:
             return None
-        endpoint = float_bits(parsed[0][1])
-        sas_ok = True
-        stat_rows = {stats.keys[row]: row for row in self._sas_stratum_rows(stats, label)}
+        sas_endpoint = float_bits(parsed[0][1])
+        sas_targets: dict[tuple[int, int], list[int]] = {}
         for row in self._sas_stratum_rows(estimates, label):
             effect, level = sas_reference.split_parameter(estimates.texts("Parameter")[row])
-            if effect != "TRTPN":
+            trtpn = self._merge_level(level)
+            if effect == "TRTPN" and trtpn is not None:
+                sas_targets.setdefault((sas_endpoint, trtpn), []).append(
+                    estimates.patterns("Probt")[row]
+                )
+        sas_rows: dict[tuple[int, int], list[bool]] = {}
+        for row in self._sas_stratum_rows(stats, label):
+            group = (stats.keys[row][2], stats.keys[row][3])
+            if None in group:
                 continue
-            key = (
-                estimates.keys[row][0],
-                estimates.keys[row][1],
-                endpoint,
-                float_bits(float(level)),
+            pval = stats.patterns("pval")[row]
+            target = sas_targets.get(group)
+            sas_rows.setdefault(group, []).append(
+                classify(pval, self.decoder) == _MISSING_DOT
+                if target is None
+                else len(target) == 1 and pval == target[0]
             )
-            target = stat_rows.get(key)
-            if target is None or stats.patterns("pval")[target] != estimates.patterns("Probt")[row]:
-                sas_ok = False
-        paramcd, atptn = label.split("/")
-        python_ok = True
-        e_visn = float(self.config.e_visn)
-        for position in range(len(python_pe)):
-            if (
-                _trim(python_pe["PARAMCD"].iloc[position]) != paramcd
-                or _number_text(float(python_pe["ATPTN"].iloc[position])) != atptn
-            ):
-                continue
-            if _trim(python_pe["EFFECT"].iloc[position]) != "TRTPN":
-                continue
-            level = float(_trim(python_pe["LEVEL"].iloc[position]))
-            matches = python_stats[
-                (python_stats["PARAMCD"].map(_trim) == paramcd).to_numpy(dtype=bool)
-                & (python_stats["ATPTN"].to_numpy(dtype="float64") == float(atptn))
-                & (python_stats["AVISITN"].to_numpy(dtype="float64") == e_visn)
-                & (python_stats["TRTPN"].to_numpy(dtype="float64") == level)
-            ]
-            probt = float(python_pe["PROBT"].iloc[position])
-            if len(matches) != 1:
-                python_ok = False
-                continue
-            pval = float(matches["pval"].iloc[0])
-            if not (
-                (math.isnan(pval) and math.isnan(probt)) or float_bits(pval) == float_bits(probt)
-            ):
-                python_ok = False
-        return sas_ok, python_ok
+        python_endpoint = float_bits(float(self.config.e_visn))
+        python_targets: dict[tuple[int, int], list[float]] = {}
+        for key, probt in self._merge_keys(python_pe, _SPEC_PE, "PROBT", label):
+            trtpn = self._merge_level(key[3])
+            if key[2] == "TRTPN" and trtpn is not None:
+                python_targets.setdefault((python_endpoint, trtpn), []).append(probt)
+        python_rows: dict[tuple[int, int], list[bool]] = {}
+        for key, pval in self._merge_keys(python_stats, _SPEC_STATS, "pval", label):
+            group = (key[2], key[3])
+            values = python_targets.get(group)
+            python_rows.setdefault(group, []).append(
+                math.isnan(pval)
+                if values is None
+                else len(values) == 1
+                and (
+                    (math.isnan(pval) and math.isnan(values[0]))
+                    or float_bits(pval) == float_bits(values[0])
+                )
+            )
+        return {
+            group: (
+                sas_rows[group][0] if len(sas_rows.get(group, ())) == 1 else None,
+                python_rows[group][0] if len(python_rows.get(group, ())) == 1 else None,
+            )
+            for group in set(sas_rows) | set(python_rows)
+        }
+
+    def merge_row(self, cell: _Cell | _LogicCell) -> tuple[bool, bool] | None:
+        """The merge relation at a merged ``pval`` cell's row: ``(SAS holds, Python holds)``.
+
+        None when the cell is not a ``css_stats`` ``pval`` cell, or when either side cannot
+        establish the relation at its row (:meth:`merge_rows`).
+        """
+        if cell.field != "pval" or cell.entry.table != "css_stats" or len(cell.key) != 4:
+            return None
+        rows = self.merge_rows(cell.stratum)
+        sides = None if rows is None else rows.get((cell.key[2], cell.key[3]))
+        if sides is None or sides[0] is None or sides[1] is None:
+            return None
+        return sides[0], sides[1]
 
     def identical(self, stage: int, cell: _Cell) -> bool | None:
         """Whether the inputs of ``stage`` are bit-identical for the cell's stratum or group."""
@@ -5669,13 +9278,34 @@ class _StageInputs:
             if cell.entry.table != "css_stats":
                 return self.stage4(label)
             return self.stage4(label, (key[2], key[3]))
-        if stage in (5, 6):
+        if stage == 5:
             return self.stage5(label)
+        if stage == 6:
+            # Stage 6 computes on stage 5's inputs, and its own outputs feed the later fields.
+            upstream = self.stage5(label)
+            return upstream if upstream is not True else self.stage6(label, cell)
         if stage == 7:
             if cell.entry.table != "css_stats":
                 return None
             return self.stage7(label, key[3])
         return None
+
+    def reaches(self, stage: int, cell: _Cell) -> bool | None:
+        """Whether a stage-``stage`` logic cause reaches one differing cell (row 9a).
+
+        It does only when the cell's own inputs at that stage differ: at stage 7, the merge
+        relation of the cell's row holds on one side and not the other (:meth:`merge_row`); at
+        any other stage, :meth:`identical` is False for the cell, its BY group at stage 4 and its
+        stratum elsewhere. A stage after the one that produces the cell's field never reaches
+        it. None means the admitted evidence cannot establish it.
+        """
+        if stage > _FIELD_STAGE[cell.field]:
+            return False
+        if stage == 7:
+            relation = self.merge_row(cell)
+            return None if relation is None else relation[0] != relation[1]
+        identical = self.identical(stage, cell)
+        return None if identical is None else not identical
 
     # --- 6a recomputations ------------------------------------------------------------------------
 
@@ -5690,7 +9320,13 @@ class _StageInputs:
         return None if _non_finite(pattern) else _bits_float(pattern)
 
     def recompute(self, cell: _Cell) -> bool | None:
-        """Whether the 6a recomputation from SAS's own values reproduces SAS's bits."""
+        """Whether the 6a recomputation from SAS's own values reproduces SAS's bits.
+
+        Quantiles and the extremes are taken from the SAS operands of the cell's full BY group
+        (:data:`_SUMMARY_BY`). The GLM estimate, SE and t come from :meth:`refit`, None when its
+        diagnostics do not reproduce SAS's. A PROBT is recomputed only once Python's t and DFE
+        have SAS's bits (:meth:`stage6`), and is None otherwise.
+        """
         field_name, key = cell.field, cell.key
         result: float | None = None
         if cell.entry.table == "css_stats":
@@ -5702,7 +9338,9 @@ class _StageInputs:
                 css = self._sas_number("summary_sums", "css", key)
                 result = None if css is None or n is None or n < 2 else math.sqrt(css / (n - 1))
             elif field_name in ("median", "q1", "q3", "datamin", "datamax"):
-                pair = self.operands(cell.stratum, (key[2], key[3]))
+                sas_groups = self._sas_groups(cell.stratum)
+                group = None if sas_groups is None else _by_group(sas_groups, key)
+                pair = None if group is None else self.operands(cell.stratum, group)
                 if pair is None or not pair[0]:
                     return None
                 values = np.array([_bits_float(p) for p in pair[0]], dtype="float64")
@@ -5718,17 +9356,11 @@ class _StageInputs:
                     }[field_name]
                     result = summary.sas_quantile_def5(values, probability)
             elif field_name == "pval":
-                level = _number_text(_bits_float(key[3]))
-                estimates = self.evidence.table("parameter_estimates")
-                if estimates is None:
-                    return None
-                for row in self._sas_stratum_rows(estimates, cell.stratum):
-                    if sas_reference.split_parameter(estimates.texts("Parameter")[row]) == (
-                        "TRTPN",
-                        level,
-                    ):
-                        return estimates.patterns("Probt")[row] == cell.sas_pattern
-                return None
+                # SAS's own merge relation at the cell's row: its pval has the bits of the Probt
+                # the merge gives that row (:meth:`merge_rows`).
+                rows = self.merge_rows(cell.stratum)
+                sides = None if rows is None else rows.get((key[2], key[3]))
+                return None if sides is None else sides[0]
         elif cell.entry.table == "parameter_estimates":
             result = self._recompute_glm(cell)
         if result is None:
@@ -5757,6 +9389,10 @@ class _StageInputs:
         if target not in rows:
             return None
         if cell.field == "PROBT":
+            # First, Python's t and DFE must have SAS's bits; where they differ, the difference
+            # arises upstream at stage 6 and is never read as distribution arithmetic.
+            if self.stage6(cell.stratum, cell) is not True:
+                return None
             t_pattern = estimates.patterns("tValue")[rows[target]]
             dfe = self.error_df(cell.stratum)
             if _non_finite(t_pattern) or dfe is None:
@@ -5778,71 +9414,135 @@ class _StageInputs:
         return result
 
     def _refit(self, label: str) -> dict[tuple[str, str], tuple[float, float, float]] | None:
+        """The 6a refit: SAS's complete cases in SAS's record order, SAS's design in the CLASS
+        order of ``glm_classlevels`` (:meth:`_sas_design`) less the established aliased columns,
+        and Python's least squares in float64. It stands for SAS's fit only when its diagnostics
+        reproduce SAS's (:meth:`_corroborated`); otherwise, or when the established aliasing does
+        not cover exactly the design, it gives None, and no inferred column drop is used."""
         rows = self._sas_model_rows(label)
         aliasing = self.evidence.aliasing.get(label)
-        estimates = self.evidence.table("parameter_estimates")
-        specs = self.evidence.glm_specs.get(label)
+        design = self._sas_design(label)
         glm_input = self._glm_input(label)
-        if (
-            rows is None
-            or aliasing is None
-            or estimates is None
-            or specs is None
-            or glm_input is None
-        ):
+        if not rows or aliasing is None or design is None or glm_input is None:
             return None
-        parsed = _parse_glm_texts(specs["where"], specs["class"], specs["model"])
-        if parsed is None:
+        variables, _class_variable, order = design
+        if set(order) != set(aliasing):
             return None
-        _where, class_variable, variables = parsed
-        order = [
-            sas_reference.split_parameter(estimates.texts("Parameter")[row])
-            for row in self._sas_stratum_rows(estimates, label)
-        ]
         sequence = glm_input.patterns("_WPCT_SEQ") if glm_input.has("_WPCT_SEQ") else None
         keys = (
             sorted(rows, key=lambda key: _bits_float(sequence[glm_input.index()[key]]))
             if sequence
             else sorted(rows, key=_key_sort)
         )
-        data = {
-            name: np.array([_bits_float(rows[key][position]) for key in keys])
-            for position, name in enumerate(variables)
-        }
-        response = data[variables[0]]
-        columns = []
-        retained = []
-        for effect, level in order:
-            if aliasing.get((effect, level)):
+        cases = [[_bits_float(pattern) for pattern in rows[key]] for key in keys]
+        response = np.array([case[0] for case in cases], dtype="float64")
+        columns: dict[tuple[str, str], np.ndarray] = {}
+        for key in order:
+            if aliasing[key]:
                 continue
-            if effect == "INTERCEPT":
-                values = np.ones(len(keys))
-            elif level and effect.upper() == class_variable.upper():
-                values = (
-                    data[next(name for name in variables if name.upper() == effect.upper())]
-                    == float(level)
-                ).astype("float64")
-            else:
-                name = next(
-                    (name for name in variables[1:] if name.upper() == effect.upper()), None
-                )
-                if name is None:
-                    return None
-                values = data[name]
-            columns.append(values)
-            retained.append((effect, level))
-        if not columns:
+            values = self._design_values(key, variables, cases)
+            if values is None:
+                return None
+            columns[key] = np.array(values, dtype="float64")
+        dfe = len(cases) - len(columns)
+        if not columns or dfe <= 0:
             return None
         import statsmodels.api as sm
 
-        fit = sm.OLS(response, np.column_stack(columns)).fit()
+        fit = sm.OLS(response, np.column_stack(list(columns.values()))).fit()
+        if not self._corroborated(label, response, columns, variables, float(fit.ssr), dfe):
+            return None
         params = np.asarray(fit.params, dtype="float64")
         errors = np.asarray(fit.bse, dtype="float64")
         tvalues = np.asarray(fit.tvalues, dtype="float64")
         return {
             key: (float(params[i]), float(errors[i]), float(tvalues[i]))
-            for i, key in enumerate(retained)
+            for i, key in enumerate(columns)
         }
+
+    def _corroborated(
+        self,
+        label: str,
+        response: np.ndarray,
+        columns: Mapping[tuple[str, str], np.ndarray],
+        variables: Sequence[str],
+        ssr: float,
+        dfe: int,
+    ) -> bool:
+        """Whether the refit's diagnostics have SAS's bits (AAP 0.6.5, 6a GLM row).
+
+        The refit's DFE (its cases less its columns) and MSE (its residual sum of squares over
+        DFE) must be the DF and MS of the Error row of ``glm_overallanova``, its RootMSE (the
+        square root of MSE) the RootMSE of ``glm_fitstatistics``, and each ``glm_modelanova`` SS
+        the refit's reduction in the residual sum of squares: Type I adds the effect after the
+        intercept and the MODEL effects before it, Type III after every other effect, as for this
+        main-effects MODEL. Every reduced fit is Python's least squares on the refit's columns.
+        """
+        import statsmodels.api as sm
+
+        anova = self.evidence.table("glm_overallanova")
+        statistics = self.evidence.table("glm_fitstatistics")
+        effects_table = self.evidence.table("glm_modelanova")
+        if anova is None or statistics is None or effects_table is None:
+            return False
+        if not all(anova.has(name) for name in ("Source", "DF", "MS")):
+            return False
+        errors = [
+            row
+            for row in self._sas_stratum_rows(anova, label)
+            if anova.texts("Source")[row].upper() == "ERROR"
+        ]
+        mse = ssr / dfe
+        if len(errors) != 1 or (
+            anova.patterns("DF")[errors[0]],
+            anova.patterns("MS")[errors[0]],
+        ) != (float_bits(float(dfe)), float_bits(mse)):
+            return False
+        fits = self._sas_stratum_rows(statistics, label)
+        if (
+            len(fits) != 1
+            or not statistics.has("RootMSE")
+            or statistics.patterns("RootMSE")[fits[0]] != float_bits(math.sqrt(mse))
+        ):
+            return False
+        if not all(effects_table.has(name) for name in ("HypothesisType", "Source", "SS")):
+            return False
+        effects = [name.upper() for name in variables[1:]]
+        residuals: dict[frozenset[str], float] = {frozenset(effects): ssr}
+
+        def residual(kept: frozenset[str]) -> float:
+            if kept not in residuals:
+                design = [
+                    values
+                    for (effect, _level), values in columns.items()
+                    if effect not in effects or effect in kept
+                ]
+                residuals[kept] = (
+                    float(sm.OLS(response, np.column_stack(design)).fit().ssr)
+                    if design
+                    else float(np.dot(response, response))
+                )
+            return residuals[kept]
+
+        hypotheses = self._sas_stratum_rows(effects_table, label)
+        if not hypotheses:
+            return False
+        for row in hypotheses:
+            kind = effects_table.patterns("HypothesisType")[row]
+            source = effects_table.texts("Source")[row].upper()
+            if source not in effects:
+                return False
+            others = frozenset(effects) - {source}
+            if kind == float_bits(1.0):
+                before = frozenset(effects[: effects.index(source)])
+                reduction = residual(before) - residual(before | {source})
+            elif kind == float_bits(3.0):
+                reduction = residual(others) - ssr
+            else:
+                return False
+            if effects_table.patterns("SS")[row] != float_bits(reduction):
+                return False
+        return True
 
 
 # --- Evidence records, row 9a and the verdict (AAP 0.6.4) -----------------------------------------
@@ -5853,7 +9553,12 @@ def _cell_identity(quantity_id: str, field_name: str, key: tuple[Any, ...]) -> t
 
 
 def _record_key(entry: CoverageEntry, value: object) -> tuple[Any, ...] | None:
-    """The normalized cell key of a record's ``key`` object, or None when it is malformed."""
+    """The normalized cell key of a record's ``key`` object, or None when it is malformed.
+
+    A numeric key part must be an integer that a float64 holds exactly, as every numeric key is;
+    a JSON integer beyond float64 range, a non-finite or fractional number, or an integer a
+    float64 would round names no cell, so it makes the key malformed instead of raising.
+    """
     columns = _PARAMETER_KEY if entry.table == "parameter_estimates" else entry.key
     if not isinstance(value, dict) or set(value) != set(columns):
         return None
@@ -5868,8 +9573,30 @@ def _record_key(entry: CoverageEntry, value: object) -> tuple[Any, ...] | None:
         else:
             if isinstance(item, bool) or not isinstance(item, (int, float)):
                 return None
-            parts.append(float_bits(float(item)))
+            try:
+                number = float(item)
+            except OverflowError:
+                return None
+            if not math.isfinite(number) or not number.is_integer() or number != item:
+                return None
+            parts.append(float_bits(number))
     return tuple(parts)
+
+
+def _record_identity(record: object) -> tuple[Any, ...] | None:
+    """The cell a record claims, from its ``quantity_id``, ``field`` and ``key`` alone, or None.
+
+    The other keys are not consulted, so a record that breaks the schema elsewhere still claims
+    the cell it names, and a second record for that cell makes both invalid.
+    """
+    if not isinstance(record, dict) or not {"quantity_id", "field", "key"} <= set(record):
+        return None
+    quantity_id, field_name = record["quantity_id"], record["field"]
+    entry = _ENTRY_BY_ID.get(quantity_id) if isinstance(quantity_id, str) else None
+    if entry is None or not isinstance(field_name, str) or field_name not in entry.fields:
+        return None
+    key = _record_key(entry, record["key"])
+    return None if key is None else _cell_identity(entry.quantity_id, field_name, key)
 
 
 def _record_problem(record: object) -> str | None:
@@ -5911,9 +9638,19 @@ def _record_problem(record: object) -> str | None:
 
 
 def _evaluate_records(
-    evidence: AdmittedEvidence, cells: Sequence[_Cell], inputs: _StageInputs
+    evidence: AdmittedEvidence, outcome: _ComparisonOutcome, inputs: _StageInputs
 ) -> tuple[set[tuple[Any, ...]], dict[tuple[Any, ...], str], list[Reason]]:
-    """Validate the evidence records against the differing cells.
+    """Validate the evidence records against the comparison's differing cells.
+
+    A record is residue evidence only for the stage that produces its cell's difference: a
+    ``recompute_6a`` record must name the stage that produces the quantity, whose 6a recomputation
+    is repeated, with the follow-up that reads a matched mean or standard deviation only where
+    Python's SUM or CSS differs from SAS's (:func:`_summary_follow_up`, as :func:`_locate_6a`
+    reads it), and whose inputs must agree; a ``walk_6b`` record must name the stage where the
+    6b walk, repeated here, ends, and the walk must find every stage's inputs in agreement. Two
+    records naming one cell make both invalid, even when one of them breaks the schema elsewhere.
+    A record naming a cell that is no finite numeric difference is ignored with a warning, which
+    tells a cell that does not differ from one that differs other than numerically (rows 7 to 9).
 
     Returns the identities of the cells whose record makes them accepted residue, the rule each
     other cell's record fails, and the warning reasons.
@@ -5932,26 +9669,68 @@ def _evaluate_records(
             _warning("recomputation_evidence.json is not a JSON list, so no record is used")
         )
         return accepted, failed, reasons
-    by_cell = {_cell_identity(cell.entry.quantity_id, cell.field, cell.key): cell for cell in cells}
-    claimed: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    by_cell = {
+        _cell_identity(cell.entry.quantity_id, cell.field, cell.key): cell
+        for cell in outcome.cells
+    }
+    claimed: dict[tuple[Any, ...], list[tuple[dict[str, Any], str | None]]] = {}
     malformed: Counter[str] = Counter()
     for record in records:
         problem = _record_problem(record)
         if problem is not None:
             malformed[problem] += 1
-            continue
-        entry = _ENTRY_BY_ID[record["quantity_id"]]
-        identity = _cell_identity(
-            entry.quantity_id, record["field"], _record_key(entry, record["key"])
-        )
-        claimed.setdefault(identity, []).append(record)
+        # Every record that names a cell claims it, malformed or not, so that a second record for
+        # the same cell makes both invalid.
+        identity = _record_identity(record)
+        if identity is not None:
+            claimed.setdefault(identity, []).append((record, problem))
     for problem, count in sorted(malformed.items()):
-        reasons.append(_warning(f"{count} evidence records are invalid: {problem}"))
-    ignored = sum(len(items) for identity, items in claimed.items() if identity not in by_cell)
-    if ignored:
-        reasons.append(
-            _warning(f"{ignored} evidence records name cells that do not differ and are ignored")
+        records_text = _count(count, "evidence record is invalid", "evidence records are invalid")
+        reasons.append(_warning(f"{records_text}: {problem}"))
+    # A cell that differs other than numerically (rows 7 to 9) has no ULP distance, so no record
+    # makes it residue: a count, code, flag, missingness or finiteness difference at the cell
+    # itself, a missing, extra or duplicated key at its key, or a Python table or column its
+    # quantity lacks, which leaves the quantity not evaluated. A record naming one is ignored
+    # under its own warning; only a record for a cell that does not differ is told so.
+    discrete = {
+        _cell_identity(cell.entry.quantity_id, cell.field, cell.key) for cell in outcome.logic_cells
+    }
+    unevaluated = {quantity.quantity_id for quantity in outcome.quantities if not quantity.evaluated}
+
+    def differs_otherwise(identity: tuple[Any, ...]) -> bool:
+        quantity_id, _field_name, key = identity
+        entry = _ENTRY_BY_ID[quantity_id]
+        return (
+            identity in discrete
+            or (entry.table, entry.key, key) in outcome.key_differences
+            or quantity_id in unevaluated
         )
+
+    ignored = Counter(
+        differs_otherwise(identity)
+        for identity, items in claimed.items()
+        if identity not in by_cell
+        for _record, problem in items
+        if problem is None
+    )
+    if ignored[False]:
+        records_text = _count(
+            ignored[False],
+            "evidence record names a cell that does not differ and is ignored",
+            "evidence records name cells that do not differ and are ignored",
+        )
+        reasons.append(_warning(records_text))
+    if ignored[True]:
+        records_text = _count(
+            ignored[True],
+            "evidence record names a cell that differs other than numerically (in keys or "
+            "columns, counts, codes, flags, missingness or finiteness: rows 7 to 9), which no "
+            "record can make residue, and is ignored",
+            "evidence records name cells that differ other than numerically (in keys or "
+            "columns, counts, codes, flags, missingness or finiteness: rows 7 to 9), which no "
+            "record can make residue, and are ignored",
+        )
+        reasons.append(_warning(records_text))
     for identity, items in claimed.items():
         cell = by_cell.get(identity)
         if cell is None:
@@ -5959,7 +9738,10 @@ def _evaluate_records(
         if len(items) > 1:
             failed[identity] = "two records name the same cell, so both are invalid"
             continue
-        record = items[0]
+        record, problem = items[0]
+        if problem is not None:
+            # The rule it fails is reported above; its cell is left without a valid record.
+            continue
         quantity_stage = _FIELD_STAGE[cell.field]
         stage = quantity_stage if record["stage"] is None else record["stage"]
         if record["ulp_distance"] != cell.ulp:
@@ -5970,10 +9752,66 @@ def _evaluate_records(
         if stage > quantity_stage:
             failed[identity] = "it names a stage after the one that produces the quantity"
             continue
-        if record["method"] == "recompute_6a" and inputs.recompute(cell) is not True:
-            failed[identity] = "the 6a recomputation from SAS's own values does not reproduce SAS"
-            continue
-        identical = inputs.identical(stage, cell)
+        if record["method"] == "recompute_6a":
+            # 6a recomputes the arithmetic of the stage that produces the quantity, so the record
+            # is bound to that stage: an earlier stage's agreement never vouches for its inputs.
+            if stage != quantity_stage:
+                failed[identity] = (
+                    "a recompute_6a record names a stage before the one that produces the quantity"
+                )
+                continue
+            if inputs.recompute(cell) is not True:
+                failed[identity] = (
+                    "the 6a recomputation from SAS's own values does not reproduce SAS"
+                )
+                continue
+            if cell.field == "pval":
+                # The merge copies a p-value: 6a's SAS relation is checked above, and Python's
+                # merged pval must equal its own PROBT too, or the merge itself differs.
+                relation = inputs.merge_row(cell)
+                if relation is None:
+                    failed[identity] = (
+                        "the merge relations cannot be established from the admitted evidence"
+                    )
+                    continue
+                if not relation[1]:
+                    failed[identity] = (
+                        "Python's merged pval is not the PROBT the merge gives its row, so the "
+                        "difference is in the merge and is not residue"
+                    )
+                    continue
+            # A matched mean or standard deviation is read only once Python's SUM or CSS is
+            # compared with SAS's, the same rule by which 6a locates a cause (_locate_6a).
+            follow_up = _summary_follow_up(inputs, cell)
+            if follow_up is not None and follow_up[1] is None:
+                failed[identity] = (
+                    f"the 6a follow-up, Python's {follow_up[0]} against SAS's, cannot be "
+                    "established from the admitted evidence"
+                )
+                continue
+            if follow_up is not None and not follow_up[1]:
+                failed[identity] = (
+                    f"Python's {follow_up[0]} equals SAS's, so the 6a match does not place the "
+                    f"difference in the {follow_up[0]}; the cell is left to the 6b walk"
+                )
+                continue
+            identical = inputs.identical(stage, cell)
+        else:
+            # A walk_6b record is bound to the stage the walk names, so the walk is repeated
+            # here: the first stage whose inputs differ, or the producing stage when all agree.
+            walked, outcome, _cause = _walk_cell(inputs, cell, quantity_stage)
+            if outcome == "gap":
+                failed[identity] = (
+                    f"the repeated 6b walk cannot establish stage {walked} from the admitted "
+                    "evidence"
+                )
+                continue
+            if walked != stage:
+                failed[identity] = (
+                    f"it names stage {stage}, but the repeated 6b walk ends at stage {walked}"
+                )
+                continue
+            identical = outcome != "logic"
         if identical is None:
             failed[identity] = "the stage inputs cannot be verified from the admitted evidence"
             continue
@@ -5992,77 +9830,113 @@ def _verified_logic(
     cells: Sequence[_Cell],
     inputs: _StageInputs,
     revision: str,
-) -> tuple[dict[tuple[str, str], int], list[Reason]]:
-    """The verified logic findings, by (quantity, stratum) to their stage, and the unverified ones.
+    logic_cells: Sequence[_LogicCell] = (),
+) -> tuple[dict[tuple[Any, ...], int], list[Reason]]:
+    """The differing cells a verified logic finding classifies, by identity to its stage, and the
+    reasons for the findings that classify none.
 
     A ``logic`` row counts only when its revision is the one under test, its quantity and stratum
     differ now, and this module reproduces the stage-input difference itself; a stage-6 claim is
-    never verifiable, because stage 6's inputs are stage 5's.
+    never verifiable, because stage 6's inputs are stage 5's. A verified cause classifies only the
+    differing cells it reaches (:meth:`_StageInputs.reaches`), so every other differing cell of
+    its quantity and stratum still needs its own evidence; a cell two causes reach takes the
+    earlier stage. A finding whose quantity and stratum have no differing cell is stale: it is
+    reported as a warning and fails no cell. One whose quantity and stratum differ only in counts,
+    codes, flags, missingness or keys (``logic_cells``) classifies no numeric cell, and those
+    differences stand under rows 7 to 9.
     """
-    differing = {(cell.entry.quantity_id, cell.stratum) for cell in cells}
-    verified: dict[tuple[str, str], int] = {}
+    scoped: dict[tuple[str, str], list[_Cell]] = {}
+    for cell in cells:
+        scoped.setdefault((cell.entry.quantity_id, cell.stratum), []).append(cell)
+    discrete = {(cell.entry.quantity_id, cell.stratum) for cell in logic_cells}
+    verified: dict[tuple[Any, ...], int] = {}
     reasons: list[Reason] = []
     for finding in evidence.findings:
         if finding.outcome != "logic":
             continue
         label = f"{finding.paramcd}/{finding.atptn}"
         scope = (finding.quantity_id, label)
+        where = (
+            f"{_ENTRY_BY_ID[finding.quantity_id].report_id}: {label}: the stage-{finding.stage} "
+            "logic finding"
+        )
+        differing = scoped.get(scope, [])
+        if not differing:
+            if scope not in discrete:
+                reasons.append(
+                    _warning(
+                        f"{where} is stale and is ignored: its quantity and stratum have no "
+                        "differing cell in this comparison"
+                    )
+                )
+            continue
         gap = None
+        reached: list[_Cell] = []
         if finding.revision != revision:
             gap = "it was recorded at another revision than the one under test"
-        elif scope not in differing:
-            gap = "its quantity and stratum have no differing cell now"
         elif finding.stage == 6:
             gap = "a stage-6 logic claim cannot be verified, since stage 6's inputs are stage 5's"
         else:
-            result: bool | None
-            if finding.stage == 4:
-                result = inputs.stage4(label)
-            elif finding.stage == 7:
-                relation = inputs.merge_relation(label)
-                result = None if relation is None else relation[0] == relation[1]
-            else:
-                result = getattr(inputs, f"stage{finding.stage}")(label)
-            if result is None:
-                gap = "the admitted intermediates cannot establish the stage inputs"
-            elif result:
-                gap = "the stage inputs are bit-identical, so no logic cause is reproduced"
-        if gap is None:
-            verified[scope] = finding.stage
-        else:
-            reasons.append(
-                _reason(
-                    "10",
-                    f"{_ENTRY_BY_ID[finding.quantity_id].report_id}: {label}: the stage-"
-                    f"{finding.stage} logic finding is not verified: {gap}",
-                )
-            )
+            results = [inputs.reaches(finding.stage, cell) for cell in differing]
+            reached = [cell for cell, result in zip(differing, results, strict=True) if result]
+            if not reached:
+                if all(finding.stage > _FIELD_STAGE[cell.field] for cell in differing):
+                    gap = "its stage comes after the one that produces the quantity"
+                elif None in results:
+                    gap = "the admitted intermediates cannot establish the stage inputs"
+                elif finding.stage == 7:
+                    gap = (
+                        "the merge relation holds or fails alike on both sides at every "
+                        "differing cell, so no logic cause is reproduced"
+                    )
+                else:
+                    gap = "the stage inputs are bit-identical, so no logic cause is reproduced"
+        if gap is not None:
+            reasons.append(_reason("10", f"{where} is not verified: {gap}"))
+            continue
+        for cell in reached:
+            identity = _cell_identity(cell.entry.quantity_id, cell.field, cell.key)
+            verified[identity] = min(verified.get(identity, finding.stage), finding.stage)
     return verified, reasons
 
 
 def _classify_cells(
-    evidence: AdmittedEvidence, cells: Sequence[_Cell], frames: Mapping[str, pd.DataFrame]
+    evidence: AdmittedEvidence,
+    outcome: _ComparisonOutcome,
+    frames: Mapping[str, pd.DataFrame],
 ) -> tuple[list[Reason], int]:
-    """Rows 9a and 10 for every differing finite numeric cell; return the accepted-residue count."""
+    """Rows 9a and 10 for every differing finite numeric cell; return the accepted-residue count.
+
+    Each cell is classified on its own: row 9a only when a verified logic cause reaches it,
+    accepted residue only under its own valid record, and row 10 otherwise. The comparison's
+    count, code, flag, missingness and key differences (``outcome.logic_cells``) keep a logic
+    finding on them from being taken as stale, and, with its other key differences and the
+    quantities it could not evaluate, tell an evidence record naming one of them from a record
+    for a cell that does not differ.
+    """
+    cells = outcome.cells
     inputs = _StageInputs(evidence, frames)
     revision = provenance.head_commit()
-    verified, reasons = _verified_logic(evidence, cells, inputs, revision)
-    accepted, failed, warnings = _evaluate_records(evidence, cells, inputs)
+    verified, reasons = _verified_logic(evidence, cells, inputs, revision, outcome.logic_cells)
+    accepted, failed, warnings = _evaluate_records(evidence, outcome, inputs)
     reasons.extend(warnings)
-    counts: Counter[tuple[str, str, str, str, str]] = Counter()
+    # Each count is keyed by its phrase after "cells" and, last, the phrase after "cell" for a
+    # count of one, so the reasons sort by the plural phrase.
+    counts: Counter[tuple[str, str, str, str, str, str]] = Counter()
     residue = 0
     for cell in cells:
         identity = _cell_identity(cell.entry.quantity_id, cell.field, cell.key)
-        scope = (cell.entry.quantity_id, cell.stratum)
-        if scope in verified:
-            stage = verified[scope]
+        if identity in verified:
+            stage = verified[identity]
+            cause = f"a verified stage-{stage} logic cause ({STAGES[stage]})"
             counts[
                 (
                     "9a",
                     cell.entry.report_id,
                     cell.stratum,
                     cell.field,
-                    f"differ with a verified stage-{stage} logic cause ({STAGES[stage]})",
+                    f"differ with {cause}",
+                    f"differs with {cause}",
                 )
             ] += 1
         elif identity in accepted and cell.ulp <= RESIDUE_THRESHOLD_ULPS:
@@ -6075,6 +9949,7 @@ def _classify_cells(
                     cell.stratum,
                     cell.field,
                     f"differ by more than {RESIDUE_THRESHOLD_ULPS} ULPs",
+                    f"differs by more than {RESIDUE_THRESHOLD_ULPS} ULPs",
                 )
             ] += 1
         elif identity in failed:
@@ -6084,7 +9959,8 @@ def _classify_cells(
                     cell.entry.report_id,
                     cell.stratum,
                     cell.field,
-                    f"differ and their evidence record is invalid: {failed[identity]}",
+                    f"differ and their evidence records are invalid: {failed[identity]}",
+                    f"differs and its evidence record is invalid: {failed[identity]}",
                 )
             ] += 1
         else:
@@ -6095,11 +9971,12 @@ def _classify_cells(
                     cell.stratum,
                     cell.field,
                     "differ with no valid evidence record",
+                    "differs with no valid evidence record",
                 )
             ] += 1
-    for (row, report_id, stratum, field_name, what), count in sorted(counts.items()):
-        noun = "cell" if count == 1 else "cells"
-        reasons.append(_reason(row, f"{report_id}: {stratum}: {field_name}: {count} {noun} {what}"))
+    for (row, report_id, stratum, field_name, plural, singular), count in sorted(counts.items()):
+        cells_text = _count(count, f"cell {singular}", f"cells {plural}")
+        reasons.append(_reason(row, f"{report_id}: {stratum}: {field_name}: {cells_text}"))
     return reasons, residue
 
 
@@ -6133,7 +10010,11 @@ def _normalize_outcome(
     )
 
 
-def _not_evaluated(reason: str, cardinality: Cardinality | None) -> tuple[QuantityResult, ...]:
+def _not_evaluated(
+    reason: str, cardinality: Cardinality | None, *, subject_reason: str | None = None
+) -> tuple[QuantityResult, ...]:
+    """Every coverage-map entry, not evaluated with ``reason``; the subject-level entries #1 and
+    #2 carry ``subject_reason`` instead when it is given, the reason their evidence was not read."""
     results = []
     for entry in COVERAGE_MAP:
         expected = 0
@@ -6145,7 +10026,8 @@ def _not_evaluated(reason: str, cardinality: Cardinality | None) -> tuple[Quanti
             else:
                 rows = cardinality.total(entry.table)
             expected = rows * len(entry.fields)
-        results.append(QuantityResult(entry.quantity_id, entry.report_id, False, reason, expected))
+        why = subject_reason if entry.subject and subject_reason is not None else reason
+        results.append(QuantityResult(entry.quantity_id, entry.report_id, False, why, expected))
     return tuple(results)
 
 
@@ -6240,7 +10122,9 @@ def run_qualification(
         admission.evidence.cardinality if admission.evidence is not None else _pinned_or_none(paths)
     )
     if not admission.admitted or admission.evidence is None:
-        quantities = _not_evaluated("the references were not admitted", cardinality)
+        quantities = _not_evaluated(
+            "the references were not admitted", cardinality, subject_reason=admission.store_reason
+        )
         result = _result(reasons, quantities, admission, "none admitted", 0, 0, run_record, failure)
     elif frames is None:
         quantities = _not_evaluated("the Python run produced no datasets", cardinality)
@@ -6250,7 +10134,7 @@ def run_qualification(
     else:
         outcome = _Comparator(admission.evidence, frames).run()
         reasons.extend(outcome.reasons)
-        cell_reasons, residue = _classify_cells(admission.evidence, outcome.cells, frames)
+        cell_reasons, residue = _classify_cells(admission.evidence, outcome, frames)
         reasons.extend(cell_reasons)
         result = _result(
             reasons,
@@ -6279,6 +10163,9 @@ def _result(
     row = _decide(reasons, differing_cells, residue, bridge)
     verdict, exit_code, _kind = _ROW_VERDICTS[row]
     evidence = admission.evidence if admission is not None else None
+    protected = ProtectedValues.of(
+        _secret_values(), evidence.subject_values if evidence is not None else ()
+    )
     result = QualificationResult(
         verdict=verdict,
         exit_code=exit_code,
@@ -6288,7 +10175,9 @@ def _result(
         totals=_totals(quantities),
         release=admission.release if admission is not None else None,
         bridge=bridge,
-        references_label=references_label if row not in _ADMISSION_ROWS else "none admitted",
+        references_label=_shown_references(references_label, protected)
+        if row not in _ADMISSION_ROWS
+        else "none admitted",
         tolerance_result=None,
         criteria=(),
         manifest_sha256=admission.manifest_sha256 if admission is not None else None,
@@ -6301,10 +10190,12 @@ def _result(
         warnings_unexpected=admission.warnings.unexpected
         if admission is not None and admission.warnings
         else (),
+        warnings_classified=admission is not None and admission.warnings is not None,
         findings=evidence.findings if evidence is not None else (),
         capture_revision=admission.capture_revision if admission is not None else None,
         python_failure=failure,
         loader_csvs=evidence.loader_csvs if evidence is not None and admission.admitted else None,
+        protected=protected,
     )
     return dataclasses.replace(result, criteria=_criteria(result, run_record, admission))
 
@@ -6313,7 +10204,113 @@ def _result(
 
 _MET, _NOT_MET, _NOT_RECORDED = "met", "not met", "not recorded"
 _COMPUTED, _RECORDED = "computed", "recorded"
-_EXPORT_CASE = "tests/test_sas_exports.py::test_d01_02_05_to_09_sas_export_equivalence["
+_EXPORT_MODULE = "tests/test_sas_exports.py"
+_EXPORT_CASE = f"{_EXPORT_MODULE}::test_d01_02_05_to_09_sas_export_equivalence["
+#: Each program's export cases by the parameter IDs ``tests/test_sas_exports.py`` gives them. Of
+#: the 07.02 cases, the loader CSVs run in the aggregate pass and the others are the external
+#: subject case (AAP 0.4.4).
+_EXPORT_FILES = {
+    program: tuple(
+        name
+        for name in schemas.SAS_EXPORT_FILES
+        if schemas.sas_export_spec(name).program_id == program
+    )
+    for program in (PROGRAM, schemas.PROGRAM_07_07)
+}
+_SUBJECT_EXPORT_FILES = tuple(
+    name for name in _EXPORT_FILES[PROGRAM] if name not in LOADER_CSV_NAMES
+)
+#: Each export pass's test selection, as its ``python -m pytest`` command names it from
+#: ``python/wpct/``, and whether its summary must list every outcome as ``-rA`` does (AAP 0.4.4):
+#: the whole export module for the aggregate pass, the subject case's own node alone for the
+#: subject pass.
+_PASS_SELECTIONS = {
+    "aggregate pass": ((_EXPORT_MODULE,), True),
+    "subject pass": (tuple(f"{_EXPORT_CASE}{name}]" for name in _SUBJECT_EXPORT_FILES), False),
+}
+#: The options an export pass may add, none of which selects, deselects or repeats a test.
+_PASS_ADDED = "only -p no:cacheprovider, -q, -v, -r<chars> and --basetemp may be added"
+_PYTEST_REPORT = re.compile(r"-r([aAfFEsSxXpPwN]+)")
+_PYTHON = re.compile(r"(?:.*/)?python(?:\d+(?:\.\d+)?)?")
+_GIT = re.compile(r"(?:.*/)?git")
+
+
+def _pytest_selection(argv: Sequence[str]) -> tuple[list[str], str] | None:
+    """The test selection of a recorded ``python -m pytest`` command and the ``-r`` characters in
+    force, or None when it is no interpreter running pytest or it adds an option outside the
+    export passes' allow-list. pytest keeps the last ``-r`` it is given."""
+    if len(argv) < 3 or not _PYTHON.fullmatch(argv[0]) or list(argv[1:3]) != ["-m", "pytest"]:
+        return None
+    selection: list[str] = []
+    report = ""
+    arguments = iter(argv[3:])
+    for argument in arguments:
+        if argument in ("-q", "-v"):
+            continue
+        if (match := _PYTEST_REPORT.fullmatch(argument)) is not None:
+            report = match.group(1)
+        elif argument == "-p":
+            if next(arguments, None) != "no:cacheprovider":
+                return None
+        elif argument == "--basetemp":
+            value = next(arguments, None)
+            if not value or value.startswith("-"):
+                return None
+        elif argument.startswith("--basetemp="):
+            if argument == "--basetemp=":
+                return None
+        elif argument.startswith("-"):
+            return None
+        else:
+            selection.append(argument)
+    return selection, report
+
+
+def _reports_all(chars: str) -> bool:
+    """Whether pytest's ``-r`` characters ``chars`` list every outcome, as ``-rA`` does: ``A``
+    lists all, and a later ``a`` or ``N`` narrows or clears the list again."""
+    return [char for char in chars if char in "AaN"][-1:] == ["A"]
+
+
+def _pass_problem(label: str, argv: Sequence[str]) -> str | None:
+    """Why the recorded command of the export pass ``label`` is not its AAP 0.4.4 command, or
+    None when it is."""
+    selection, report_all = _PASS_SELECTIONS[label]
+    parsed = _pytest_selection(argv)
+    if (
+        parsed is not None
+        and sorted(parsed[0]) == sorted(selection)
+        and (not report_all or _reports_all(parsed[1]))
+    ):
+        return None
+    pinned = " ".join(("python -m pytest", *selection, *(("-rA",) if report_all else ())))
+    return f"{label}: the recorded command is not {pinned} ({_PASS_ADDED})"
+
+
+def _cleanup_problem(argv: Sequence[str]) -> str | None:
+    """Why the recorded cleanup is not ``git worktree remove --force <worktree>`` (AAP 0.4.4,
+    0.7.3), or None when it is."""
+    if (
+        len(argv) == 5
+        and _GIT.fullmatch(argv[0])
+        and list(argv[1:4]) == ["worktree", "remove", "--force"]
+        and argv[4].strip()
+        and not argv[4].startswith("-")
+    ):
+        return None
+    return "cleanup: the recorded command is not git worktree remove --force <worktree>"
+
+
+def _export_cases(command: Mapping[str, Any], expected: Mapping[str, str]) -> tuple[bool, str]:
+    """Whether ``command`` records each export case of ``expected`` once, with its expected
+    outcome, and the outcomes it records for each case, by parameter ID."""
+    agree, parts = True, []
+    for file_name, outcome in expected.items():
+        node_id = f"{_EXPORT_CASE}{file_name}]"
+        recorded = [node["outcome"] for node in command["nodes"] if node["node_id"] == node_id]
+        agree = agree and recorded == [outcome]
+        parts.append(f"{file_name} {' and '.join(recorded) or 'not recorded'}")
+    return agree, ", ".join(parts)
 
 
 def _nodes(run_record: RunRecord | None) -> list[tuple[str, str]]:
@@ -6326,6 +10323,28 @@ def _nodes(run_record: RunRecord | None) -> list[tuple[str, str]]:
     ]
 
 
+#: The close-out suite's node IDs, as pytest reports them from ``python/wpct/``, that the recorded
+#: criteria read (AAP 0.7.1): the launcher contract test's module, the source-integrity test, the
+#: synthetic checker cases' module, and the committed-reference test, which stands in that module
+#: but checks the committed references, so it is no synthetic case. Each criterion selects its
+#: test's nodes by these IDs, never by a substring another test's name can contain.
+_CONTRACT_MODULE = "reference/sas_capture/test_sas_capture_contract.py"
+_INTEGRITY_TEST = "tests/test_sources_unchanged.py::test_s02_trn_01_read_only_input_unchanged"
+_SYNTHETIC_MODULE = "tests/test_qualify.py"
+_COMMITTED_REFERENCE_TEST = "tests/test_qualify.py::test_committed_reference_manifest_matches"
+
+
+def _of_test(node_id: str, test_id: str) -> bool:
+    """Whether ``node_id`` is a node of the one test function ``test_id``, a ``module::function``
+    node ID: the node itself, or one of its parameterized cases ``test_id[...]``."""
+    return node_id == test_id or node_id.startswith(f"{test_id}[")
+
+
+def _of_module(node_id: str, module: str) -> bool:
+    """Whether ``node_id`` is a node of the test module ``module``, a path as pytest reports it."""
+    return node_id.startswith(f"{module}::")
+
+
 def _recorded(run_record: RunRecord | None, name: str, test: Any) -> Criterion:
     if run_record is None or run_record.closeout is None:
         return Criterion(
@@ -6333,6 +10352,96 @@ def _recorded(run_record: RunRecord | None, name: str, test: Any) -> Criterion:
         )
     met, detail = test()
     return Criterion(name, _MET if met else _NOT_MET, _RECORDED, detail)
+
+
+#: The drift figures step 0 pins at the build base (AAP 0.2.1): ``python -m wpct reproduce``
+#: prints these WPCT-F.07.02 PASS, FAIL and NOT COMPARED counts, and ``python -m pytest`` reports
+#: these passed and skipped counts. Any other figure, or an exit other than 0, is drift.
+_DRIFT_REPRODUCE = (61, 0, 14)
+_DRIFT_SUITE = {"passed": 795, "skipped": 7}
+_REPRODUCE_LINE = re.compile(
+    rf"{re.escape(PROGRAM)}: PASS (\d+), FAIL (\d+), NOT COMPARED (\d+)(?:;.*)?"
+)
+_PYTEST_LINE = re.compile(r"=*\s*(\d+ [a-z]+(?:, \d+ [a-z]+)*)(?: in [^=]*)?\s*=*")
+
+
+def _module_args(argv: Sequence[str], module: str) -> list[str] | None:
+    """The arguments after the interpreter's ``-m <module>`` in a recorded command line, or None
+    when the command runs no such module."""
+    if "-m" not in argv:
+        return None
+    position = argv.index("-m")
+    if position + 1 < len(argv) and argv[position + 1] == module:
+        return list(argv[position + 2 :])
+    return None
+
+
+def _pytest_counts(line: str) -> dict[str, int] | None:
+    """The outcome counts of a pytest summary line, warnings left out, or None for another line."""
+    match = _PYTEST_LINE.fullmatch(line.strip())
+    if match is None:
+        return None
+    counts: dict[str, int] = {}
+    for part in match.group(1).split(", "):
+        number, outcome = part.split(" ")
+        if outcome not in ("warning", "warnings"):
+            outcome = "errors" if outcome == "error" else outcome
+            counts[outcome] = counts.get(outcome, 0) + int(number)
+    return counts
+
+
+def _drift_criterion(run_record: RunRecord | None) -> Criterion:
+    """No drift before changes, recorded (AAP 0.2.1, 0.7.1).
+
+    Met only when the run record's ``baseline`` holds ``python -m wpct reproduce`` and
+    ``python -m pytest`` once each, both exiting 0 with exactly the pinned figures in their summary
+    lines; otherwise not met, quoting the recorded summaries.
+    """
+    name = "No drift before changes"
+    if run_record is None:
+        return Criterion(name, _NOT_RECORDED, _RECORDED, "no run record was supplied")
+    reproduce_text = (
+        f"{PROGRAM}: PASS {_DRIFT_REPRODUCE[0]}, FAIL {_DRIFT_REPRODUCE[1]}, NOT COMPARED "
+        f"{_DRIFT_REPRODUCE[2]}"
+    )
+    suite_text = ", ".join(f"{count} {outcome}" for outcome, count in _DRIFT_SUITE.items())
+    checks = (
+        (
+            "python -m wpct reproduce",
+            lambda argv: _module_args(argv, "wpct") == ["reproduce"],
+            lambda line: (
+                None
+                if (match := _REPRODUCE_LINE.fullmatch(line)) is None
+                else tuple(int(group) for group in match.groups())
+            ),
+            _DRIFT_REPRODUCE,
+            reproduce_text,
+        ),
+        (
+            "python -m pytest",
+            lambda argv: _module_args(argv, "pytest") is not None,
+            _pytest_counts,
+            _DRIFT_SUITE,
+            suite_text,
+        ),
+    )
+    parts, drift = [], False
+    for label, runs, figures, pinned, pinned_text in checks:
+        found = [command for command in run_record.baseline if runs(command["argv"])]
+        if len(found) != 1:
+            drift = True
+            parts.append(f"{label} is recorded {len(found)} times in the baseline, not once")
+            continue
+        command = found[0]
+        observed = [value for value in map(figures, command["summary"]) if value is not None]
+        same = command["exit_code"] == 0 and observed == [pinned]
+        drift = drift or not same
+        summary = "; ".join(command["summary"]) or "no summary line"
+        parts.append(
+            f"{label}: exit {command['exit_code']}; {summary}"
+            + ("" if same else f" (drift: the pinned result is exit 0 with {pinned_text})")
+        )
+    return Criterion(name, _NOT_MET if drift else _MET, _RECORDED, "; ".join(parts))
 
 
 def _criteria(
@@ -6407,8 +10516,12 @@ def _criteria(
             (
                 "no quantity differs"
                 if not differing_scopes
-                else f"{len(differing_scopes)} of {len(COVERAGE_MAP)} quantities differ, "
-                f"{len(unexplained)} without a triage finding naming its divergence stage"
+                else _count(
+                    len(differing_scopes),
+                    f"of {len(COVERAGE_MAP)} quantities differs",
+                    f"of {len(COVERAGE_MAP)} quantities differ",
+                )
+                + f", {len(unexplained)} without a triage finding naming its divergence stage"
             )
             if compared
             else "no comparison ran",
@@ -6426,57 +10539,109 @@ def _criteria(
             else "unavailable",
         )
     )
-    criteria.append(_verdict_criterion(result))
+    criteria.append(_verdict_criterion(result, run_record))
 
     def suite() -> tuple[bool, str]:
-        nodes = _nodes(run_record)
-        exports_02 = [
-            outcome
-            for node, outcome in nodes
-            if node.startswith(f"{_EXPORT_CASE}{schemas.PROGRAM_07_02}_")
-        ]
-        exports_07 = [
-            outcome
-            for node, outcome in nodes
-            if node.startswith(f"{_EXPORT_CASE}{schemas.PROGRAM_07_07}_")
-        ]
         commands = run_record.closeout_commands
         failing = sum(1 for command in commands if command["exit_code"] != 0)
-        passed_02 = exports_02.count("passed")
-        skipped_07 = exports_07.count("skipped")
-        met = (
-            bool(commands)
-            and not failing
-            and passed_02 >= 3
-            and len(exports_07) > 0
-            and skipped_07 == len(exports_07)
+        parts = [
+            f"{_count(len(commands), 'close-out command')} recorded, {failing} with a non-zero exit"
+        ]
+        suites = [
+            command for command in commands if _module_args(command["argv"], "pytest") is not None
+        ]
+        if len(suites) != 1:
+            parts.append(f"the pytest suite command is recorded {len(suites)} times, not once")
+            return False, "; ".join(parts)
+        command = suites[0]
+        skipped, cases = _export_cases(
+            command, dict.fromkeys(_EXPORT_FILES[schemas.PROGRAM_07_07], "skipped")
         )
-        return (
-            met,
-            (
-                f"{len(commands)} close-out commands recorded, {failing} with a non-zero exit; "
-                f"07.02 export cases passed: {passed_02} of 3; 07.07 export cases skipped: "
-                f"{skipped_07} of {len(exports_07)}"
-            ),
+        parts.append(
+            f"suite {' '.join(command['argv'])}: exit {command['exit_code']}; "
+            + ("; ".join(command["summary"]) or "no summary line")
         )
+        parts.append(f"{schemas.PROGRAM_07_07} export cases: {cases}")
+        return not failing and skipped, "; ".join(parts)
 
     criteria.append(
         _recorded(
             run_record,
-            "The existing suite passes; the three 07.02 export cases pass against the committed "
-            "references; the 07.07 cases keep their skips",
+            "The existing suite passes; the four 07.07 export cases keep their skips",
             suite,
+        )
+    )
+
+    def exports() -> tuple[bool, str]:
+        """The two export passes and their cleanup, each recorded apart and each by its own
+        command (AAP 0.4.4): a recorded command other than the pinned one is not met."""
+        aggregate, subject, cleanup = (
+            run_record.closeout_entry(name) for name in ("aggregate_pass", "subject_pass", "cleanup")
+        )
+        blocked = _blocked_by_record(run_record) is not None
+        parts, met = [], not blocked
+        if blocked:
+            parts.append(
+                "0 of 3 run: the branch ended BLOCKED, so no accepted capture produced committed "
+                "references and no external store holds the subject case, and neither the "
+                "aggregate pass nor the subject pass ran"
+            )
+            if aggregate is not None or subject is not None:
+                parts.append("an export pass recorded on a BLOCKED branch is disregarded")
+        else:
+            for label, command, expected, alone in (
+                (
+                    "aggregate pass",
+                    aggregate,
+                    {
+                        **dict.fromkeys(LOADER_CSV_NAMES, "passed"),
+                        **dict.fromkeys(_SUBJECT_EXPORT_FILES, "skipped"),
+                    },
+                    False,
+                ),
+                ("subject pass", subject, dict.fromkeys(_SUBJECT_EXPORT_FILES, "passed"), True),
+            ):
+                if command is None:
+                    met = False
+                    parts.append(f"{label}: not recorded")
+                    continue
+                agree, cases = _export_cases(command, expected)
+                if alone and len(command["nodes"]) != len(expected):
+                    agree = False
+                    cases += (
+                        f"; {_count(len(command['nodes']), 'case')} recorded, not the subject case "
+                        "alone"
+                    )
+                problem = _pass_problem(label, command["argv"])
+                met = met and agree and command["exit_code"] == 0 and problem is None
+                parts.append(
+                    f"{label} {' '.join(command['argv'])}: exit {command['exit_code']}; {cases}"
+                )
+                if problem is not None:
+                    parts.append(problem)
+        if cleanup is not None:
+            problem = _cleanup_problem(cleanup["argv"])
+            met = met and cleanup["exit_code"] == 0 and problem is None
+            parts.append(f"cleanup {' '.join(cleanup['argv'])}: exit {cleanup['exit_code']}")
+            if problem is not None:
+                parts.append(problem)
+        elif not blocked:
+            met = False
+            parts.append("cleanup: not recorded")
+        return met, "; ".join(parts)
+
+    criteria.append(
+        _recorded(
+            run_record,
+            "The three 07.02 export cases pass against the committed references",
+            exports,
         )
     )
 
     def contract() -> tuple[bool, str]:
         nodes = _nodes(run_record)
-        contract_nodes = [outcome for node, outcome in nodes if "test_sas_capture_contract" in node]
-        integrity = [
-            outcome
-            for node, outcome in nodes
-            if "test_s02_trn_01_read_only_input_unchanged" in node
-        ]
+        contract_nodes = [outcome for node, outcome in nodes if _of_module(node, _CONTRACT_MODULE)]
+        integrity = [outcome for node, outcome in nodes if _of_test(node, _INTEGRITY_TEST)]
         met = (
             bool(contract_nodes)
             and all(o == "passed" for o in contract_nodes)
@@ -6502,14 +10667,14 @@ def _criteria(
         nodes = [
             outcome
             for node, outcome in _nodes(run_record)
-            if node.startswith("tests/test_qualify.py")
+            if _of_module(node, _SYNTHETIC_MODULE) and not _of_test(node, _COMMITTED_REFERENCE_TEST)
         ]
         failed = [outcome for outcome in nodes if outcome not in ("passed", "skipped")]
         return (
             bool(nodes) and not failed,
             (
-                f"{nodes.count('passed')} synthetic checker cases passed (synthetic data proves "
-                "the checker only)"
+                f"{_count(nodes.count('passed'), 'synthetic checker case')} passed (synthetic data "
+                "proves the checker only)"
             ),
         )
 
@@ -6523,13 +10688,21 @@ def _criteria(
         nodes = [
             outcome
             for node, outcome in _nodes(run_record)
-            if node.startswith("tests/test_qualify.py") and "committed_reference" in node
+            if _of_test(node, _COMMITTED_REFERENCE_TEST)
         ]
         if not nodes:
             return False, "the committed-reference test is not recorded"
-        return all(
-            outcome == "passed" for outcome in nodes
-        ), f"committed-reference test: {', '.join(nodes)}"
+        passed = all(outcome == "passed" for outcome in nodes)
+        detail = f"committed-reference test: {', '.join(nodes)}"
+        if not passed and "skipped" in nodes:
+            detail += (
+                "; it skips because the accepted-capture criterion is not met: no accepted capture "
+                "produced committed references"
+                if _blocked_by_record(run_record) is not None
+                else "; it skips for want of committed references, although the branch did not "
+                "end BLOCKED"
+            )
+        return passed, detail
 
     criteria.append(
         _recorded(
@@ -6538,50 +10711,77 @@ def _criteria(
             committed_reference,
         )
     )
-    if run_record is None:
-        criteria.append(
-            Criterion(
-                "No drift before changes", _NOT_RECORDED, _RECORDED, "no run record was supplied"
-            )
-        )
-    else:
-        drift_ok = bool(run_record.baseline) and all(
-            item["exit_code"] == 0 for item in run_record.baseline
-        )
-        detail = (
-            "; ".join(line for item in run_record.baseline for line in item["summary"])
-            or "no drift command recorded"
-        )
-        criteria.append(
-            Criterion("No drift before changes", _MET if drift_ok else _NOT_MET, _RECORDED, detail)
-        )
+    criteria.append(_drift_criterion(run_record))
     return tuple(criteria)
 
 
-def _verdict_criterion(result: QualificationResult) -> Criterion:
-    met = result.tolerance_result is not None
-    detail = f"{result.verdict}, exit {result.exit_code}; tolerance result " + (
-        ", ".join(f"{status} {count}" for status, count in result.tolerance_result.items())
-        if met
-        else "unavailable"
+def _verdict_criterion(result: QualificationResult, run_record: RunRecord | None) -> Criterion:
+    """The verdict criterion (AAP 0.7.1), computed: met only when the tolerance result stands
+    beside the verdict and the run record's close-out verdict-only replay, a ``qualify`` run of
+    the program without ``--report``, exited with the computed exit code and printed the computed
+    verdict line. A missing observation is never taken as a match."""
+    verdict_line = f"verdict: {result.verdict}{_release_label(result.release)}"
+    problems = []
+    if result.tolerance_result is None:
+        problems.append("the tolerance result is unavailable")
+    replay = None if run_record is None else run_record.closeout_entry("verdict_replay")
+    if replay is None:
+        recorded = "no close-out verdict-only replay is recorded in the run record"
+        problems.append("the exit code of the close-out qualify command is not recorded")
+    else:
+        arguments = _module_args(replay["argv"], "wpct") or []
+        recorded = (
+            f"recorded close-out {' '.join(replay['argv'])}: exit {replay['exit_code']}; "
+            + ("; ".join(replay["summary"]) or "no summary line")
+        )
+        program = f"--program={PROGRAM}" in arguments or any(
+            arguments[position : position + 2] == ["--program", PROGRAM]
+            for position in range(len(arguments))
+        )
+        if arguments[:1] != ["qualify"] or not program or "--report" in arguments:
+            problems.append(f"the recorded command is not a verdict-only qualify run of {PROGRAM}")
+        blocked_branch = run_record is not None and _blocked_by_record(run_record) is not None
+        full_form = any(
+            argument == "--external-evidence" or argument.startswith("--external-evidence=")
+            for argument in arguments
+        )
+        if full_form == blocked_branch:
+            problems.append(
+                "it is not the "
+                + ("BLOCKED" if blocked_branch else "full")
+                + "-form replay of the branch that ran"
+            )
+        if replay["exit_code"] != result.exit_code:
+            problems.append(
+                f"its exit {replay['exit_code']} differs from the computed exit {result.exit_code}"
+            )
+        if [line for line in replay["summary"] if line.startswith("verdict:")] != [verdict_line]:
+            problems.append(f"it does not record exactly the computed line {verdict_line}")
+    detail = (
+        f"{result.verdict}, exit {result.exit_code}; tolerance result "
+        f"{_counts_text(result.tolerance_result)}; {recorded}"
+        + (f"; not met: {'; '.join(problems)}" if problems else "")
     )
     return Criterion(
         "One verdict, with the tolerance result beside it, and qualify exiting to match",
-        _MET if met else _NOT_MET,
+        _NOT_MET if problems else _MET,
         _COMPUTED,
         detail,
     )
 
 
 def _with_tolerance(
-    result: QualificationResult, counts: Mapping[str, int] | None
+    result: QualificationResult, counts: Mapping[str, int] | None, run_record: RunRecord | None
 ) -> QualificationResult:
-    """Attach the tolerance result, which never changes the verdict, and refresh its criterion."""
+    """Attach the tolerance result, which never changes the verdict, and refresh its criterion
+    against ``run_record``'s close-out observation."""
     updated = dataclasses.replace(
         result, tolerance_result=None if counts is None else MappingProxyType(dict(counts))
     )
     criteria = tuple(
-        _verdict_criterion(updated) if criterion.name.startswith("One verdict") else criterion
+        _verdict_criterion(updated, run_record)
+        if criterion.name.startswith("One verdict")
+        else criterion
         for criterion in updated.criteria
     )
     return dataclasses.replace(updated, criteria=criteria)
@@ -6589,36 +10789,95 @@ def _with_tolerance(
 
 # --- The Python run and the tolerance result (AAP 0.4.2, 0.4.5) -----------------------------------
 
+#: The production logger whose records name records by their keys: the LMM-FLT-02 warning of
+#: ``wpct.derivation`` names each omitted record by ``STUDYID``, ``USUBJID``, ``PARAMCD`` and
+#: ``ATPTN`` [wpct/derivation.py:407-423].
+_RECORD_KEY_LOGGER = "wpct.derivation"
+
+
+class _WithheldRecords(logging.Filter):
+    """A logger filter that counts every record it sees and lets none through."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.count = 0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        self.count += 1
+        return False
+
+
+@contextlib.contextmanager
+def _withholding_record_keys(program: str) -> Iterator[None]:
+    """Run a production ``program`` with the records of :data:`_RECORD_KEY_LOGGER` withheld.
+
+    No output of ``qualify`` carries a record key (AAP 0.6.4), so while the program runs each such
+    record is counted and never emitted, whichever handler would receive it; ``reproduce``, which
+    never enters this context, logs them as before. Afterwards one warning of ``qualify``'s own
+    logger states how many were withheld, without any key.
+    """
+    logger = logging.getLogger(_RECORD_KEY_LOGGER)
+    withheld = _WithheldRecords()
+    logger.addFilter(withheld)
+    try:
+        yield
+    finally:
+        logger.removeFilter(withheld)
+        if withheld.count:
+            _LOG.warning(
+                "%s: %s records by their keys",
+                program,
+                _count(
+                    withheld.count,
+                    f"{_RECORD_KEY_LOGGER} message withheld, as it names",
+                    f"{_RECORD_KEY_LOGGER} messages withheld, as they name",
+                ),
+            )
+
 
 def run_python(paths: RepoPaths | None = None) -> tuple[PythonOutcome, ProgramResult | None]:
     """Run the production WPCT-F.07.02 driver once, in memory, with its default settings.
 
     Returns the three frames (``css_anadata``, ``css_stats``, ``parameter_estimates``) and the
     ``ProgramResult`` the report reuses. ``AnalysisHalted`` gives a ``halted`` failure with
-    ``ProgramResult.from_halt``; any other exception an ``error`` failure, redacted, and no
-    result. Nothing is exported: ``export.write_program_outputs`` is never called.
+    ``ProgramResult.from_halt``; any other exception an ``error`` failure, redacted with paths
+    relative to the checkout, and no result. Nothing is exported:
+    ``export.write_program_outputs`` is never called, and a log record that names records by their
+    keys is withheld (:func:`_withholding_record_keys`).
     """
     paths = RepoPaths.checkout() if paths is None else paths
     try:
-        result = wpct_f_07_02.run(wpct_f_07_02.Config(), paths)
+        with _withholding_record_keys(PROGRAM):
+            result = wpct_f_07_02.run(wpct_f_07_02.Config(), paths)
     except AnalysisHalted as halt:
-        return PythonRunFailure("halted", _environment_redact(str(halt))), ProgramResult.from_halt(
-            halt
-        )
+        return PythonRunFailure(
+            "halted", _environment_redact(str(halt), paths)
+        ), ProgramResult.from_halt(halt)
     except Exception as exc:  # noqa: BLE001 - every other failure of the run is failure-table row 6
-        return PythonRunFailure("error", _environment_redact(f"{type(exc).__name__}: {exc}")), None
+        message = _environment_redact(f"{type(exc).__name__}: {exc}", paths)
+        return PythonRunFailure("error", message), None
     frames = {name: result.datasets[name] for name in _PYTHON_TABLES if name in result.datasets}
     return MappingProxyType(frames), result
 
 
 def _load_exports(
-    loader_csvs: Mapping[str, bytes] | None, paths: RepoPaths
+    loader_csvs: Mapping[str, bytes] | None,
+    paths: RepoPaths,
+    scratch_outside: Iterable[str | os.PathLike[str] | None] = (),
 ) -> dict[str, pd.DataFrame | None]:
     """The SAS exports for the existing sections: private copies of verified loader CSVs, or the
-    default export directory when no reference was admitted."""
+    default export directory when no reference was admitted.
+
+    The copies are made outside the checkout and every directory of ``scratch_outside`` (the
+    reference stores) by :class:`_PrivateCopies`, and removed before returning.
+
+    Raises:
+        OutputPathError: The temporary directory lies inside the checkout or a store.
+        OSError: The copies cannot be made or removed.
+    """
     if not loader_csvs:
         return sas_reference.load_sas_exports(paths.sas_exports_dir)
-    with _private_copies() as copies:
+    with _private_copies((paths.repo_root, *scratch_outside)) as copies:
         for name, data in loader_csvs.items():
             copies.write("loader", name, data)
         return sas_reference.load_sas_exports(copies.root / "loader")
@@ -6628,12 +10887,14 @@ def tolerance_result(
     program_result: ProgramResult | None,
     loader_csvs: Mapping[str, bytes] | None,
     paths: RepoPaths | None = None,
+    scratch_outside: Iterable[str | os.PathLike[str] | None] = (),
 ) -> Mapping[str, int] | None:
     """The 07.02 PASS, FAIL and NOT COMPARED counts under ``tolerances.json`` (AAP 0.4.5).
 
     It is computed by ``compare.compare_program`` exactly as ``reproduce`` computes it, with the
-    admitted loader CSVs as the SAS exports; ``None`` when the run produced no result or an input
-    cannot be read. It never changes the verdict.
+    admitted loader CSVs as the SAS exports; ``None`` when the run produced no result, an input
+    cannot be read or the comparison raises on what it reads. It never changes the verdict. The
+    private copies of the loader CSVs lie outside the checkout and ``scratch_outside``.
     """
     paths = RepoPaths.checkout() if paths is None else paths
     if program_result is None:
@@ -6644,10 +10905,10 @@ def tolerance_result(
             paths.listing_file(PROGRAM), sas_reference.GLM_TABLE_MAP[PROGRAM]
         )
         log = sas_reference.parse_log_checkpoints(paths.log_file(PROGRAM), _LOG_MAP)
-        exports = _load_exports(loader_csvs, paths)
+        exports = _load_exports(loader_csvs, paths, scratch_outside)
+        groups = compare.compare_program(program_result, listing, log, exports, tolerances)
     except (InputDataError, OSError, ValueError):
         return None
-    groups = compare.compare_program(program_result, listing, log, exports, tolerances)
     return MappingProxyType(compare.count_statuses(groups))
 
 
@@ -6717,7 +10978,10 @@ def _findings_from(
         paramcd, atptn = stratum.split("/") if "/" in stratum else ("", "")
         causes = sorted({cause for cause, _ in items})
         ulps = [ulp for _, ulp in items if ulp is not None]
-        noun = "cell" if len(items) == 1 else "cells"
+        detail = f"{_count(len(items), 'cell')}; stage {stage}: {STAGES[stage]}"
+        if outcome == "logic":
+            # A logic cause is fixed in the module listed for its divergence stage (AAP 0.6.5 6c).
+            detail += f"; a fix may touch {', '.join(STAGE_MODULES[stage])}"
         findings.append(
             TriageFinding(
                 quantity_id=quantity_id,
@@ -6731,7 +10995,7 @@ def _findings_from(
                 attempts=0,
                 ulp_max=max(ulps) if ulps else None,
                 cells=len(items),
-                detail=f"{len(items)} {noun}; stage {stage}: {STAGES[stage]}",
+                detail=detail,
             )
         )
     return tuple(findings)
@@ -6754,28 +11018,100 @@ def _arithmetic(cell: _Cell) -> str:
     return "residue" if cell.ulp <= RESIDUE_THRESHOLD_ULPS else "numeric"
 
 
+def _merge_cause(sas_holds: bool, python_holds: bool) -> str:
+    """The cause of a merged ``pval`` difference whose merge relation fails on a side."""
+    if sas_holds:
+        return (
+            "the merge relation holds on SAS and not on Python: Python's merged pval is not the "
+            "PROBT the merge gives its row"
+        )
+    if python_holds:
+        return (
+            "the merge relation holds on Python and not on SAS: SAS's merged pval is not the "
+            "Probt the merge gives its row"
+        )
+    return (
+        "the merge relation holds on neither side: neither merged pval is the p-value the merge "
+        "gives its row"
+    )
+
+
+def _merge_stage(inputs: _StageInputs, cell: _Cell | _LogicCell) -> tuple[int, str, str]:
+    """``(stage, outcome, cause)`` of a merged ``pval`` difference once stages 1 to 5 agree.
+
+    The merge copies a p-value and does no arithmetic, so stage 7 is checked by its two
+    relations (:meth:`_StageInputs.merge_row`), never by its input bits alone: a relation that
+    fails on either side is a merge difference, stage-7 logic and never residue. When both hold,
+    the merged pval carries the PROBT difference of the TRTPN row the merge gives it, which
+    arises at stage 6, on the inputs stage 5 has found in agreement, and not in the merge.
+    """
+    relation = inputs.merge_row(cell)
+    if relation is None:
+        return 7, "gap", f"the admitted evidence cannot establish stage 7: {_GAP_TABLES[7]}"
+    if not all(relation):
+        return 7, "logic", _merge_cause(*relation)
+    carried = "both merge relations hold, so the merged pval carries its row's PROBT difference"
+    if isinstance(cell, _Cell):
+        return 6, _arithmetic(cell), f"{carried}; arithmetic at stage 6 on bit-identical inputs"
+    return 6, "none", f"{carried}; the walk found no divergence stage: every stage agrees"
+
+
+def _summary_follow_up(inputs: _StageInputs, cell: _Cell) -> tuple[str, bool | None] | None:
+    """The follow-up a 6a match of a ``css_stats`` mean or standard deviation is read after.
+
+    A match of SUM / N or sqrt(CSS / (N - 1)) places the difference in Python's SUM or CSS only
+    when that differs from SAS's (AAP 0.6.5, 6a); :meth:`_StageInputs.summary_outputs` forms it
+    from Python's own operands and never infers SAS's accumulation order. :func:`_locate_6a` and
+    the validation of a ``recompute_6a`` record both read the match through this one rule.
+
+    Returns None for a cell whose 6a match needs no follow-up; otherwise the sum compared
+    (``SUM`` or ``CSS``) and whether Python's differs from SAS's, None when the admitted evidence
+    cannot form the comparison.
+    """
+    follow_up = _SUMMARY_FOLLOW_UP.get(cell.field) if cell.entry.table == "css_stats" else None
+    if follow_up is None:
+        return None
+    outputs = inputs.summary_outputs(cell.stratum, cell.key)
+    return follow_up, (None if outputs is None else follow_up in outputs)
+
+
 def _locate_6a(inputs: _StageInputs, cell: _Cell) -> tuple[int, str, str] | None:
     """``(stage, outcome, cause)`` when the 6a recomputation locates the cell's cause, else None.
 
     6a locates it when the recomputation from SAS's own values reproduces SAS bit for bit and the
-    admitted intermediates establish whether the inputs of the producing stage agree.
+    admitted intermediates show the inputs of the producing stage in agreement; inputs that differ
+    or cannot be established leave the cell to the 6b walk. A matched
+    mean or standard deviation is read only after Python's own SUM or CSS is compared with SAS's:
+    the match places the difference in that sum only when the two differ, so equal sums leave the
+    cell to the 6b walk. SAS's accumulation order is never inferred.
     """
     if cell.entry.subject or cell.key_values is None:
         return None
     stage = _FIELD_STAGE[cell.field]
     if inputs.recompute(cell) is not True:
         return None
-    identical = inputs.identical(stage, cell)
-    if identical is None:
+    if cell.field == "pval":
+        # SAS's merge relation holds (the recomputation above); Python's must hold too. When it
+        # does, the merged pval carries its row's PROBT difference, and the 6b walk names the
+        # upstream stage that produces it.
+        relation = inputs.merge_row(cell)
+        if relation is None or relation[1]:
+            return None
+        return stage, "logic", _merge_cause(*relation)
+    follow_up = _summary_follow_up(inputs, cell)
+    if follow_up is not None and follow_up[1] is not True:
         return None
-    if identical is False:
-        return stage, "logic", f"the stage-{stage} inputs differ"
+    # The input check comes first: differing inputs leave the result unread, and the 6b walk
+    # names the first stage whose inputs differ, which may come before the producing stage.
+    if inputs.identical(stage, cell) is not True:
+        return None
+    matched = "" if follow_up is None else f", and Python's {follow_up[0]} differs from SAS's"
     return (
         stage,
         _arithmetic(cell),
         (
             f"arithmetic at stage {stage} on bit-identical inputs; the 6a recomputation from "
-            "SAS's own values reproduces SAS"
+            f"SAS's own values reproduces SAS{matched}"
         ),
     )
 
@@ -6786,13 +11122,22 @@ def _walk_cell(inputs: _StageInputs, cell: _Cell | _LogicCell, last: int) -> tup
     The first stage whose inputs differ is the divergence point (logic); a stage the evidence
     cannot establish is a gap naming the table and statement that would; when every stage agrees,
     a numeric difference is arithmetic at the last stage and any other difference is one the walk
-    found no stage for.
+    found no stage for. Stage 4 of a ``css_stats`` statistic compares the SUMMARY operands and then
+    Python's SUM, CSS, USS and statistics with SAS's (:meth:`_StageInputs.summary_outputs`), so the
+    cause tells arithmetic in the sums from arithmetic in a statistic. Stage 6 compares the stage-6
+    values the cell is computed from (:meth:`_StageInputs.stage6`): a p-value whose t or DFE differs
+    is placed at stage 6 and never called distribution arithmetic, and that stage-6 logic claim
+    stays unverifiable for row 9a.
     """
+    outputs: tuple[str, ...] | None = None
     for stage in range(1, last + 1):
-        if stage == 6:
-            # Stage 6's inputs are stage 5's, which the walk has just checked.
-            continue
+        if stage == 7 and cell.field == "pval":
+            return _merge_stage(inputs, cell)
         identical = inputs.identical(stage, cell)
+        if identical is True and stage == 4 == last and cell.entry.table == "css_stats":
+            outputs = inputs.summary_outputs(cell.stratum, cell.key)
+            if outputs is None:
+                identical = None
         if identical is None:
             return (
                 stage,
@@ -6800,14 +11145,38 @@ def _walk_cell(inputs: _StageInputs, cell: _Cell | _LogicCell, last: int) -> tup
                 f"the admitted evidence cannot establish stage {stage}: {_GAP_TABLES[stage]}",
             )
         if identical is False:
+            if stage == 6:
+                return stage, "logic", (
+                    "Python's stage-6 values the cell is computed from (the error DF, and t for a "
+                    "p-value) differ from SAS's, so the difference is upstream at stage 6 and not "
+                    "distribution arithmetic"
+                )
             return stage, "logic", f"the stage-{stage} inputs differ"
+    summary_text = "" if outputs is None else _summary_text(outputs)
     if isinstance(cell, _Cell):
         return (
             last,
             _arithmetic(cell),
-            f"every stage agrees on its inputs; arithmetic at stage {last}",
+            f"every stage agrees on its inputs; arithmetic at stage {last}{summary_text}",
         )
-    return last, "none", "the walk found no divergence stage: every stage agrees on its inputs"
+    return last, "none", (
+        f"the walk found no divergence stage: every stage agrees on its inputs{summary_text}"
+    )
+
+
+def _summary_text(outputs: tuple[str, ...]) -> str:
+    """How Python's stage-4 outputs compare with SAS's once the SUMMARY operands agree."""
+    sums = [name for name in outputs if name.lower() in _SUMMARY_SUMS]
+    statistics = [name for name in outputs if name.lower() not in _SUMMARY_SUMS]
+    if sums:
+        verb = "differs" if len(sums) == 1 else "differ"
+        told = f"Python's {' '.join(sums)} {verb} from summary_sums"
+    else:
+        told = f"Python's {' '.join(name.upper() for name in _SUMMARY_SUMS)} equal summary_sums"
+    if statistics:
+        verb = "differs" if len(statistics) == 1 else "differ"
+        told += f", and its {' '.join(statistics)} {verb} from css_stats"
+    return f"; on bit-identical operands {told}"
 
 
 def recompute_6a(
@@ -6819,7 +11188,9 @@ def recompute_6a(
     SUM / N, standard deviation as sqrt(CSS / (N - 1)), quantiles by
     ``summary.sas_quantile_def5`` on the SAS operands, the GLM estimate, SE and t by a refit with
     SAS's CLASS order and established aliasing, the p-value as ``2 * t.sf(|t|, DFE)``, the merged
-    p-value as the TRTPN row's Probt) and compared bit for bit with SAS. Where that reproduces SAS
+    p-value as the Probt the merge gives its row) and compared bit for bit with SAS. A merged
+    p-value is then held to Python's merge relation too: when Python's merged ``pval`` is not its
+    own PROBT, the merge differs (stage-7 logic, never residue). Where 6a locates the cause
     the record's method is ``recompute_6a`` and the finding is 6a's; elsewhere the record carries
     the stage the 6b walk names (method ``walk_6b``) and :func:`walk_6b` gives the finding. A cell
     whose stage is a gap gets no record, and neither does a subject-level cell: its key may not be
@@ -6869,13 +11240,17 @@ def walk_6b(
     """Walk the seven stages for each difference 6a does not locate and name its first divergence.
 
     The stages run in order up to the one that produces the quantity; the first whose inputs
-    differ is the divergence point and its cause is logic. When every stage agrees, a numeric
-    difference is arithmetic at the last stage checked (residue at most 4 ULPs, numeric above)
-    and a count, code, flag or missingness difference ends with the statement that the walk found
-    no stage (outcome ``none``). A stage the admitted evidence cannot establish is a gap naming
-    the table and the SAS statement that would produce it. By default the walk covers every
-    numeric cell :func:`recompute_6a` does not locate and every discrete difference; ``differing``
-    restricts it to those numeric cells.
+    differ is the divergence point and its cause is logic. Stage 7 holds a merged p-value to both
+    merge relations at its row (:func:`_merge_stage`): one that fails on either side is logic, and
+    with both holding the difference is the PROBT difference the merge carries, placed at stage 6.
+    When every stage agrees, a numeric difference is arithmetic at the last stage checked (residue
+    at most 4 ULPs, numeric above) and a count, code, flag or missingness difference ends with
+    the statement that the walk found no stage (outcome ``none``). A stage the admitted evidence
+    cannot establish is a gap naming the table and the SAS statement that would produce it. By
+    default the walk covers every numeric cell :func:`recompute_6a` does not locate, every
+    discrete difference and every missing, extra or duplicated key of a pinned stratum (row 7),
+    attributed to the quantity that compares its table's key set; ``differing`` restricts it to
+    those numeric cells.
     """
     frames = _python_frames(python)
     inputs = _StageInputs(admitted, frames)
@@ -6921,16 +11296,33 @@ def write_triage_outputs(
     directory: str | os.PathLike[str],
     records: Sequence[Mapping[str, Any]],
     findings: Sequence[TriageFinding],
+    *,
+    subject_values: Iterable[str] = (),
 ) -> tuple[Path, Path]:
     """Create ``recomputation_evidence.json`` and ``triage_findings.csv`` in ``directory``.
 
-    Both are created exclusively (:func:`create_exclusive`), so an existing file is refused. A
-    directory inside the checkout is refused: triage writes into ``<attempt>/triage/``. The JSON is
-    a deterministic list with sorted keys, ASCII, and a trailing newline; the CSV is ASCII.
+    Both are created exclusively, under the walk of :func:`create_exclusive`, so an existing file is
+    refused. They form one pair, which ``--stage-only`` restages together: both names are vetted
+    before either file is created, and when a create or a write still fails, the file this call
+    created is removed again, so the directory is left with both outputs or with neither
+    (:func:`_create_exclusive_together`). A directory inside the checkout is refused: triage writes
+    into ``<attempt>/triage/``. The JSON is a deterministic list with sorted keys, ASCII, and a
+    trailing newline; the CSV is ASCII.
+
+    Before anything is written, every record must pass the evidence-record schema, and the CSV
+    bytes about to be written must pass the admission rules of the findings
+    (:func:`_parse_findings`) against the secret values of the environment and
+    ``subject_values``, the ``STUDYID`` and ``USUBJID`` values of the admitted external store
+    (``AdmittedEvidence.subject_values``), so the writer emits only rows admission accepts and no
+    protected text.
 
     Raises:
         OutputPathError: The directory lies inside the checkout, or a file already exists or
-            cannot be created safely.
+            cannot be created safely, and then the message names both outputs.
+        OSError: Any other failure to create or write either file; the message names both outputs.
+        TypeError: A finding is not a :class:`TriageFinding`.
+        ValueError: An evidence record or a finding breaks its schema, or a finding's cause or
+            detail holds a protected value; the message names the rule, never the text.
     """
     target = Path(os.path.abspath(directory))
     checkout = RepoPaths.checkout().repo_root.resolve()
@@ -6954,14 +11346,25 @@ def write_triage_outputs(
     evidence = (json.dumps(ordered, sort_keys=True, ensure_ascii=True, indent=2) + "\n").encode(
         "ascii"
     )
+    if not all(isinstance(finding, TriageFinding) for finding in findings):
+        raise TypeError("every triage finding must be a TriageFinding")
     rows = [
         [finding.as_row()[column] for column in TRIAGE_FINDINGS_COLUMNS] for finding in findings
     ]
-    table = _csv_text(TRIAGE_FINDINGS_COLUMNS, rows)
-    evidence_path = target / "recomputation_evidence.json"
-    findings_path = target / "triage_findings.csv"
-    create_exclusive(evidence_path, evidence)
-    create_exclusive(findings_path, table)
+    try:
+        table = _csv_text(TRIAGE_FINDINGS_COLUMNS, rows)
+    except UnicodeEncodeError:
+        raise ValueError(
+            "the triage findings are invalid: a field holds a character outside ASCII"
+        ) from None
+    _, problems = _parse_findings(
+        table, protected=ProtectedValues.of(_secret_values(), subject_values)
+    )
+    if problems:
+        raise ValueError(f"the triage findings are invalid: {'; '.join(problems)}")
+    evidence_path, findings_path = _create_exclusive_together(
+        target, (("recomputation_evidence.json", evidence), ("triage_findings.csv", table))
+    )
     return evidence_path, findings_path
 
 
@@ -6991,6 +11394,23 @@ _PROBE_KEYS = (
     "saspy_version",
 )
 _GATE_DECISIONS = ("stop", "blocked", "supplied", "capture")
+#: The roles a driver attempt runs as: ``--mode probe``, and the control, final and baseline runs
+#: the evidence index binds (AAP 0.5.5, 0.5.8).
+_ATTEMPT_ROLES = ("probe", *_RUNS)
+#: The driver's exit codes run from 0 to 2 (AAP 0.5.5); a recorded command's exit code is a process
+#: exit status, from 0 to 255.
+_DRIVER_EXIT_MAX = 2
+_PROCESS_EXIT_MAX = 255
+#: The close-out commands recorded apart from ``closeout.commands``, each optional, absent when it
+#: did not run, and each mapped to whether it carries per-node outcomes: the aggregate and the
+#: subject export passes and the worktree cleanup (AAP 0.4.4), and the verdict-only replay of the
+#: branch that ran, recorded before the report is generated (AAP 0.7.1, 0.7.3).
+_CLOSEOUT_ENTRIES = {
+    "aggregate_pass": True,
+    "subject_pass": True,
+    "cleanup": False,
+    "verdict_replay": False,
+}
 _MAX_RECORD_STRING = 4096
 
 
@@ -7032,6 +11452,11 @@ class RunRecord:
     def closeout_commands(self) -> tuple[Mapping[str, Any], ...]:
         return () if self.closeout is None else tuple(self.closeout["commands"])
 
+    def closeout_entry(self, name: str) -> Mapping[str, Any] | None:
+        """The close-out's ``name`` command (``aggregate_pass``, ``subject_pass``, ``cleanup`` or
+        ``verdict_replay``), or None when it is not recorded."""
+        return None if self.closeout is None else self.closeout.get(name)
+
     @property
     def probe(self) -> Mapping[str, Any]:
         return self.data["probe"]
@@ -7050,7 +11475,7 @@ def _check_command(schema: _Schema, value: object, where: str, *, nodes: bool) -
     if not schema.object(value, where, keys):
         return
     schema.strings(value["argv"], f"{where}.argv")
-    schema.integer(value["exit_code"], f"{where}.exit_code", None)
+    schema.integer(value["exit_code"], f"{where}.exit_code", 0, _PROCESS_EXIT_MAX)
     schema.strings(value["summary"], f"{where}.summary")
     if nodes:
         if not isinstance(value["nodes"], list):
@@ -7086,14 +11511,37 @@ def _strings_in(value: object) -> Iterator[str]:
             yield from _strings_in(item)
 
 
+def _holds_token(text: str, value: str) -> bool:
+    """Whether ``value`` stands in ``text`` as a whole token, whatever its length.
+
+    An occurrence counts unless the surrounding text continues it with a letter or digit at an end
+    where ``value`` itself begins or ends with one, so ``ab`` stands in ``user ab``, ``ab-01`` and
+    ``wpct_ab`` but not in ``about``: the same characters inside an ordinary word are not that
+    value.
+    """
+    start = text.find(value)
+    while start >= 0:
+        end = start + len(value)
+        joined_before = value[0].isalnum() and start > 0 and text[start - 1].isalnum()
+        joined_after = value[-1].isalnum() and end < len(text) and text[end].isalnum()
+        if not joined_before and not joined_after:
+            return True
+        start = text.find(value, start + 1)
+    return False
+
+
 def validate_run_record(
     obj: object, *, secrets: Iterable[str] = (), subject_values: Iterable[str] = ()
 ) -> RunRecord:
     """Validate a parsed run record against schema version 1 (AAP 0.5.1, 0.8.3).
 
-    Unknown keys and wrong types are refused, every string is at most 4,096 characters, and no
-    string may hold a secret value (``secrets``, the ``SODA_USER`` and ``SODA_PASSWORD`` values) or
-    a ``STUDYID`` or ``USUBJID`` value of the admitted external store (``subject_values``).
+    Unknown keys, wrong types and values outside their domains are refused: ``schema_version`` is
+    the integer 1, an attempt's role is a driver role and its exit code a driver exit code (0 to
+    2), and a recorded command's exit code is a process exit status (0 to 255). Every string is at
+    most 4,096 characters, and no string may hold a secret value (``secrets``, the ``SODA_USER``
+    and ``SODA_PASSWORD`` values) or a ``STUDYID`` or ``USUBJID`` value of the admitted external
+    store (``subject_values``). Such a value is refused at any length wherever it stands as a whole
+    token (:func:`_holds_token`).
 
     Raises:
         ValueError: The record is invalid; the message names the field, never a value.
@@ -7101,8 +11549,9 @@ def validate_run_record(
     schema = _Schema()
     if not schema.object(obj, "the run record", _RUN_RECORD_KEYS):
         raise ValueError(f"invalid run record: {'; '.join(schema.problems)}")
-    if obj["schema_version"] != 1 or isinstance(obj["schema_version"], bool):
-        schema.problems.append("schema_version is not 1")
+    # 1.0 equals 1 and True equals 1 in Python, so the type must be exactly int.
+    if type(obj["schema_version"]) is not int or obj["schema_version"] != 1:
+        schema.problems.append("schema_version is not the integer 1")
     schema.text(obj["build_sha"], "build_sha", _OBJECT_ID)
 
     def boolean(value: object, where: str) -> None:
@@ -7120,8 +11569,11 @@ def validate_run_record(
 
     def attempt(item: Mapping[str, Any], label: str) -> None:
         schema.text(item["id"], f"{label}.id", _ATTEMPT_ID)
-        schema.text(item["role"], f"{label}.role")
-        schema.integer(item["exit_code"], f"{label}.exit_code", None)
+        if item["role"] not in _ATTEMPT_ROLES:
+            schema.problems.append(
+                f"{label}.role is not {', '.join(_ATTEMPT_ROLES[:-1])} or {_ATTEMPT_ROLES[-1]}"
+            )
+        schema.integer(item["exit_code"], f"{label}.exit_code", 0, _DRIVER_EXIT_MAX)
         schema.strings(item["reasons"], f"{label}.reasons")
 
     _check_list(schema, obj["build_base"], "build_base", ("path", "present"), build_base)
@@ -7159,7 +11611,10 @@ def validate_run_record(
     )
     closeout = obj["closeout"]
     if closeout is not None and schema.object(
-        closeout, "closeout", ("decision", "reason", "tested_sha", "commands")
+        closeout,
+        "closeout",
+        ("decision", "reason", "tested_sha", "commands"),
+        tuple(_CLOSEOUT_ENTRIES),
     ):
         if closeout["decision"] not in ("blocked", None):
             schema.problems.append("closeout.decision is neither blocked nor null")
@@ -7172,6 +11627,9 @@ def validate_run_record(
         else:
             for position, command in enumerate(closeout["commands"], start=1):
                 _check_command(schema, command, f"closeout.commands[{position}]", nodes=True)
+        for name, nodes in _CLOSEOUT_ENTRIES.items():
+            if name in closeout:
+                _check_command(schema, closeout[name], f"closeout.{name}", nodes=nodes)
     if schema.problems:
         raise ValueError(f"invalid run record: {'; '.join(schema.problems)}")
     strings = list(_strings_in(obj))
@@ -7179,8 +11637,14 @@ def validate_run_record(
         raise ValueError(
             f"invalid run record: a string is longer than {_MAX_RECORD_STRING} characters"
         )
-    forbidden = [value for value in (*secrets, *subject_values) if value and len(value) >= 4]
-    if any(value in text for text in strings for value in forbidden):
+    # Every protected value is checked, however short; the joined text only skips the per-string
+    # search for a value that occurs nowhere.
+    protected = {value for value in (*secrets, *subject_values) if value}
+    joined = "\n".join(strings)
+    if any(
+        value in joined and any(_holds_token(text, value) for text in strings)
+        for value in protected
+    ):
         raise ValueError("invalid run record: a string holds a secret or a subject value")
     return RunRecord(MappingProxyType(json.loads(json.dumps(obj))))
 
@@ -7207,9 +11671,25 @@ def read_run_record(path: str | os.PathLike[str], *, paths: RepoPaths | None = N
         if absolute.resolve().is_relative_to(paths.repo_root.resolve()):
             raise ValueError("the run record must lie outside the checkout")
         data = read_contained(absolute.parent, absolute.name)
-        obj = _load_json(data)
-    except (FileNotFoundError, InputDataError, OSError, UnicodeDecodeError, RecursionError) as exc:
+    except (FileNotFoundError, InputDataError, OSError, RuntimeError) as exc:
+        # Path.resolve raises RuntimeError for a symlink loop in the path.
         raise ValueError(f"the run record cannot be read: {type(exc).__name__}") from exc
+    # Each parse failure names the run record; a decoder message names a position, never content.
+    try:
+        obj = _load_json(data)
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"the run record is not valid JSON: it is not UTF-8 text at byte {exc.start}"
+        ) from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"the run record is not valid JSON: {exc.msg}: line {exc.lineno} column {exc.colno}"
+        ) from exc
+    except RecursionError as exc:
+        raise ValueError("the run record is not valid JSON: it nests too deeply") from exc
+    except ValueError as exc:
+        # The refusals of _load_json itself: a repeated key or a non-finite number.
+        raise ValueError(f"the run record is not valid JSON: it {exc}") from exc
     return validate_run_record(obj, secrets=_secret_values())
 
 
@@ -7238,6 +11718,17 @@ def _code(text: object) -> str:
     return f"`{value}`"
 
 
+#: An underscore between two letters or digits, which can neither open nor close emphasis (GFM).
+_INTRAWORD_UNDERSCORE = re.compile(r"(?<=[^\W_])_(?=[^\W_])")
+
+
+def _quantity_text(text: str) -> str:
+    """A Quantity ID byte for byte as the report's Not compared rows print it: literal when its
+    only active characters are intraword underscores, otherwise literal Markdown through _md."""
+    neutral = _INTRAWORD_UNDERSCORE.sub("x", text)
+    return text if _md(neutral) == neutral else _md(text)
+
+
 def _md_table(header: Sequence[str], rows: Iterable[Sequence[str]]) -> list[str]:
     lines = ["| " + " | ".join(header) + " |", "|" + "|".join("---" for _ in header) + "|"]
     lines.extend("| " + " | ".join(row) + " |" for row in rows)
@@ -7251,6 +11742,21 @@ def _statistic(value: object) -> str:
     if isinstance(value, float):
         return repr(value)
     return str(value)
+
+
+def _share(quantity: QuantityResult) -> float | None:
+    """The share bit-identical, or None when undefined: no matched finite numeric cell, as for a
+    discrete entry or one not evaluated (AAP 0.6.2)."""
+    if quantity.finite_matched == 0:
+        return None
+    return quantity.bit_identical / quantity.finite_matched
+
+
+def _share_text(quantity: QuantityResult) -> str:
+    """The share bit-identical as text, ``<bit-identical>/<finite matched>``, or ``-``."""
+    if _share(quantity) is None:
+        return "-"
+    return f"{quantity.bit_identical}/{quantity.finite_matched}"
 
 
 def _release_label(release: tuple[str, str] | None) -> str:
@@ -7268,11 +11774,22 @@ def _quantity_line(quantity: QuantityResult) -> str:
         return f"{quantity.report_id} not evaluated: {quantity.not_evaluated_reason}"
     return (
         f"{quantity.report_id} expected={quantity.expected} matched={quantity.matched} "
-        f"differing={quantity.differing} bit_identical_share={quantity.bit_identical}/"
-        f"{quantity.finite_matched} max_ulp={_statistic(quantity.max_ulp)} "
+        f"differing={quantity.differing} bit_identical_share={_share_text(quantity)} "
+        f"max_ulp={_statistic(quantity.max_ulp)} "
         f"max_abs={_statistic(quantity.max_abs)} max_rel={_statistic(quantity.max_rel)} "
         f"matched_missing={quantity.matched_missing}"
     )
+
+
+def _fields_compared(entry: CoverageEntry) -> str:
+    """The coverage map's Fields compared text: the Python fields, as SAS against Python names
+    where they differ, then each field compared exactly beside them against its SAS source."""
+    if entry.sas_fields == entry.fields:
+        compared = " ".join(entry.fields)
+    else:
+        compared = f"{' '.join(entry.sas_fields)} against {' '.join(entry.fields)}"
+    exact = (f"{source} against {python}" for python, source in entry.discrete_fields)
+    return "; ".join((compared, *exact))
 
 
 def _sas_value_cell(
@@ -7282,9 +11799,17 @@ def _sas_value_cell(
         subject = result.subject_evidence
         if subject is None:
             return _md(quantity.not_evaluated_reason or "the external store was not admitted")
+        if subject.status != "admitted":
+            # Unread evidence has no per-stratum counts: the indexed figures, then the reason.
+            return _md(
+                f"{subject.role}, SHA-256 {subject.sha256}, {_count(subject.rows, 'row')} as "
+                "indexed; "
+                f"per-stratum counts unavailable; {subject.status}: "
+                f"{quantity.not_evaluated_reason or 'the external store was not admitted'}"
+            )
         strata = ", ".join(f"{label}: {rows}" for label, rows in subject.strata_rows)
         return _md(
-            f"{subject.role}, SHA-256 {subject.sha256}, {subject.rows} rows ({strata}); "
+            f"{subject.role}, SHA-256 {subject.sha256}, {_count(subject.rows, 'row')} ({strata}); "
             f"{subject.status}"
         )
     if quantity.first_key_value is None:
@@ -7314,13 +11839,12 @@ def _result_cell(quantity: QuantityResult, result: QualificationResult) -> str:
 def _exactness_row(quantity: QuantityResult) -> tuple[str, ...]:
     """One exactness-table row; statistics an entry does not have, or did not reach, are ``-``."""
     evaluated = quantity.evaluated
-    numeric = evaluated and not _ENTRY_BY_ID[quantity.quantity_id].discrete
     return (
-        _md(quantity.report_id),
+        _quantity_text(quantity.report_id),
         str(quantity.expected),
         str(quantity.matched) if evaluated else "not evaluated",
         str(quantity.differing) if evaluated else "-",
-        f"{quantity.bit_identical}/{quantity.finite_matched}" if numeric else "-",
+        _share_text(quantity),
         _statistic(quantity.max_ulp),
         _statistic(quantity.max_abs),
         _statistic(quantity.max_rel),
@@ -7340,17 +11864,36 @@ def _shown_path(value: str, paths: RepoPaths, role: str) -> str:
     return role
 
 
+#: The Project Guide's licensing note on SAS OnDemand for Academics, which the report repeats.
+_LICENSING_NOTE = (
+    "Licensing note (Project Guide): SAS OnDemand for Academics excludes commercial use without "
+    "permission, so a licensed partner or customer session, or an approved trial, is the safer "
+    "route."
+)
+
+
 def _run_record_lines(run_record: RunRecord | None, result: QualificationResult) -> list[str]:
     lines = ["### Branch and step 0 (recorded)", ""]
     if run_record is None:
-        lines.append(
-            "No run record was supplied, so the branch, the probe and the drift check are not "
-            "recorded."
+        lines.extend(
+            [
+                (
+                    "No run record was supplied, so the branch, the probe and the drift check are "
+                    "not recorded."
+                ),
+                "",
+                _LICENSING_NOTE,
+            ]
         )
         return lines
     lines.append(
         f"- Branch: gate decision {_code(run_record.gate_decision)}: "
         f"{_md(run_record.gate_reason)} (recorded)"
+    )
+    lines.append(
+        f"- Authorization: {_code(run_record.data['authorization'])}, the request's authorization "
+        "of SAS execution on the account whose secrets it supplies, including the upload of the "
+        f"repository's ADVS input (recorded). {_LICENSING_NOTE}"
     )
     if run_record.closeout is not None:
         decision = run_record.closeout_decision or "none"
@@ -7389,6 +11932,47 @@ def _run_record_lines(run_record: RunRecord | None, result: QualificationResult)
     return lines
 
 
+def _introduction(result: QualificationResult) -> str:
+    """The section's opening paragraph: how ``qualify`` works, then what this run did with it."""
+    how = (
+        "Generated by `python -m wpct qualify` in report mode (the full command is under Replay), "
+        f"which runs the production {PROGRAM} driver once in memory before it opens any reference "
+        "file."
+    )
+    compared = sum(quantity.evaluated for quantity in result.quantities)
+    if result.row == "0":
+        done = (
+            "In this run the run record decided BLOCKED, so no reference file was opened, no SAS "
+            "evidence was admitted and no quantity was compared."
+        )
+    elif not result.admitted:
+        done = (
+            "In this run no SAS evidence was admitted, so no quantity was compared; the findings "
+            "below say why."
+        )
+    elif compared == 0:
+        done = (
+            "In this run the SAS evidence was admitted, but no quantity was compared; the coverage "
+            "map says why for each entry."
+        )
+    else:
+        rest = (
+            "."
+            if compared == len(result.quantities)
+            else "; the coverage map says why for each entry that was not."
+        )
+        quantities = _count(
+            compared,
+            f"of {len(result.quantities)} in-scope quantities was compared",
+            f"of {len(result.quantities)} in-scope quantities were compared",
+        )
+        done = (
+            f"In this run the SAS evidence was admitted and {quantities} keyed, in both directions "
+            f"and bit for bit{rest}"
+        )
+    return f"{how} {done}"
+
+
 def _qualification_section(
     result: QualificationResult,
     run_record: RunRecord | None,
@@ -7407,12 +11991,7 @@ def _qualification_section(
     lines = [
         _SECTION_TITLE,
         "",
-        (
-            "Generated by `python -m wpct qualify --report`, which runs the production "
-            "WPCT-F.07.02 "
-            "driver once in memory before it opens any reference file, admits the SAS evidence and "
-            "compares every in-scope quantity keyed, in both directions and bit for bit."
-        ),
+        _introduction(result),
         "",
     ]
     if carried is not None:
@@ -7464,8 +12043,8 @@ def _qualification_section(
         rows.append(
             (
                 str(entry.number),
-                _md(entry.report_id),
-                _md(" ".join(entry.fields)),
+                _quantity_text(entry.report_id),
+                _md(_fields_compared(entry)),
                 _md(" ".join(entry.key)),
                 _md(entry.sas_producer),
                 _md(entry.sas_source),
@@ -7528,7 +12107,7 @@ def _qualification_section(
             lines.append(
                 f"- {_code(finding.quantity_id)} {finding.paramcd}/{finding.atptn}: stage "
                 f"{finding.stage} ({_md(STAGES[finding.stage])}), {finding.outcome}, "
-                f"{finding.cells} cells, maximum ULP {_statistic(finding.ulp_max)}: "
+                f"{_count(finding.cells, 'cell')}, maximum ULP {_statistic(finding.ulp_max)}: "
                 f"{_md(finding.cause)}"
             )
     else:
@@ -7579,8 +12158,17 @@ def _qualification_section(
                 )
             )
     lines.extend(["", "### Warnings", ""])
-    lines.append(f"- Expected: {_md('; '.join(result.warnings_expected) or 'none')}")
-    lines.append(f"- Unexpected: {_md('; '.join(result.warnings_unexpected) or 'none')}")
+    if result.warnings_classified:
+        lines.append(f"- Expected: {_md('; '.join(result.warnings_expected) or 'none')}")
+        lines.append(f"- Unexpected: {_md('; '.join(result.warnings_unexpected) or 'none')}")
+    else:
+        unread = (
+            "the run record decided BLOCKED, so no capture log was opened"
+            if result.row == "0"
+            else "the final session, program and HEX16 logs were not all admitted, so no warning "
+            "was classified"
+        )
+        lines.extend(f"- {group}: not evaluated: {unread}" for group in ("Expected", "Unexpected"))
     lines.extend(["", "### Success criteria", ""])
     lines.extend(
         _md_table(
@@ -7596,7 +12184,7 @@ def _qualification_section(
         lines.extend(["", "Unmet criteria, each with the evidence delivered in its place:", ""])
         lines.extend(f"- {_md(item.name)}: {_md(item.detail)}" for item in unmet)
     lines.extend(["", f"### {schemas.PROGRAM_07_07} — not in scope for this run", ""])
-    lines.extend(f"- {_md(text)}" for text in not_in_scope)
+    lines.extend(f"- {_quantity_text(text)}" for text in not_in_scope)
     tested = run_record.tested_sha if run_record is not None else None
     capture = result.capture_revision
     lines.extend(
@@ -7617,7 +12205,7 @@ def _qualification_section(
             "",
         ]
     )
-    lines.extend(_replay_lines(result))
+    lines.extend(_replay_lines(result, run_record))
     return "\n".join(lines)
 
 
@@ -7625,39 +12213,72 @@ def _qualification_section(
 _GOLDEN_RELATIVE = f"reference/sas_exports/golden/{PROGRAM}"
 
 
-def _replay_lines(result: QualificationResult) -> list[str]:
-    """The replay commands of the branch that ran (AAP 0.7.3), run from ``python/wpct/``.
+def _replay_lines(result: QualificationResult, run_record: RunRecord | None) -> list[str]:
+    """The replay commands of the branch that ran (AAP 0.6.7, 0.7.3), run from ``python/wpct/``.
 
-    The full form names the committed golden folder, wherever this run admitted it from, because
-    the replay is of the committed references.
+    A run record whose gate or close-out decided blocked gives the BLOCKED form, any other the full
+    form; without a run record the admission decides. The full form names the committed golden
+    folder, wherever this run admitted it from, because the replay is of the committed references.
+    The verdict-only replay's close-out outcome is quoted from the run record where it is recorded.
+    The report replay is the reader's check: its outcome comes after the report, which therefore
+    cannot record it.
     """
     base = f"python -m wpct qualify --program {PROGRAM}"
-    worktree = "- Report replay, from `python/wpct/` in a worktree at the tested revision: "
-    compare_text = ", then compare the report byte for byte with the committed one."
-    if result.admitted:
-        full = (
+    if run_record is None:
+        blocked_form = not result.admitted
+    else:
+        blocked_form = _blocked_by_record(run_record) is not None
+    if blocked_form:
+        command = f'{base} --references "$WPCT_EMPTY_REFERENCES"'
+        variables = "`WPCT_EMPTY_REFERENCES` set to a new, empty directory outside the checkout"
+        expected = "is expected to print `verdict: BLOCKED` and exit 2 (row 1)"
+    else:
+        command = (
             f'{base} --references {_GOLDEN_RELATIVE} --external-evidence "$WPCT_EXTERNAL_EVIDENCE"'
         )
-        return [
-            f'{worktree}`{full} --run-record "$WPCT_RUN_RECORD" --report`{compare_text}',
-            f"- Verdict-only replay without SAS: `{full}`.",
-            (
-                "- Wherever the external evidence store is unavailable, the full-form replay "
-                "gives BLOCKED (row 5)."
-            ),
-        ]
-    empty = f'{base} --references "$WPCT_EMPTY_REFERENCES"'
-    return [
-        f'{worktree}`{empty} --run-record "$WPCT_RUN_RECORD" --report`{compare_text}',
+        variables = "`WPCT_EXTERNAL_EVIDENCE` set to the external evidence store"
+        verdict_line = f"verdict: {result.verdict}{_release_label(result.release)}"
+        expected = f"is expected to print {_code(verdict_line)} and exit {result.exit_code}"
+    lines = [
         (
-            f"- Verdict-only replay without SAS: `{empty}` prints `verdict: BLOCKED` and exits 2 "
-            "(row 1)."
-        ),
-        (
-            "- The full-form replay gives BLOCKED (row 5) wherever the external evidence store is "
-            "unavailable."
-        ),
+            f"- Verdict-only replay, offline: from `python/wpct/` at the tested revision, with "
+            f"{variables}, run `{command}`. It needs no run record, opens no SAS session and "
+            f"{expected}."
+        )
     ]
+    replay = None if run_record is None else run_record.closeout_entry("verdict_replay")
+    if replay is None:
+        lines.append(
+            "- Its close-out run is not recorded in the run record, so no outcome of it is "
+            "observed here."
+        )
+    else:
+        printed = "; ".join(_code(line) for line in replay["summary"]) or "no summary line"
+        lines.append(
+            f"- Its close-out run, recorded before this report was generated: "
+            f"{_code(' '.join(replay['argv']))} exited {replay['exit_code']} and printed "
+            f"{printed} (recorded)."
+        )
+    if blocked_form:
+        lines.append(
+            "- No full-form replay is listed: this branch committed no golden references, and in "
+            "a checkout without the golden folder's `manifest.json` the full form stops at row 1."
+        )
+    else:
+        lines.append(
+            "- Wherever the external evidence store is not available, this full-form replay of the "
+            "committed references gives BLOCKED (row 5)."
+        )
+    lines.append(
+        f"- Report replay, the reader's check of this report: in a worktree at the tested "
+        f"revision, from `python/wpct/`, with {variables} and `WPCT_RUN_RECORD` set to the run "
+        "record this report was generated from, kept outside the checkout, whose "
+        "`closeout.tested_sha` is that revision, run "
+        f'`{command} --run-record "$WPCT_RUN_RECORD" --report`, then compare the rewritten report '
+        "byte for byte with the committed one. Unlike the verdict-only replay it needs that run "
+        "record, and its outcome comes after this report, which therefore does not record it."
+    )
+    return lines
 
 
 def _strip_section(text: str) -> str:
@@ -7693,8 +12314,10 @@ def _existing_sections(
     outcome: tuple[PythonOutcome, ProgramResult | None],
     loader_csvs: Mapping[str, bytes] | None,
     paths: RepoPaths,
+    scratch_outside: Iterable[str | os.PathLike[str] | None] = (),
 ) -> tuple[str | None, Mapping[str, Sequence[compare.ComparisonGroup]] | None, str | None]:
-    """Render the existing sections as ``reproduce`` renders them, or say why they cannot be."""
+    """Render the existing sections as ``reproduce`` renders them, or say why they cannot be;
+    the private copies of the loader CSVs lie outside the checkout and ``scratch_outside``."""
     failure, program_result = outcome
     if program_result is None:
         message = (
@@ -7707,10 +12330,11 @@ def _existing_sections(
         tolerances = compare.load_tolerances(paths.tolerances_file)
         results: dict[str, ProgramResult] = {PROGRAM: program_result}
         try:
-            results[schemas.PROGRAM_07_07] = wpct_f_07_07.run(wpct_f_07_07.Config(), paths)
+            with _withholding_record_keys(schemas.PROGRAM_07_07):
+                results[schemas.PROGRAM_07_07] = wpct_f_07_07.run(wpct_f_07_07.Config(), paths)
         except AnalysisHalted as halt:
             results[schemas.PROGRAM_07_07] = ProgramResult.from_halt(halt)
-        exports = _load_exports(loader_csvs, paths)
+        exports = _load_exports(loader_csvs, paths, scratch_outside)
         comparisons = {}
         for program in schemas.PROGRAMS:
             listing = sas_reference.parse_glm_listing(
@@ -7724,7 +12348,7 @@ def _existing_sections(
             )
         text = report.render_report(results, comparisons, provenance.collect(paths), tolerances)
     except (InputDataError, OSError, ValueError) as exc:
-        return None, None, _environment_redact(f"{type(exc).__name__}: {exc}")
+        return None, None, _environment_redact(f"{type(exc).__name__}: {exc}", paths)
     return text, comparisons, None
 
 
@@ -7735,6 +12359,7 @@ def write_qualification_report(
     *,
     paths: RepoPaths | None = None,
     references: str | None = None,
+    external_evidence: str | None = None,
 ) -> Path:
     """Write ``python/wpct/reports/equivalence_report.md``: the existing sections, then the
     qualification section (AAP 0.4.5, 0.7.3).
@@ -7745,25 +12370,35 @@ def write_qualification_report(
     the 07.02 run raised or an input of 07.07 cannot be read, they are carried byte for byte from
     ``git show HEAD:python/wpct/reports/equivalence_report.md`` and the section says so. The text
     is deterministic: no wall-clock time and no absolute path. ``references`` is the
-    ``--references`` path as given.
+    ``--references`` path as given; the private copies of the loader CSVs lie outside it, the
+    ``external_evidence`` store and the checkout.
 
     Raises:
-        OutputPathError: The write guard refuses the report path.
+        OutputPathError: The write guard refuses the report path, or the temporary directory for
+            the private copies lies inside the checkout or a store.
         OSError: The report cannot be written, or the carried report cannot be read from git.
     """
     paths = RepoPaths.checkout() if paths is None else paths
-    existing, comparisons, carried = _existing_sections(outcome, result.loader_csvs, paths)
+    existing, comparisons, carried = _existing_sections(
+        outcome, result.loader_csvs, paths, (references, external_evidence)
+    )
     if existing is None:
         blob = show_head_report(paths.repo_root)
         if blob is None:
             raise OSError("the committed report cannot be read from HEAD for the carried sections")
         existing = _strip_section(blob.decode("utf-8"))
     else:
-        result = _with_tolerance(result, compare.count_statuses(comparisons[PROGRAM]))
+        result = _with_tolerance(result, compare.count_statuses(comparisons[PROGRAM]), run_record)
     if references is None or not result.admitted:
         shown = "none admitted"
     else:
-        shown = _shown_path(references, paths, "the --references directory (outside the checkout)")
+        role = "the --references directory (outside the checkout)"
+        shown = _shown_path(references, paths, role)
+        if shown != role:
+            # The path relative to the checkout is checked itself, so where the checkout lies
+            # never changes the report's bytes (AAP 0.4.5).
+            protected = result.protected or ProtectedValues.of(_secret_values())
+            shown = _shown_references(shown, protected)
     section = _qualification_section(
         result, run_record, carried, _not_in_scope(comparisons), paths, shown
     )
@@ -7781,21 +12416,114 @@ _PROG = "python -m wpct qualify"
 _LOG_FORMAT = "%(levelname)s: %(name)s: %(message)s"
 
 
-class _Parser(argparse.ArgumentParser):
-    """An argument parser whose usage errors are one stderr line and exit status 2."""
+#: The diagnostics argparse gives after ``argument NAME: `` that quote no command-line value.
+_ARGUMENT_COUNT_PROBLEM = re.compile(r"expected (?:one|at most one|at least one|\d+) arguments?")
+_NOT_ALLOWED_WITH = "not allowed with argument "
 
-    def error(self, message: str) -> None:  # type: ignore[override]
-        print(f"{self.prog}: error: {' '.join(message.split())}", file=sys.stderr)
-        raise SystemExit(EXIT_BLOCKED)
+
+class UsageParser(argparse.ArgumentParser):
+    """An argument parser whose usage diagnostics never show a value given on the command line.
+
+    argparse quotes the values it rejects: an invalid choice or type, the explicit argument of an
+    option that takes none, an ambiguous or unexpected option and unrecognized arguments. Such a
+    value can be a credential typed by mistake, and once argparse has quoted and escaped it, it
+    takes forms that no masking of its literal text finds. Each diagnostic therefore names the
+    option and the kind of error and leaves the value out (:func:`_usage_without_values`), and
+    unrecognized arguments are counted, never shown. ``qualify`` and the ODA driver share this
+    rule (AAP 0.5.5, 0.6.4). :meth:`usage_error` writes the line: here argparse's ``PROG: error:``
+    line with exit status 2; each program's parser writes its own.
+    """
+
+    def parse_args(  # type: ignore[override]
+        self, args: Sequence[str] | None = None, namespace: argparse.Namespace | None = None
+    ) -> argparse.Namespace:
+        parsed, unrecognized = self.parse_known_args(args, namespace)
+        if unrecognized:
+            self.usage_error(f"unrecognized arguments: {len(unrecognized)} not shown")
+        return parsed
+
+    def error(self, message: str) -> NoReturn:
+        self.usage_error(_usage_without_values(self, message))
+
+    def usage_error(self, problem: str) -> NoReturn:
+        """Write ``problem``, which holds no argument value, as the usage-error line; exit 2."""
+        self.exit(2, f"{self.prog}: error: {problem}\n")
+
+
+def _usage_without_values(parser: argparse.ArgumentParser, message: str) -> str:
+    """argparse's usage ``message`` with every value given on the command line left out.
+
+    A message of a form argparse writes keeps the option it names and the kind of error, without
+    the quoted value: ``argument --mode: invalid choice (choose from probe, control,
+    instrumented)``, ``argument --timeout-seconds: invalid int value``, ``argument --report:
+    ignored explicit argument (it takes no value)``, ``ambiguous option (could match --help,
+    --mode)``. A message that quotes no value, such as a missing required option, is kept as it
+    is. Option names and choices are the parser's, never read from the message, and a message of
+    any other form is replaced whole, so no unforeseen wording can echo a value.
+    """
+    actions = {
+        "/".join(action.option_strings): action
+        for action in parser._actions
+        if action.option_strings
+    }
+    options = {option for action in actions.values() for option in action.option_strings}
+    head, separator, rest = message.partition(": ")
+    if not separator:
+        return "invalid arguments"
+    if head.startswith("argument "):
+        action = actions.get(head.removeprefix("argument "))
+        if action is None:
+            return "invalid arguments"
+        if action.choices is not None and rest.startswith("invalid choice: "):
+            return f"{head}: invalid choice (choose from {', '.join(map(str, action.choices))})"
+        type_name = getattr(action.type, "__name__", None)
+        if type_name is not None and rest.startswith(f"invalid {type_name} value: "):
+            return f"{head}: invalid {type_name} value"
+        if rest.startswith("ignored explicit argument "):
+            return f"{head}: ignored explicit argument (it takes no value)"
+        if _ARGUMENT_COUNT_PROBLEM.fullmatch(rest) or (
+            rest.startswith(_NOT_ALLOWED_WITH) and rest[len(_NOT_ALLOWED_WITH) :] in actions
+        ):
+            return message
+        return f"{head}: invalid value"
+    if head == "the following arguments are required":
+        if all(name in actions for name in rest.split(", ")):
+            return message
+        return "a required argument is missing"
+    if head == "ambiguous option":
+        _given, could, matches = rest.rpartition(" could match ")
+        if could and all(match in options for match in matches.split(", ")):
+            return f"ambiguous option (could match {matches})"
+        return "ambiguous option"
+    if head in ("unexpected option string", "unrecognized arguments"):
+        return f"{head}: not shown"
+    return "invalid arguments"
+
+
+class _Parser(UsageParser):
+    """``qualify``'s parser: a usage error is one redacted stderr line, written by :func:`_fail`,
+    with exit status 2, and it never shows an argument value (:class:`UsageParser`)."""
+
+    def usage_error(self, problem: str) -> NoReturn:
+        raise SystemExit(_fail(problem))
 
 
 def _build_parser() -> _Parser:
     parser = _Parser(
         prog=_PROG,
+        usage=(
+            f"%(prog)s [-h] --program {PROGRAM} --references DIR [--evidence PATH] "
+            "[--external-evidence DIR] [--json PATH] [--report --run-record PATH]"
+        ),
         allow_abbrev=False,
         description=(
             f"Qualify the Python {PROGRAM} port against SAS at full 8-byte precision: run the "
             "production driver in memory, admit the reference evidence and issue one verdict."
+        ),
+        epilog=(
+            f"exit status: {EXIT_PASS} for {EXACT_PASS} or {RESIDUE_PASS}; {EXIT_FAIL} for "
+            f"{FAIL_LOGIC} or {FAIL_NUMERIC}; {EXIT_BLOCKED} for {BLOCKED}, a usage error (one "
+            "stderr line) or an I/O error."
         ),
     )
     parser.add_argument("--program", required=True, metavar="PROGRAM", help=f"only {PROGRAM}")
@@ -7805,41 +12533,110 @@ def _build_parser() -> _Parser:
     parser.add_argument(
         "--evidence",
         metavar="PATH",
-        help="recomputation_evidence.json (default: DIR/recomputation_evidence.json)",
+        help=(
+            "recomputation_evidence.json (default: the file DIR's evidence index binds, "
+            "DIR/recomputation_evidence.json as the driver stages it); an explicit PATH must "
+            "hold the same bytes"
+        ),
     )
     parser.add_argument(
         "--external-evidence",
         metavar="DIR",
         default=os.environ.get("WPCT_EXTERNAL_EVIDENCE") or None,
-        help="the external evidence store (default: $WPCT_EXTERNAL_EVIDENCE)",
+        help=(
+            "the external evidence store of the subject-level files (default: "
+            "$WPCT_EXTERNAL_EVIDENCE; an empty value of either supplies no store). Without a "
+            f"store full admission is {BLOCKED}: the golden folder alone cannot qualify the "
+            "program"
+        ),
     )
     parser.add_argument(
         "--json",
         metavar="PATH",
         dest="json_path",
-        help="also write the result as JSON (created exclusively)",
+        help=(
+            "also write the result as one JSON object to PATH, a new file created exclusively: an "
+            "existing name is refused, never replaced. PATH may not lie inside --references or "
+            "--external-evidence, be the report or the run-record file, or lie inside the "
+            "checkout outside python/wpct/outputs/; a '..' component or a link on its way is "
+            "refused. Every refusal is made before the run"
+        ),
     )
-    parser.add_argument("--report", action="store_true", help="regenerate the equivalence report")
-    parser.add_argument(
-        "--run-record", metavar="PATH", help="the run record, required with --report"
+    report_mode = parser.add_argument_group(
+        "report mode",
+        "--report and --run-record require each other. Together they regenerate "
+        f"{_REPORT_RELATIVE}, which may not lie inside --references or --external-evidence.",
+    )
+    report_mode.add_argument(
+        "--report", action="store_true", help="regenerate the equivalence report"
+    )
+    report_mode.add_argument(
+        "--run-record",
+        metavar="PATH",
+        help=(
+            "the run record, a file outside the checkout, validated before the run, where its "
+            "closeout.tested_sha must also equal HEAD, or nothing is written"
+        ),
     )
     return parser
 
 
+#: The characters that can break an output line or rewrite it: the C0 and C1 controls, line
+#: breaks among them, and the Unicode line and paragraph separators.
+_LINE_BREAKING = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def _one_line(text: str) -> str:
+    """``text`` as one output line: each character that can break or rewrite a line becomes a
+    space and every other character is kept, so no value can forge another line (AAP 0.6.4)."""
+    return _LINE_BREAKING.sub(" ", text)
+
+
 def _fail(message: str) -> int:
-    print(f"{_PROG}: error: {' '.join(_environment_redact(message).split())}", file=sys.stderr)
+    shown = " ".join(_one_line(_environment_redact(message)).split())
+    print(f"{_PROG}: error: {shown}", file=sys.stderr)
     return EXIT_BLOCKED
 
 
 def _inside(path: Path, root: str | os.PathLike[str] | None) -> bool:
+    """Whether the resolved ``path`` is or lies below ``root``, links in ``root`` resolved.
+
+    ``os.path.realpath`` resolves as ``Path.resolve`` does but leaves a symlink loop unresolved
+    instead of raising, so a looping store path, which admission refuses with its reason, is
+    never an exception here.
+    """
     if root is None:
         return False
-    container = Path(os.path.abspath(root)).resolve()
+    container = Path(os.path.realpath(root))
     return path == container or path.is_relative_to(container)
 
 
+def _report_refusal(args: argparse.Namespace, paths: RepoPaths) -> str | None:
+    """Why the report destination is refused before any work, or None (AAP 0.6.4).
+
+    ``qualify`` never writes into either reference store, so the fixed report file may neither be
+    nor lie inside ``--references`` or ``--external-evidence``, compared once links are resolved.
+    """
+    try:
+        resolved = Path(os.path.abspath(paths.report_file)).resolve()
+        for option, root in (
+            ("--references", args.references),
+            ("--external-evidence", args.external_evidence),
+        ):
+            if _inside(resolved, root):
+                return f"the report destination lies inside {option}"
+    except (OSError, RuntimeError):
+        return "the report destination or a reference store cannot be resolved"
+    return None
+
+
 def _json_refusal(target: str, args: argparse.Namespace, paths: RepoPaths) -> str | None:
-    """Why the ``--json`` destination is refused, or None (AAP 0.4.3)."""
+    """Why the ``--json`` destination is refused, or None (AAP 0.4.3).
+
+    Every refusal detectable before the run is made here, so none follows a printed verdict: the
+    placement rules, then the descriptor walk to the parent and the absence of the name
+    (:func:`_vet_exclusive`). The exclusive create still decides at write time.
+    """
     absolute = Path(os.path.abspath(target))
     try:
         resolved = absolute.resolve()
@@ -7856,6 +12653,10 @@ def _json_refusal(target: str, args: argparse.Namespace, paths: RepoPaths) -> st
             check_write_destination(absolute, paths)
         except OutputPathError:
             return "the --json destination lies inside the checkout outside python/wpct/outputs/"
+    try:
+        _vet_exclusive(target)
+    except (OutputPathError, OSError) as exc:
+        return f"cannot write --json: {exc}"
     return None
 
 
@@ -7887,6 +12688,7 @@ def _json_payload(result: QualificationResult) -> bytes:
                 "differing": quantity.differing,
                 "bit_identical": quantity.bit_identical,
                 "finite_matched": quantity.finite_matched,
+                "bit_identical_share": _share(quantity),
                 "max_ulp": quantity.max_ulp,
                 "max_abs": quantity.max_abs,
                 "max_rel": quantity.max_rel,
@@ -7903,7 +12705,9 @@ def _json_payload(result: QualificationResult) -> bytes:
         else dict(result.tolerance_result),
         "criteria": [dataclasses.asdict(criterion) for criterion in result.criteria],
     }
-    return (json.dumps(payload, sort_keys=True, ensure_ascii=True, indent=2) + "\n").encode("ascii")
+    # Strict JSON: every statistic is finite or null, and allow_nan=False refuses any other.
+    text = json.dumps(payload, sort_keys=True, ensure_ascii=True, indent=2, allow_nan=False)
+    return (text + "\n").encode("ascii")
 
 
 def _print_result(result: QualificationResult) -> None:
@@ -7919,18 +12723,41 @@ def _print_result(result: QualificationResult) -> None:
         f"matched_missing_cells: {result.totals.matched_missing}",
         f"max_ulp_distance: {_statistic(result.totals.max_ulp)}",
         *(f"quantity: {_quantity_line(quantity)}" for quantity in result.quantities),
-        *(f"reason: {reason.kind}: {' '.join(reason.text.split())}" for reason in result.reasons),
+        *(
+            f"reason: {reason.kind}: {' '.join(_one_line(reason.text).split())}"
+            for reason in result.reasons
+        ),
     ]
-    print("\n".join(lines))
+    # One key: value line each: a value such as the --references path as given cannot break its
+    # line or forge another (AAP 0.6.4).
+    print("\n".join(_one_line(line) for line in lines))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run ``python -m wpct qualify`` on ``argv`` (``sys.argv[1:]`` when None), without the word
     ``qualify``; return 0 (a PASS), 1 (a FAIL) or 2 (BLOCKED, a usage error or an I/O error).
 
-    The order is fixed: parse; in report mode read and validate the run record; run the production
-    driver; admit and compare; print the result; write ``--json``; write the report.
+    The order is fixed: parse; in report mode refuse a report destination inside either reference
+    store, then read and validate the run record and refuse it when it names no tested revision,
+    git cannot give ``HEAD`` or ``HEAD`` differs; refuse a ``--json`` destination; run the
+    production driver; admit and compare; refuse a run record holding a subject value of the
+    admitted store; print the result; write ``--json``; write the report.
+
+    Evidence faults are reasons of the failure table. An I/O, path or parser error that no step
+    turns into a reason or its own message, such as qualify's private copies that cannot be
+    placed, made or removed, ends the run with one redacted stderr line and exit 2, never a
+    traceback (AAP 0.6.4).
     """
+    try:
+        return _main(argv)
+    except (
+        OSError, ValueError, OverflowError, RuntimeError, InputDataError, OutputPathError
+    ) as exc:
+        return _fail(f"qualification stopped: {type(exc).__name__}: {exc}")
+
+
+def _main(argv: Sequence[str] | None) -> int:
+    """The steps of :func:`main`, in its fixed order."""
     try:
         args = _build_parser().parse_args(list(sys.argv[1:] if argv is None else argv))
     except SystemExit as exc:
@@ -7939,17 +12766,47 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _fail(f"--program accepts only {PROGRAM}")
     if not args.references.strip():
         return _fail("--references must not be empty")
-    if args.report != bool(args.run_record):
+    for option, value in (
+        ("--evidence", args.evidence),
+        ("--json", args.json_path),
+        ("--run-record", args.run_record),
+    ):
+        if value is not None and not value.strip():
+            return _fail(f"{option} must not be empty")
+    if args.report != (args.run_record is not None):
         return _fail("--report and --run-record require each other")
+    if args.external_evidence is not None and not args.external_evidence.strip():
+        # An empty value supplies no store, as an empty $WPCT_EXTERNAL_EVIDENCE does, and is never
+        # the working directory: the full-form replay passes --external-evidence
+        # "$WPCT_EXTERNAL_EVIDENCE", which gives BLOCKED (row 5) where that store is unavailable.
+        args.external_evidence = None
     logging.basicConfig(level=logging.WARNING, format=_LOG_FORMAT, stream=sys.stderr)
     paths = RepoPaths.checkout()
     run_record = None
     if args.report:
+        refusal = _report_refusal(args, paths)
+        if refusal is not None:
+            return _fail(refusal)
         try:
             run_record = read_run_record(args.run_record, paths=paths)
         except ValueError as exc:
             return _fail(str(exc))
-    if args.json_path:
+        # The tested revision needs only the run record and git, so a report that cannot be bound
+        # to HEAD is refused here, before any verdict is printed (AAP 0.4.5, 0.7.3).
+        if run_record.tested_sha is None:
+            return _fail(
+                "the run record names no tested revision (closeout.tested_sha), so the report "
+                "cannot be bound to HEAD"
+            )
+        head, problem = resolve_head(paths.repo_root)
+        if head is None:
+            return _fail(
+                "HEAD cannot be determined, so it cannot be checked against the run record's "
+                f"tested revision: {problem}"
+            )
+        if run_record.tested_sha != head:
+            return _fail("HEAD differs from the run record's tested revision")
+    if args.json_path is not None:
         refusal = _json_refusal(args.json_path, args, paths)
         if refusal is not None:
             return _fail(refusal)
@@ -7962,23 +12819,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_record=run_record,
         paths=paths,
     )
-    if args.json_path:
-        result = _with_tolerance(result, tolerance_result(outcome[1], result.loader_csvs, paths))
+    if result.run_record_problem is not None:
+        # The run record holds a subject value of the admitted store, so it is invalid: neither the
+        # stdout lines, nor --json with its recorded criteria, nor the report is written (AAP 0.8.3).
+        return _fail(result.run_record_problem)
+    if args.json_path is not None:
+        stores = (args.references, args.external_evidence)
+        result = _with_tolerance(
+            result, tolerance_result(outcome[1], result.loader_csvs, paths, stores), run_record
+        )
     _print_result(result)
-    if args.json_path:
+    if args.json_path is not None:
         try:
             create_exclusive(args.json_path, _json_payload(result))
         except (OutputPathError, OSError) as exc:
             return _fail(f"cannot write --json: {exc}")
     if args.report:
-        if result.run_record_problem is not None:
-            return _fail(result.run_record_problem)
-        head = provenance.head_commit(paths.repo_root)
-        if run_record is None or run_record.tested_sha != head:
-            return _fail("HEAD differs from the run record's tested revision")
         try:
             write_qualification_report(
-                result, run_record, outcome, paths=paths, references=args.references
+                result,
+                run_record,
+                outcome,
+                paths=paths,
+                references=args.references,
+                external_evidence=args.external_evidence,
             )
         except (OutputPathError, OSError) as exc:
             return _fail(f"cannot write the report: {exc}")
