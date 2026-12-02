@@ -16,9 +16,11 @@ Run from ``python/wpct/``::
 This script is the only code that talks to SAS. No ``wpct`` module imports it, and saspy is imported
 only by the worker process (:func:`_worker_main`), so ``--help``, ``--stage-only`` and every
 precondition run without saspy. Every check of a capture is a function of :mod:`wpct.qualify`, the
-shared component; this script owns the session and its supervision, the transfers and their
-hashing, the control copy, the settings copy, the HEX16 job, redaction with the secret and subject
-scans, and staging. Promotion into the checkout is an operator step and never done here.
+shared component, reached only through the names its ``__all__`` declares and, for native files,
+its seam ``_read_native``, so no check is restated here; this script owns the session and its
+supervision, the transfers and their hashing, the control copy, the settings copy, the HEX16 job,
+redaction with the secret and subject scans, and staging. Promotion into the checkout is an
+operator step and never done here.
 
 Exit status
 -----------
@@ -97,7 +99,6 @@ _IOM_PORT = 8591
 _SESSION_ENCODING = "utf-8"
 _AUTHKEY = "oda"
 _MIN_JAVA_UPDATE = 162
-_SASPY_FIRST_INSTALL = ">=5.0,<6"
 #: ``BEST16.`` writes at most 16 significant digits, the CSV contract of the committed references.
 _NUMFMT = "BEST16."
 
@@ -508,52 +509,29 @@ def _check_authinfo() -> None:
         raise _refuse("~/.authinfo is not a regular file of mode 600")
 
 
-def _requirement_lines(data: bytes) -> list[str]:
-    lines = []
-    for raw in data.decode("utf-8").splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if line:
-            lines.append(line)
-    return lines
-
-
 def _check_pins(repo: RepoPaths) -> dict[str, str]:
     """Every pin of requirements.txt and requirements-sas.txt against the installed versions.
 
-    An exact pin must equal the installed version; the first-install line ``saspy>=5.0,<6`` must
-    contain it. Returns the name-to-version map the manifest records as ``python.dependencies``.
+    The pins are :func:`wpct.qualify.requirement_pins`, the inventory admission holds the
+    manifest's ``python.dependencies`` to: an exact pin must equal the installed version, and the
+    first-install line ``saspy>=5.0,<6`` must contain it. requirements-sas.txt must pin the SAS
+    tooling for a capture. Returns the name-to-version map the manifest records as
+    ``python.dependencies``.
     """
-    from packaging.requirements import InvalidRequirement, Requirement
-
-    versions: dict[str, str] = {}
+    pins = qualify.requirement_pins(repo)
     problems: list[str] = []
-    for relative in (_REQUIREMENTS, _REQUIREMENTS_SAS):
-        data = qualify.read_contained(repo.repo_root, relative)
-        for line in _requirement_lines(data):
-            try:
-                requirement = Requirement(line)
-            except InvalidRequirement:
-                problems.append(f"{relative} holds a line that is not a requirement")
-                continue
-            try:
-                installed = importlib.metadata.version(requirement.name)
-            except importlib.metadata.PackageNotFoundError:
-                problems.append(f"{requirement.name} is pinned in {relative} but not installed")
-                continue
-            exact = [spec for spec in requirement.specifier if spec.operator == "=="]
-            if exact and str(requirement.specifier) != f"=={installed}":
-                problems.append(
-                    f"{requirement.name} {installed} differs from its pin {requirement.specifier}"
-                )
-            elif not exact and (
-                str(requirement.specifier) != str(Requirement(f"x{_SASPY_FIRST_INSTALL}").specifier)
-                or not requirement.specifier.contains(installed, prereleases=True)
-            ):
-                problems.append(
-                    f"{requirement.name} {installed} is outside {_SASPY_FIRST_INSTALL}, the only "
-                    "range pin allowed"
-                )
-            versions[requirement.name] = installed
+    if not any(pin.source == _REQUIREMENTS_SAS for pin in pins):
+        problems.append(f"{_REQUIREMENTS_SAS} pins no package")
+    versions: dict[str, str] = {}
+    for pin in pins:
+        try:
+            installed = importlib.metadata.version(pin.name)
+        except importlib.metadata.PackageNotFoundError:
+            problems.append(f"{pin.name} is pinned in {pin.source} but not installed")
+            continue
+        if not pin.admits(installed):
+            problems.append(f"{pin.name} {installed} does not meet its pin {pin.specifier}")
+        versions[pin.name] = installed
     if problems:
         raise _refuse("; ".join(problems))
     return dict(sorted(versions.items()))
@@ -780,14 +758,14 @@ def _default_work_dir(repo: RepoPaths) -> str:
     """A new ``tempfile.mkdtemp`` directory, the work root of a run given no ``--work-dir``.
 
     Its parent is the first existing candidate :mod:`tempfile` would choose (``$TMPDIR``,
-    ``$TEMP``, ``$TMP``, ``/tmp``, ...; ``qualify._scratch_candidates``), found without tempfile's
+    ``$TEMP``, ``$TMP``, ``/tmp``, ...; ``qualify.scratch_candidates``), found without tempfile's
     write probe. The candidate is resolved and refused when it lies inside the checkout before
     anything is written there, and ``mkdtemp`` is given the resolved parent, so the new root has
     no link component; a candidate that cannot hold it gives way to the next.
     """
     checkout = repo.repo_root.resolve()
     failure: OSError | None = None
-    for candidate in qualify._scratch_candidates():
+    for candidate in qualify.scratch_candidates():
         if not os.path.isdir(candidate):
             continue
         parent = Path(os.path.realpath(candidate))
@@ -922,7 +900,7 @@ def _settings_copy(launcher: bytes, attempt_remote: str) -> bytes:
         raise _refuse("the launcher's settings block lacks wpct_repo, wpct_workdir or wpct_numfmt")
     uploaded = "\n".join(lines).encode("latin-1")
     # The admission check of the settings copy, applied before the upload.
-    problems = qualify._settings_problems(
+    problems = qualify.settings_copy_problems(
         launcher, uploaded, qualify.launcher_settings_diff(launcher, uploaded), _NUMFMT
     )
     if problems:
@@ -1472,8 +1450,8 @@ def _launcher_job_code(attempt_remote: str) -> str:
 #: bits, for a missing value. ``%wpct_oda_replica`` refits one stratum's PROC GLM on its saved input
 #: with the recorded WHERE, CLASS and MODEL texts plus XPX and INVERSE. The texts are data, never
 #: code: every ``glm_nobs`` row of the stratum must record the same texts, each matching the pinned
-#: fit's pattern (``qualify._GLM_TEXT_PATTERNS``, by ``PRXMATCH``), or an ERROR record refuses the
-#: fit. The fit then runs the pinned statements those texts equal (``qualify._GLM_STATEMENTS``),
+#: fit's pattern (:func:`wpct.qualify.pinned_glm_statement`, by ``PRXMATCH``), or an ERROR record
+#: refuses the fit. The fit then runs the pinned statements those texts equal (the same function),
 #: which ``_pinned_replica`` writes into the macro. The session runs with
 #: VALIDVARNAME=ANY, under which the XPX and InvXPX columns are named after the parameters
 #: (``TRTPN 54``); the replica creates them under V7 (``TRTPN_54``), so every column has a name the
@@ -1779,8 +1757,9 @@ def _pinned_replica(macros: str) -> str:
     each recorded text must match (``@GLM_<TEXT>_RE@``, inside a single-quoted PRX literal) and the
     statement the fit runs (``@GLM_<TEXT>@``)."""
     for key in ("where", "class", "model"):
-        macros = macros.replace(f"@GLM_{key.upper()}_RE@", qualify._GLM_TEXT_PATTERNS[key])
-        macros = macros.replace(f"@GLM_{key.upper()}@", qualify._GLM_STATEMENTS[key])
+        pattern, statement = qualify.pinned_glm_statement(key)
+        macros = macros.replace(f"@GLM_{key.upper()}_RE@", pattern)
+        macros = macros.replace(f"@GLM_{key.upper()}@", statement)
     return macros
 
 
@@ -1828,14 +1807,9 @@ def _hex16_job_code(
 
 # --- Reading the driver's and the launcher's records from SAS logs ---------------------------------
 
-#: The environment records are parsed by qualify, so the manifest's ``sas`` block and its
-#: corroboration on admission read the same records (AAP 0.8.4).
-_ENV_RELEASE = qualify._ENV_RELEASE
-_ENV_OPTIONS = qualify._ENV_OPTIONS
-
 
 def _log_lines(text: str) -> list[str]:
-    return qualify._text_lines(text)
+    return qualify.text_lines(text)
 
 
 def _oda_values(text: str, key: str) -> list[str]:
@@ -2175,13 +2149,12 @@ class _Worker:
         # The parent redacts worker.log with the session home and its account too; it keeps the
         # value in memory only.
         self.events.emit(event="info", op="session", oda_home=self.oda_home)
-        facts = {}
-        release = next((m for line in _log_lines(log) if (m := _ENV_RELEASE.match(line))), None)
-        options = next((m for line in _log_lines(log) if (m := _ENV_OPTIONS.match(line))), None)
-        if release is not None:
-            facts.update(sysvlong=release["sysvlong"], sysencoding=release["sysencoding"])
-        if options is not None:
-            facts.update(encoding=options["encoding"], locale=options["locale"])
+        # The environment records are parsed by qualify, so the manifest's ``sas`` block and its
+        # corroboration on admission read the same records (AAP 0.8.4).
+        environment = _environment(log)
+        facts = {
+            key: environment[key] for key in _ENVIRONMENT_KEYS if environment[key] is not None
+        }
         facts["syshostname"] = _hostname(log)
         self.facts.update(facts)
         if str(facts.get("sysencoding", "")).lower() != _SESSION_ENCODING:
@@ -3121,7 +3094,7 @@ class _WorkerOutput:
     def data(self) -> bytes:
         kept = b"".join(self.lines)
         if self.dropped:
-            dropped = qualify._count(
+            dropped = qualify.count_phrase(
                 self.dropped,
                 "more byte of worker output was not kept",
                 "more bytes of worker output were not kept",
@@ -3346,7 +3319,9 @@ def _supervise(attempt: _Dir, job_seconds: int, redactor: _Redactor) -> _Supervi
         if survivors:
             seen.survived = True
             seen.errors.append(
-                qualify._count(len(survivors), "process of the worker", "processes of the worker")
+                qualify.count_phrase(
+                    len(survivors), "process of the worker", "processes of the worker"
+                )
                 + " survived SIGKILL: pid "
                 + ", ".join(str(member.pid) for member in survivors)
             )
@@ -3408,7 +3383,7 @@ def _offending_records(
     (:meth:`wpct.qualify.ProtectedValues.held_by`), is never quoted; it still counts and keeps its
     line number.
     """
-    lines = qualify._text_lines(text)
+    lines = qualify.text_lines(text)
     protected = qualify.ProtectedValues.of(
         (redactor.user, redactor.password), (*redactor.subject_values, *subjects)
     )
@@ -3423,7 +3398,7 @@ def _offending_records(
         shown.append(f"the {log} log, line {number}: {quoted}")
     hidden = len(numbers) - _SHOWN_RECORDS
     if hidden > 0:
-        such = qualify._count(hidden, "more such line is", "more such lines are")
+        such = qualify.count_phrase(hidden, "more such line is", "more such lines are")
         shown.append(f"the {log} log: {such} not quoted")
     return tuple(shown)
 
@@ -3488,32 +3463,34 @@ def _attempt_record_problem(record: object, attempt_id: str) -> str | None:
     return None
 
 
-def _parse_native(data: bytes) -> qualify.NativeTable | None:
-    """Parse native bytes, exactly as they were hashed, through the seam ``qualify._read_native``.
+def _parse_native(name: str, data: bytes) -> qualify.NativeTable | None:
+    """Parse the bytes of the native file ``name``, exactly as they were hashed, through the seam
+    ``qualify._read_native``.
 
-    pyreadstat reads only by path, so the bytes go to an anonymous memory file (Linux
-    ``memfd_create``), sealed against every write, resize and further seal, which the seam then
-    reads through ``/proc/self/fd``: what is parsed is exactly what was hashed, no file is opened
-    again by name, and nothing is written to disk. ``None`` when the bytes do not parse.
+    pyreadstat reads only by path, so the bytes go to qualify's sealed anonymous memory file
+    (:func:`wpct.qualify.sealed_memory_file`, Linux ``memfd_create``), which the seam reads
+    through ``/proc/self/fd``: what is parsed is exactly what was hashed, no file is opened again
+    by name, and nothing is written to disk. qualify has no named-file fallback, so the bytes never
+    stand in a named file. ``None`` when the bytes do not parse (the seam's ``InputDataError``),
+    which the caller reports as a capture condition.
 
     Raises:
-        OSError: The memory file cannot be made, filled or sealed; the driver's own failure,
-            never a fault of the file.
+        OSError: The memory file cannot be made, filled, sealed or reached, the platform having
+            no ``memfd_create`` included; the driver's own failure, never a fault of the file.
+        RuntimeError: The reader failed otherwise, for example pyreadstat cannot be imported: a
+            tool failure, never a fault of the file, which ends the run with exit 2. The message
+            names the file by ``name``, the driver's own name for a pinned download, and gives the
+            failure's class and text; the failure is the cause.
     """
-    seals = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
-    descriptor = os.memfd_create("wpct-native", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
-    try:
-        view = memoryview(data)
-        while view:
-            written = os.write(descriptor, view)
-            view = view[written:]
-        fcntl.fcntl(descriptor, fcntl.F_ADD_SEALS, seals)
+    with qualify.sealed_memory_file(data, "wpct-native.sas7bdat") as path:
         try:
-            return qualify._read_native(f"/proc/self/fd/{descriptor}")
-        except Exception:  # noqa: BLE001 - unparseable native bytes are a reported condition
+            return qualify._read_native(path)
+        except InputDataError:
             return None
-    finally:
-        os.close(descriptor)
+        except Exception as exc:
+            raise RuntimeError(
+                f"the native file {message_path(name)} cannot be read: {type(exc).__name__}: {exc}"
+            ) from exc
 
 
 #: The downloaded files that are tables: native files, and the CSV exports, HEX16 files and
@@ -3525,10 +3502,10 @@ def _table_rows(name: str, data: bytes) -> int | None:
     """The data rows of a downloaded table file, counted as staging counts them: a native file's
     observations, a CSV's records below its header; ``None`` when the bytes do not parse."""
     if name.endswith(".sas7bdat"):
-        native = _parse_native(data)
+        native = _parse_native(name, data)
         return None if native is None else len(native.frame)
     try:
-        return len(qualify._parse_csv(data)[1])
+        return len(qualify.parse_csv(data)[1])
     except ValueError:
         return None
 
@@ -3600,14 +3577,17 @@ class _Attempt:
         if data is None:
             return None
         if name not in self.natives:
-            self.natives[name] = _parse_native(data)
+            self.natives[name] = _parse_native(name, data)
         return self.natives[name]
 
     def hex_table(self, role: str, table: str) -> tuple[qualify.HexTable | None, tuple[str, ...]]:
         data = self.raw.get(_hex16_name(table))
         if data is None:
             return None, (f"{_hex16_name(table)} is missing",)
-        return qualify.parse_hex16_file(data, _spec(role).key)
+        spec = _spec(role)
+        return qualify.parse_hex16_file(
+            data, spec.key, declared_columns=[column.name for column in spec.columns]
+        )
 
     def close(self) -> None:
         self.directory.close()
@@ -3686,12 +3666,12 @@ def _catalog(
     The catalog is SAS output, so its defects are acceptance problems, never errors: a missing or
     unparseable file, or one without ``_CATALOG_STEP``'s header, gives no catalog (``None``); a row
     outside ``WPCTCAP``, or one naming no SAS member, column name, type or storage width SAS stores
-    (``qualify._catalog_column``), is left out and counted. Messages give row numbers, never values.
+    (``qualify.catalog_column``), is left out and counted. Messages give row numbers, never values.
     """
     if data is None:
         return None, (f"{_COLUMNS_CSV} is missing",)
     try:
-        header, records = qualify._parse_csv(data)
+        header, records = qualify.parse_csv(data)
     except ValueError as exc:
         return None, (f"{_COLUMNS_CSV} {exc}",)
     if tuple(header) != _CATALOG_COLUMNS:
@@ -3700,13 +3680,13 @@ def _catalog(
     malformed: list[int] = []
     for number, record in enumerate(records, start=1):
         value = dict(zip(header, record, strict=True))
-        column = qualify._catalog_column(
+        column = qualify.catalog_column(
             {"column": value["name"], "type": value["type"], "length": value["length"]}
         )
         if (
             column is None
             or value["libname"] != _CATALOG_LIBRARY
-            or not qualify._SAS_NAME.fullmatch(value["memname"])
+            or not qualify.is_sas_name(value["memname"])
         ):
             malformed.append(number)
             continue
@@ -3757,7 +3737,7 @@ def _instrumented_conditions(
     for name, text in (("session", session), ("program", program), ("HEX16", hex16)):
         numbers = qualify.error_lines(text)
         if numbers:
-            lines = qualify._count(
+            lines = qualify.count_phrase(
                 len(numbers), "line beginning ERROR stands", "lines beginning ERROR stand"
             )
             error_problems.append(f"{lines} in the {name} log")
@@ -3767,7 +3747,7 @@ def _instrumented_conditions(
         numbers = qualify.row_count_warnings(text)
         if numbers:
             warning_problems.append(
-                f"the {name} log holds {qualify._count(len(numbers), 'row-count warning')}"
+                f"the {name} log holds {qualify.count_phrase(len(numbers), 'row-count warning')}"
             )
             warning_problems.extend(
                 _offending_records(name, text, numbers, capture.redactor, subjects)
@@ -3782,22 +3762,36 @@ def _instrumented_conditions(
     )
     row_problems: list[str] = []
     hex_problems: list[str] = []
+    shape_problems: list[str] = []
     length_problems: list[str] = list(catalog_problems)
     for spec_role, table, stratum in _role_tables(role):
         expected = _spec(spec_role).expected_rows(cardinality, stratum or None)
         native = capture.native(table)
         hex_table, problems = capture.hex_table(spec_role, table)
         hex_problems.extend(f"{table}: {problem}" for problem in problems)
+        if native is not None:
+            # qualify's one Shapes rule (AAP 0.5.6): the native names, types, keys and rows per
+            # stratum against REFERENCE_TABLES, which admission applies again to a staged final.
+            shape_problems.extend(
+                qualify.table_shape(
+                    table,
+                    _spec(spec_role),
+                    native,
+                    cardinality,
+                    hex_table=hex_table,
+                    stratum=stratum,
+                ).problems
+            )
         if native is None:
             row_problems.append(f"{table}: the native file is missing or unreadable")
         elif len(native.frame) != expected:
             row_problems.append(
-                f"{table}: the native file has {qualify._count(len(native.frame), 'row')}, "
+                f"{table}: the native file has {qualify.count_phrase(len(native.frame), 'row')}, "
                 f"not {expected}"
             )
         if hex_table is not None and hex_table.rows != expected:
             row_problems.append(
-                f"{table}: the HEX16 file has {qualify._count(hex_table.rows, 'row')}, "
+                f"{table}: the HEX16 file has {qualify.count_phrase(hex_table.rows, 'row')}, "
                 f"not {expected}"
             )
         if (
@@ -3810,6 +3804,7 @@ def _instrumented_conditions(
             )
     conditions.append(_Condition("row counts", tuple(row_problems)))
     conditions.append(_Condition("HEX16 files", tuple(hex_problems)))
+    conditions.append(_Condition("shapes", tuple(shape_problems)))
     if role == "final":
         conditions.append(_Condition("storage lengths", tuple(length_problems)))
     csv_problems: list[str] = []
@@ -3892,8 +3887,8 @@ def _instrumented_conditions(
             tuple(
                 # The rejecting class is the row-count warnings, so its records are those quoted
                 # under that condition.
-                f"{qualify._count(len(warnings.rejecting), 'warning rejects', 'warnings reject')} "
-                "the capture: the row-count warnings quoted under 'no row-count warnings'"
+                qualify.count_phrase(len(warnings.rejecting), "warning rejects", "warnings reject")
+                + " the capture: the row-count warnings quoted under 'no row-count warnings'"
                 for _ in [0]
                 if warnings.rejecting
             ),
@@ -3948,7 +3943,7 @@ def _settings_condition(capture: _Attempt) -> tuple[str, ...]:
     if qualify.blob_sha256(tested, _LAUNCHER, RepoPaths.checkout().repo_root) != _sha256(launcher):
         return ("the launcher the attempt used is not the committed blob at its revision",)
     return tuple(
-        qualify._settings_problems(
+        qualify.settings_copy_problems(
             launcher, uploaded, raw_diff, _NUMFMT, attempt=capture.attempt_id
         )
     )
@@ -3963,7 +3958,7 @@ def _pair_problems(
     for spec_role, table, stratum in _role_tables(attempt.role):
         hex_table, _ = attempt.hex_table(spec_role, table)
         problems.extend(
-            qualify._native_cross_check(
+            qualify.native_cross_check(
                 table, _spec(spec_role), stratum, hex_table, attempt.native(table), decoder
             )
         )
@@ -3976,8 +3971,8 @@ _PROBE_FINISHED = re.compile(r"^NOTE: \(WPCT ODA\) Probe finished with SYSCC=(.*
 def _probe_syscc(probe_log: str) -> int | None:
     """The SYSCC of the probe job's final ``Probe finished with SYSCC=`` record (AAP 0.5.1), the
     one its completion condition reads; ``None`` when there is no record or it prints no integer."""
-    values = [m[1] for line in qualify._text_lines(probe_log) if (m := _PROBE_FINISHED.match(line))]
-    return qualify._syscc_value(values[-1]) if values else None
+    values = [m[1] for line in qualify.text_lines(probe_log) if (m := _PROBE_FINISHED.match(line))]
+    return qualify.syscc_value(values[-1]) if values else None
 
 
 def _warning_inventory(logs: Iterable[tuple[str, str | None]]) -> dict[str, list[str] | None]:
@@ -3990,7 +3985,7 @@ def _warning_inventory(logs: Iterable[tuple[str, str | None]]) -> dict[str, list
     return {
         name: None
         if text is None
-        else [line for line in qualify._text_lines(text) if line.startswith("WARNING")]
+        else [line for line in qualify.text_lines(text) if line.startswith("WARNING")]
         for name, text in logs
     }
 
@@ -4000,7 +3995,7 @@ def _probe_conditions(probe_log: str | None, redactor: _Redactor) -> list[_Condi
     it read: the final completion record, the ERROR lines or the GLM's observation count."""
     if probe_log is None:
         return [_Condition("probe log", ("the probe job wrote no log",))]
-    lines = qualify._text_lines(probe_log)
+    lines = qualify.text_lines(probe_log)
 
     def last(prefix: str) -> list[int]:
         return [n for n, line in enumerate(lines, 1) if line.startswith(prefix)][-1:]
@@ -4035,7 +4030,7 @@ def _probe_conditions(probe_log: str | None, redactor: _Redactor) -> list[_Condi
         _Condition(
             "no ERROR lines",
             (
-                qualify._count(len(errors), "line beginning ERROR", "lines beginning ERROR"),
+                qualify.count_phrase(len(errors), "line beginning ERROR", "lines beginning ERROR"),
                 *_offending_records("probe", probe_log, errors, redactor),
             )
             if errors
@@ -4075,10 +4070,7 @@ _EVIDENCE_INDEX = "evidence_index.csv"
 _MANIFEST = "manifest.json"
 _EVIDENCE_JSON = "recomputation_evidence.json"
 _FINDINGS_CSV = "triage_findings.csv"
-_TABLE_FORMATS = ("sas7bdat", "csv", "hex16")
 _SUBJECT_COLUMNS = ("STUDYID", "USUBJID")
-#: The manifest keys of the two committed CSVs that are no SAS table, as admission checks them.
-_CSV_KEYS = qualify._CSV_FILE_KEYS
 
 
 @dataclass
@@ -4164,19 +4156,6 @@ def _csv_bytes(header: Sequence[str], rows: Iterable[Sequence[str]]) -> bytes:
     return buffer.getvalue().encode("ascii")
 
 
-def _text_columns(data: bytes) -> list[dict[str, Any]]:
-    """Column metadata of a CSV that is no SAS table: character, as wide as its widest field."""
-    header, records = qualify._parse_csv(data)
-    return [
-        {
-            "name": name,
-            "type": "char",
-            "length": max([1, len(name), *(len(record[position]) for record in records)]),
-        }
-        for position, name in enumerate(header)
-    ]
-
-
 def _table_columns(
     fmt: str, data: bytes, native: qualify.NativeTable, key: Sequence[str]
 ) -> list[dict[str, Any]]:
@@ -4189,7 +4168,7 @@ def _table_columns(
         return [{"name": c.name, "type": c.type, "length": c.length} for c in native.columns]
     keys = {name.upper() for name in key}
     columns = []
-    for name in qualify._parse_csv(data)[0]:
+    for name in qualify.parse_csv(data)[0]:
         column = native_columns.get(name.upper())
         if fmt == "hex16" and name.upper() not in keys:
             columns.append({"name": name, "type": "char", "length": 16})
@@ -4230,7 +4209,7 @@ def _table_entry(binding: qualify.EvidenceBinding, attempt: _Attempt, final: _At
     if native is None:
         raise _refuse(f"the native {table} table is unavailable to describe its files")
     key = list(_spec("glm_input" if binding.role == "glm_input" else binding.role).key)
-    rows = len(native.frame) if binding.format == "sas7bdat" else len(qualify._parse_csv(data)[1])
+    rows = len(native.frame) if binding.format == "sas7bdat" else len(qualify.parse_csv(data)[1])
     columns = _table_columns(binding.format, data, native, key)
     return _Entry(binding, attempt.attempt_id, name, data, rows=rows, columns=columns, keys=key)
 
@@ -4311,9 +4290,9 @@ def _stage_entries(
             data = triage[name]
             entry = _Entry(binding, final.attempt_id, name, data)
             if binding.format == "csv":
-                entry.rows = len(qualify._parse_csv(data)[1])
-                entry.columns = _text_columns(data)
-                entry.keys = list(_CSV_KEYS[binding.role])
+                entry.rows = len(qualify.parse_csv(data)[1])
+                entry.columns = qualify.metadata_csv_columns(data)
+                entry.keys = list(qualify.CSV_FILE_KEYS[binding.role])
             entries.append(entry)
         elif binding.role == "external_columns":
             data = _external_columns(final)
@@ -4323,9 +4302,9 @@ def _stage_entries(
                     final.attempt_id,
                     _EXTERNAL_COLUMNS,
                     data,
-                    rows=len(qualify._parse_csv(data)[1]),
-                    columns=_text_columns(data),
-                    keys=list(_CSV_KEYS["external_columns"]),
+                    rows=len(qualify.parse_csv(data)[1]),
+                    columns=qualify.metadata_csv_columns(data),
+                    keys=list(qualify.CSV_FILE_KEYS["external_columns"]),
                 )
             )
         elif binding.role == "launcher_uploaded":
@@ -4372,7 +4351,7 @@ def _scan_entries(entries: Sequence[_Entry], redactor: _Redactor) -> tuple[list[
         subjects = redactor.subject_hits(entry.data)
         if subjects:
             problems.append(
-                f"{shown} holds {qualify._count(subjects, 'subject value')} of css_anadata"
+                f"{shown} holds {qualify.count_phrase(subjects, 'subject value')} of css_anadata"
             )
         names = [column["name"].upper() for column in entry.columns or []]
         if any(column in names for column in _SUBJECT_COLUMNS):
@@ -4462,7 +4441,7 @@ def _manifest(
     bridge, problems = qualify.compute_bridge(program, listing, paths=RepoPaths.checkout())
     if bridge is None:
         return None, [
-            qualify._reason("5", f"historical bridge: {problem}")
+            qualify.row_reason("5", f"historical bridge: {problem}")
             for problem in problems or ("the bridge cannot be computed",)
         ]
     warnings = _warnings(final, control)
@@ -4470,8 +4449,10 @@ def _manifest(
     session_entry = next(
         e for e in entries if (e.binding.run, e.binding.role) == ("final", "session_log")
     )
-    files = [entry.manifest_entry() for entry in entries if entry.binding.format in _TABLE_FORMATS]
-    index_header_rows = len(qualify._parse_csv(index)[1])
+    files = [
+        entry.manifest_entry() for entry in entries if entry.binding.format in qualify.TABLE_FORMATS
+    ]
+    index_header_rows = len(qualify.parse_csv(index)[1])
     files.append(
         {
             "path": _EVIDENCE_INDEX,
@@ -4479,8 +4460,8 @@ def _manifest(
             "sha256": _sha256(index),
             "rows": index_header_rows,
             "format": "csv",
-            "keys": list(qualify._INDEX_KEYS),
-            "columns": _text_columns(index),
+            "keys": list(qualify.INDEX_KEYS),
+            "columns": qualify.metadata_csv_columns(index),
             "committed": True,
         }
     )
@@ -4554,7 +4535,7 @@ def _manifest(
     if evidence is not None:
         manifest["evidence"] = {"path": evidence.path, "sha256": evidence.sealed()[1]}
     invalid = [
-        qualify._reason("2", f"the staged manifest is invalid: {reason.text}")
+        qualify.row_reason("2", f"the staged manifest is invalid: {reason.text}")
         for reason in qualify.validate_manifest(manifest)
     ]
     if invalid:
@@ -4591,7 +4572,7 @@ def _withheld_metadata(redactor: _Redactor, data: bytes, shown: str) -> list[qua
         raise _refuse(f"staging withheld {shown}: it would hold {', '.join(hits)}")
     if redactor.subject_hits(data):
         return [
-            qualify._reason(
+            qualify.row_reason(
                 "5", f"staging withheld {shown}: it would hold subject values of css_anadata"
             )
         ]
@@ -4629,7 +4610,7 @@ def _build_stage(
         raise _refuse("staging withheld files: " + "; ".join(secrets_found))
     if problems:
         return None, [
-            qualify._reason("5", f"staging withheld a file: {problem}") for problem in problems
+            qualify.row_reason("5", f"staging withheld a file: {problem}") for problem in problems
         ]
     name = f"{_STAGE}.candidate-{secrets.token_hex(6)}"
     with (
@@ -4678,7 +4659,7 @@ def _external_bytes(stage: _Dir) -> dict[str, bytes]:
 
 #: The fields the live session must share with the bound control before any upload; after the run
 #: and at binding, :func:`wpct.qualify.environment_agreement` compares the program logs themselves.
-_ENVIRONMENT_KEYS = tuple(key for key, _record in qualify._BOUND_ENVIRONMENT["control"])
+_ENVIRONMENT_KEYS = qualify.bound_environment_fields("control")
 
 
 def _bind_control(root: _Dir, control_id: str, inputs: Mapping[str, Any]) -> _Attempt:
@@ -4727,7 +4708,7 @@ def _launcher_diff(old: str, new: str, repo: RepoPaths) -> bytes:
 def _blob_at(revision: str, relative: str, repo: RepoPaths) -> bytes:
     """``git cat-file blob <revision>:<relative>`` through the shared git interface; a refusal
     that says why when git cannot show it."""
-    shown = qualify._blob_run(revision, relative, repo.repo_root)
+    shown = qualify.revision_blob(revision, relative, repo.repo_root)
     if shown is None:
         raise _refuse(f"{relative} cannot be read at the capture revision: no revision name")
     if not shown.ok:
@@ -4771,7 +4752,7 @@ def _bind_baseline(
                 f"control: {'; '.join(differing)}"
             )
         tested = str(baseline.record.get("git_sha_tested", ""))
-        ancestry = qualify._ancestry_run(tested, git_sha, repo.repo_root)
+        ancestry = qualify.revision_ancestry(tested, git_sha, repo.repo_root)
         if ancestry is None or ancestry.exit_status == 1:
             raise _refuse(
                 f"the revision of the bound baseline {baseline_id} is not an ancestor of this "

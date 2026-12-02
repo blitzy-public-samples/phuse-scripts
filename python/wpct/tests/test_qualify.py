@@ -53,11 +53,12 @@ from __future__ import annotations
 
 import argparse
 import builtins
+import contextlib
 import copy
 import csv
 import errno
+import fcntl
 import hashlib
-import importlib.metadata
 import io
 import json
 import logging
@@ -66,6 +67,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -127,7 +129,6 @@ _LAUNCHER_RELATIVE = f"python/wpct/reference/sas_capture/{PROGRAM_07_02}_capture
 _RUNBOOK_RELATIVE = "python/wpct/reference/sas_capture/RUNBOOK.md"
 _ADVS_RELATIVE = "data/adam/cdisc/advs.xpt"
 _QUALIFICATION_TITLE = f"## {PROGRAM_07_02} qualification"
-_TABLE_FORMATS = ("sas7bdat", "csv", "hex16")
 #: Why the reference fixture cannot be built without git; it fails setup, never skips, because
 #: the committed-reference test's is the only skip the suite permits (AAP 0.7.2).
 _GIT_REQUIRED = (
@@ -1159,7 +1160,6 @@ _INDEX_NAME = "evidence_index.csv"
 _CATALOG_NAME = "external_columns.csv"
 _EVIDENCE_NAME = "recomputation_evidence.json"
 _FINDINGS_NAME = "triage_findings.csv"
-_INDEX_KEYS = ("role", "run", "table", "format", "stratum")
 
 #: Where each redacted text artefact is committed, under the names of AAP 0.9.1.
 _TEXT_PATHS: Mapping[tuple[str, str], str] = MappingProxyType(
@@ -1231,15 +1231,17 @@ class ReferenceFixture:
         """The one index row of ``(run, role, table, format, stratum)``; a table role's table
         defaults to the role."""
         if table is None:
-            table = role if file_format in _TABLE_FORMATS else ""
+            table = role if file_format in qualify.TABLE_FORMATS else ""
         identity = (role, run, table, file_format, stratum)
-        found = [row for row in self.index if tuple(row[key] for key in _INDEX_KEYS) == identity]
+        found = [
+            row for row in self.index if tuple(row[key] for key in qualify.INDEX_KEYS) == identity
+        ]
         assert len(found) == 1, f"{identity}: {len(found)} index rows"
         return found[0]
 
     def has_row(self, run: str, role: str, file_format: str, *, table: str) -> bool:
         identity = (role, run, table, file_format, "")
-        return any(tuple(row[key] for key in _INDEX_KEYS) == identity for row in self.index)
+        return any(tuple(row[key] for key in qualify.INDEX_KEYS) == identity for row in self.index)
 
     def path(self, row: Mapping[str, str]) -> Path:
         return (self.references if row["committed"] == "true" else self.external) / row["path"]
@@ -1262,7 +1264,7 @@ class ReferenceFixture:
         *,
         committed: bool,
         stratum: str = "",
-        formats: Sequence[str] = _TABLE_FORMATS,
+        formats: Sequence[str] = qualify.TABLE_FORMATS,
     ) -> None:
         """Write ``table`` in each format, register its native frame and index every file."""
         prefix = "baseline/" if run == "baseline" and committed else ""
@@ -1320,8 +1322,8 @@ class ReferenceFixture:
     def _columns(self, relative: str, meta: Mapping[str, Any], data: bytes) -> list[dict[str, Any]]:
         """The columns the driver declares for a committed file: a native file's SAS columns; a
         table CSV's or HEX16 file's header, each name with its native column's SAS type and
-        storage length and a HEX16 pattern column as text 16 wide; any other CSV's header columns
-        as text as wide as their longest cell."""
+        storage length and a HEX16 pattern column as text 16 wide; any other CSV's columns as
+        :func:`qualify.metadata_csv_columns` declares them from its bytes."""
         native_path = None if meta["native"] is None else self.references / meta["native"]
         if native_path is not None and native_path.is_file():
             native = self.native_registry[_sha256(native_path.read_bytes())]
@@ -1343,15 +1345,7 @@ class ReferenceFixture:
                 else:
                     columns.append({"name": name, "type": "char", "length": max(1, len(name))})
             return columns
-        header, records = _read_csv(self.references / relative)
-        return [
-            {
-                "name": name,
-                "type": "char",
-                "length": max([len(record[position]) for record in records] + [1]),
-            }
-            for position, name in enumerate(header)
-        ]
+        return qualify.metadata_csv_columns(data)
 
     def reseal(self) -> None:
         """Recompute every index row and manifest entry from the files; write the index, then
@@ -1360,7 +1354,7 @@ class ReferenceFixture:
             data = self.path(row).read_bytes()
             row["bytes"] = str(len(data))
             row["sha256"] = _sha256(data)
-            in_table = row["format"] in _TABLE_FORMATS
+            in_table = row["format"] in qualify.TABLE_FORMATS
             row["rows"] = str(self._rows(row["format"], data)) if in_table else ""
             raw = row["committed"] == "true" and row["format"] == "text"
             row["raw_sha256"] = _sha256(self.raw_path(row).read_bytes()) if raw else ""
@@ -1389,7 +1383,7 @@ class ReferenceFixture:
                 "rows": int(row["rows"]),
             }
             for row in self.index
-            if row["committed"] == "false" and row["format"] in _TABLE_FORMATS
+            if row["committed"] == "false" and row["format"] in qualify.TABLE_FORMATS
         )
         self.manifest["files"] = files
         self.manifest["log"]["sha256"] = self.row("final", "session_log", "text")["sha256"]
@@ -1587,26 +1581,39 @@ class ReferenceFixture:
 
     def install_seam(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Replace ``qualify._read_native``, the only seam tests replace, by a lookup of the file's
-        bytes in ``native_registry``; bytes it does not hold raise, so no native read goes
-        unnoticed."""
+        bytes in ``native_registry``; bytes it does not hold raise ``InputDataError``, the real
+        reader's failure for bytes that do not parse, so no native read goes unnoticed."""
         registry = self.native_registry
 
         def read_native(path: str | os.PathLike[str]) -> qualify.NativeTable:
             entry = registry.get(_sha256(Path(path).read_bytes()))
             if entry is None:
-                raise LookupError("the synthetic seam holds no native frame for these bytes")
+                raise qualify.InputDataError(
+                    "the synthetic seam holds no native frame for these bytes"
+                )
             return entry.table()
 
         monkeypatch.setattr(qualify, "_read_native", read_native)
 
 
-def _requirement_versions(requirements: Path) -> dict[str, str]:
-    """Each package pinned in ``requirements.txt`` with its installed version."""
+def _requirement_versions(project_dir: Path) -> dict[str, str]:
+    """Each package pinned in the project's pin files with its pinned version (AAP 0.3.1).
+
+    The files are ``requirements.txt`` and, where the checkout has it,
+    ``reference/sas_capture/requirements-sas.txt``; every requirement line is an exact pin
+    ``name==version``. The version is the pin's own, so no fixture needs saspy installed.
+    """
     versions = {}
-    for line in requirements.read_text(encoding="utf-8").splitlines():
-        name = line.split("#", 1)[0].strip().split("==", 1)[0].strip()
-        if name:
-            versions[name] = importlib.metadata.version(name)
+    for relative in ("requirements.txt", "reference/sas_capture/requirements-sas.txt"):
+        path = project_dir / relative
+        if relative != "requirements.txt" and not path.exists():
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            pin = line.split("#", 1)[0].strip()
+            if pin:
+                assert "==" in pin, f"{relative}: {pin} is not an exact pin"
+                name, version = pin.split("==", 1)
+                versions[name.strip()] = version.strip()
     return versions
 
 
@@ -1715,7 +1722,7 @@ def _build_template(
     )
     for name, keys in (
         (_CATALOG_NAME, ["role", "run", "table", "stratum", "column"]),
-        (_INDEX_NAME, list(_INDEX_KEYS)),
+        (_INDEX_NAME, list(qualify.INDEX_KEYS)),
     ):
         fixture.file_meta[name] = {"format": "csv", "keys": keys, "native": None}
 
@@ -1809,6 +1816,7 @@ def _build_template(
         len(spec.parameters) * 4 + sum(1 for effect, _ in spec.parameters if effect == "TRTPN")
         for spec in sas_reference.GLM_TABLE_MAP[PROGRAM_07_02]
     )
+    dependencies = _requirement_versions(repo_paths.project_dir)
     fixture.manifest = {
         "schema_version": 1,
         "program": PROGRAM_07_02,
@@ -1830,13 +1838,16 @@ def _build_template(
                 "ENCODING": "UTF-8",
                 "LOCALE": "EN_US",
                 "java_version": "synthetic fixture: no Java runtime ran",
-                "saspy_version": "synthetic fixture: no saspy session was opened",
+                # The SAS tooling pin, as the driver records it beside python.dependencies.
+                "saspy_version": dependencies.get(
+                    "saspy", "synthetic fixture: no saspy session was opened"
+                ),
                 "iom_host_configured": "synthetic fixture: no IOM host",
             },
         },
         "python": {
             "version": "Python " + ".".join(str(part) for part in sys.version_info[:3]),
-            "dependencies": _requirement_versions(repo_paths.project_dir / "requirements.txt"),
+            "dependencies": dependencies,
         },
         "inputs": {
             "advs_xpt_sha256": _sha256((repo / _ADVS_RELATIVE).read_bytes()),
@@ -2617,6 +2628,19 @@ def _index_column(name: str) -> _CsvEdit:
             record.insert(0, str(number))
 
     return edit
+
+
+def _non_ascii(table: str, file_format: str) -> Callable[[ReferenceFixture, _Context], None]:
+    """End the header line of the final ``table`` file in ``file_format`` with one byte above
+    0x7F and reseal the index and manifest, so the file is hash-consistent and only its bytes
+    break the CSV ASCII rule (AAP 0.4.4)."""
+
+    def mutate(fixture: ReferenceFixture, _context: _Context) -> None:
+        path = fixture.path(fixture.row("final", table, file_format))
+        path.write_bytes(path.read_bytes().replace(b"\n", b"\xe9\n", 1))
+        fixture.reseal()
+
+    return mutate
 
 
 def _swapped(first: str, second: str) -> _CsvEdit:
@@ -3509,8 +3533,88 @@ _CASES = [
         ),
         id="malformed_manifest_float_version",
     ),
+    # A key-set fault hides no value fault: every row-2 reason is reported together (AAP 0.6.4).
     pytest.param(
-        _Case(_manifest_edit(_bump_rows), _BLOCKED, _STOP, "3", "row count differs"),
+        _Case(
+            _manifest_edit(
+                lambda manifest: (manifest.update(program=7, extra_key=1), manifest.pop("bridge"))
+            ),
+            _BLOCKED,
+            _STOP,
+            "2",
+            f"program is not {PROGRAM_07_02}",
+            _checks(
+                _check_reason_in_row("2", "the manifest has 1 unknown key"),
+                _check_reason_in_row("2", "the manifest lacks bridge"),
+                _check_no_reason_holds("extra_key"),
+            ),
+        ),
+        id="malformed_manifest_several_faults",
+    ),
+    # python.dependencies is held to the pins of requirements.txt and requirements-sas.txt, and
+    # restates saspy as sas.options does (AAP 0.3.1, 0.5.8); no manifest version is echoed.
+    *(
+        pytest.param(
+            _Case(
+                _manifest_edit(edit),
+                _BLOCKED,
+                _STOP,
+                "2",
+                phrase,
+                None if echo is None else _check_no_reason_holds(echo),
+            ),
+            id=f"malformed_manifest_{name}",
+        )
+        for name, edit, phrase, echo in (
+            (
+                "missing_transitive_pin",
+                lambda manifest: manifest["python"]["dependencies"].pop("python-dateutil"),
+                "python.dependencies does not name python-dateutil",
+                None,
+            ),
+            (
+                "misstated_pin",
+                lambda manifest: manifest["python"]["dependencies"].update(numpy="2.2.5"),
+                (
+                    "python.dependencies.numpy does not meet its pin ==2.2.6 in "
+                    "python/wpct/requirements.txt"
+                ),
+                "2.2.5",
+            ),
+            (
+                "misstated_saspy_pin",
+                lambda manifest: (
+                    manifest["python"]["dependencies"].update(saspy="5.109.0"),
+                    manifest["sas"]["options"].update(saspy_version="5.109.0"),
+                ),
+                (
+                    "python.dependencies.saspy does not meet its pin ==5.110.0 in "
+                    "python/wpct/reference/sas_capture/requirements-sas.txt"
+                ),
+                "5.109.0",
+            ),
+            (
+                "unpinned_dependency",
+                lambda manifest: manifest["python"]["dependencies"].update(unpinned_tool="1.0"),
+                "python.dependencies has 1 unpinned package",
+                "unpinned_tool",
+            ),
+            (
+                "saspy_version_differs",
+                lambda manifest: manifest["sas"]["options"].update(saspy_version="5.109.0"),
+                "sas.options.saspy_version differs from python.dependencies.saspy",
+                "5.109.0",
+            ),
+        )
+    ),
+    pytest.param(
+        _Case(
+            _manifest_edit(_bump_rows),
+            _BLOCKED,
+            _STOP,
+            "3",
+            "(final summary_sums csv): its row count differs from the manifest",
+        ),
         id="row_count",
     ),
     *(
@@ -3780,15 +3884,30 @@ _CASES = [
         for file_format in ("csv", "hex16")
     ),
     pytest.param(
-        # The empty header name stops the committed file's row count, before admission.
+        # A hash-consistent file the strict CSV parser refuses has no row count to differ from
+        # its manifest entry: the empty header name is a CSV format failure, row 5, never row 3.
         _Case(
             _csv_rewrite("css_stats", _index_column("")),
             _BLOCKED,
             _STOP,
-            "3",
-            "its rows cannot be counted as csv",
+            "5",
+            "(final css_stats csv): the CSV format check fails: has a header column without a name",
         ),
         id="evidence_csv_unnamed_index_column",
+    ),
+    *(
+        pytest.param(
+            _Case(
+                _non_ascii(table, file_format),
+                _BLOCKED,
+                _STOP,
+                "5",
+                f"(final {table} {file_format}): the CSV format check fails: 1 byte lies outside "
+                "ASCII",
+            ),
+            id=f"evidence_{file_format}_non_ascii",
+        )
+        for table, file_format in (("css_stats", "csv"), ("summary_sums", "hex16"))
     ),
     pytest.param(
         _Case(
@@ -4622,6 +4741,185 @@ def test_keys_are_covered_in_both_directions_and_rows_pair_by_key(
     test_failure_table(case, reference, monkeypatch, capsys, tolerances, listing_tables)
 
 
+# --- The Python tables' declared shape, checked before any pairing (AAP 0.4.3, 0.6.1) -------------
+
+
+def _python_frame(
+    table: str, build: Callable[[pd.DataFrame], pd.DataFrame]
+) -> Callable[[ReferenceFixture, _Context], None]:
+    """Replace the Python ``table`` with ``build`` of it."""
+
+    def mutate(fixture: ReferenceFixture, _context: _Context) -> None:
+        fixture.python_tables[table] = build(fixture.python_tables[table])
+
+    return mutate
+
+
+def _repeated_column(column: str) -> Callable[[pd.DataFrame], pd.DataFrame]:
+    """The frame with a second column named ``column``, holding the same values."""
+
+    def build(frame: pd.DataFrame) -> pd.DataFrame:
+        return pd.concat([frame, frame[[column]]], axis=1)
+
+    return build
+
+
+def _as_text(column: str, dtype: str) -> Callable[[pd.DataFrame], pd.DataFrame]:
+    """The frame with each number of ``column`` written as the text that reads back to it
+    exactly, in a column of ``dtype``: a float coerced from that text has the original bits."""
+
+    def build(frame: pd.DataFrame) -> pd.DataFrame:
+        texts = [repr(value) for value in frame[column].tolist()]
+        return frame.assign(**{column: pd.Series(texts, index=frame.index, dtype=dtype)})
+
+    return build
+
+
+def _fractional_count(frame: pd.DataFrame) -> pd.DataFrame:
+    counts = frame["n"].astype("float64")
+    counts.iat[0] += 0.5
+    return frame.assign(n=counts)
+
+
+def _numeric_label(frame: pd.DataFrame) -> pd.DataFrame:
+    labels = frame["AVISIT"].astype(object)
+    labels.iat[0] = 1
+    return frame.assign(AVISIT=labels)
+
+
+def _check_sole_reason(row: str, text: str) -> Callable[[qualify.QualificationResult], None]:
+    """The one reason that is not a warning is ``text``, under ``row``."""
+
+    def check(result: qualify.QualificationResult) -> None:
+        found = [(r.row, r.text) for r in result.reasons if r.kind != "warning"]
+        assert found == [(row, text)], found
+
+    return check
+
+
+def _shape_case(
+    mutate: Callable[[ReferenceFixture, _Context], None],
+    row: str,
+    text: str,
+    numbers: Sequence[int],
+) -> _Case:
+    """A Python table that departs from its declared shape: FAIL (logic), exit 1, with ``text``
+    the sole reason under ``row``, and the entries ``numbers`` not evaluated for it."""
+    return _Case(
+        mutate,
+        _LOGIC,
+        _FAIL,
+        row,
+        text,
+        _checks(_check_not_evaluated(numbers, text), _check_sole_reason(row, text)),
+    )
+
+
+_SHAPE_CASES = [
+    pytest.param(
+        _shape_case(
+            _python_frame("css_stats", _repeated_column("mean")),
+            "7",
+            "the Python css_stats has 2 columns named mean",
+            (5,),
+        ),
+        id="python_duplicated_column_name",
+    ),
+    pytest.param(
+        _shape_case(
+            _python_frame("parameter_estimates", _repeated_column("PARAMETER")),
+            "7",
+            "the Python parameter_estimates has 2 columns named PARAMETER",
+            (),
+        ),
+        id="python_duplicated_discrete_field",
+    ),
+    pytest.param(
+        _shape_case(
+            _python_frame("css_stats", _as_text("mean", "string")),
+            "7",
+            "the Python css_stats mean is not numeric: 60 cells of dtype string",
+            (5,),
+        ),
+        id="python_string_numeric_column",
+    ),
+    pytest.param(
+        _shape_case(
+            _python_frame("css_stats", _fractional_count),
+            "8",
+            "the Python css_stats n has 1 cell that is not an integer count",
+            (4,),
+        ),
+        id="python_non_integer_n",
+    ),
+    pytest.param(
+        _shape_case(
+            _python_frame("css_stats", _as_text("n", "object")),
+            "8",
+            "the Python css_stats n is not numeric: 60 cells of dtype object",
+            (4,),
+        ),
+        id="python_object_count_as_text",
+    ),
+    pytest.param(
+        _shape_case(
+            _python_frame("css_stats", _as_text("ATPTN", "object")),
+            "7",
+            "the Python css_stats ATPTN is not numeric: 60 cells of dtype object",
+            tuple(range(4, 14)),
+        ),
+        id="python_object_key_as_text",
+    ),
+    pytest.param(
+        _shape_case(
+            _python_frame("css_anadata", _as_text("TRTPN", "object")),
+            "8",
+            "the Python css_anadata TRTPN is not numeric: 3548 cells of dtype object",
+            (1, 3),
+        ),
+        id="python_object_code_as_text",
+    ),
+    pytest.param(
+        _shape_case(
+            _python_frame("css_stats", _numeric_label),
+            "8",
+            "the Python css_stats AVISIT has 1 cell that is neither text nor missing",
+            (13,),
+        ),
+        id="python_number_in_character_column",
+    ),
+    pytest.param(
+        _Case(
+            _python_frame("css_stats", lambda frame: frame.assign(n=frame["n"].astype("float64"))),
+            _EXACT,
+            _PASS,
+            "13",
+        ),
+        id="python_integer_valued_float_n",
+    ),
+]
+
+
+@pytest.mark.parametrize("case", _SHAPE_CASES)
+def test_python_tables_are_held_to_their_declared_shape_before_pairing(
+    case: _Case,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tolerances: compare.Tolerances,
+    listing_tables: Mapping[str, tuple[sas_reference.ListingTable, ...]],
+) -> None:
+    """Each Python table is held to ``schemas.EXPORTS`` before any key is paired: unique column
+    names, a numeric dtype for a numeric column, an integer count ``n`` and text or missing
+    values in a character column. A departure is a reason naming the table, the column and its
+    cells: row 7 for a repeated name and for a key or bit-compared value column, row 8 for a
+    count or a code, never a value converted into comparison data (text that reads back to the
+    original numbers fails all the same); the entries that read the column say not evaluated.
+    An integer-valued float64 ``n`` is a count, and stays EXACT PASS. The cases run through the
+    failure-table runner."""
+    test_failure_table(case, reference, monkeypatch, capsys, tolerances, listing_tables)
+
+
 @pytest.mark.parametrize(
     ("python", "sas"),
     [
@@ -4998,6 +5296,205 @@ def test_bridge_compares_every_printed_variable_count(
     )
 
 
+# --- Listing structure: control acceptance and the bridge (AAP 0.5.6, 0.6.6) ---------------------
+
+
+def _listing_edit(edit: Callable[[list[str]], None]) -> Callable[[str], str]:
+    """A listing transform applying ``edit`` to the LF-split lines, numbered from 1 as in the
+    shipped 2016 listing, which the fixture's listings are: the two column headers at lines 8 and
+    23, each followed by one blank line and five parameter rows (10-14 and 25-29)."""
+
+    def transform(text: str) -> str:
+        lines = text.split("\n")
+        edit(lines)
+        return "\n".join(lines)
+
+    return transform
+
+
+def _without_lines(*numbers: int) -> Callable[[str], str]:
+    def edit(lines: list[str]) -> None:
+        for number in sorted(numbers, reverse=True):
+            del lines[number - 1]
+
+    return _listing_edit(edit)
+
+
+def _without_last_token(number: int) -> Callable[[str], str]:
+    def edit(lines: list[str]) -> None:
+        lines[number - 1] = lines[number - 1].rsplit(None, 1)[0]
+
+    return _listing_edit(edit)
+
+
+def _swapped_lines(first: int, second: int) -> Callable[[str], str]:
+    def edit(lines: list[str]) -> None:
+        lines[first - 1], lines[second - 1] = lines[second - 1], lines[first - 1]
+
+    return _listing_edit(edit)
+
+
+def _inserted_lines(after: int, source: tuple[int, int] | str) -> Callable[[str], str]:
+    """Insert, after line ``after``, the listing's own lines ``source`` (first, last) or a line."""
+
+    def edit(lines: list[str]) -> None:
+        added = [source] if isinstance(source, str) else lines[source[0] - 1 : source[1]]
+        lines[after:after] = added
+
+    return _listing_edit(edit)
+
+
+def _first_table_only(text: str) -> str:
+    return "\n".join(text.split("\n")[:15])
+
+
+def _base_as_dependent(text: str) -> str:
+    """Both tables under ``Dependent Variable: BASE``, every printed token of their rows kept."""
+    assert text.count("Dependent Variable: CHG ") == 2, "listing contract: two CHG tables"
+    return text.replace("Dependent Variable: CHG ", "Dependent Variable: BASE")
+
+
+def _table_fault(index: int, stratum: str, line: int, fault: str) -> str:
+    """A structural fault of the ParameterEstimates table ``index``, whose column header is at
+    ``line``, as control acceptance and the bridge word it; ``{listing}`` names the listing."""
+    return f"the {{listing}}'s ParameterEstimates table {index} ({stratum}) at line {line}: {fault}"
+
+
+#: Every row of both ParameterEstimates tables removed, each column header and its blank line
+#: kept, and the structural fault each table then has.
+_HEADER_ONLY = _without_lines(*range(10, 15), *range(25, 30))
+_HEADER_ONLY_FAULTS = (
+    _table_fault(0, "DIABP/815", 8, "it holds no parameter rows"),
+    _table_fault(1, "SYSBP/816", 18, "it holds no parameter rows"),
+)
+_WRONG_DEPENDENT_FAULTS = (
+    _table_fault(0, "DIABP/815", 8, "its dependent variable is not CHG"),
+    _table_fault(1, "SYSBP/816", 23, "its dependent variable is not CHG"),
+)
+_NOT_THE_EXPECTED_ROWS = _table_fault(
+    0,
+    "DIABP/815",
+    8,
+    "its parameter rows are not the expected INTERCEPT, BASE, TRTPN 54, TRTPN 81, TRTPN 0",
+)
+_EXTRA_TABLE = (
+    "the {listing} holds 1 ParameterEstimates table beyond the 2 expected, the first at line"
+)
+
+
+@pytest.mark.parametrize(
+    ("transform", "faults", "bridge"),
+    [
+        pytest.param(_HEADER_ONLY, _HEADER_ONLY_FAULTS, None, id="header_only"),
+        pytest.param(_base_as_dependent, _WRONG_DEPENDENT_FAULTS, None, id="wrong_dependent"),
+        pytest.param(
+            _without_lines(9),
+            (_table_fault(0, "DIABP/815", 8, "no blank line follows its column header"),),
+            None,
+            id="no_blank_line_after_the_header",
+        ),
+        pytest.param(
+            _without_last_token(11),
+            (
+                _table_fault(0, "DIABP/815", 8, "1 row does not parse, the first at line 11"),
+                _NOT_THE_EXPECTED_ROWS,
+            ),
+            None,
+            id="unparseable_row",
+        ),
+        pytest.param(
+            _swapped_lines(12, 13), (_NOT_THE_EXPECTED_ROWS,), None, id="rows_out_of_order"
+        ),
+        pytest.param(
+            _inserted_lines(6, "studynum=1"),
+            (_table_fault(0, "DIABP/815", 9, "a BY line precedes it"),),
+            None,
+            id="by_line",
+        ),
+        pytest.param(
+            _first_table_only,
+            ("the {listing} does not hold both ParameterEstimates tables",),
+            None,
+            id="one_table",
+        ),
+        pytest.param(
+            _inserted_lines(29, (3, 14)),
+            (f"{_EXTRA_TABLE} 35",),
+            None,
+            id="extra_table",
+        ),
+        pytest.param(
+            lambda text: text.replace("Change from Baseline", "Change from Baseline \u0100", 1),
+            ("the {listing} holds a character outside Latin-1",),
+            ("the program log or listing holds a character outside Latin-1",),
+            id="outside_latin_1",
+        ),
+    ],
+)
+def test_control_acceptance_and_the_bridge_require_structurally_valid_tables(
+    transform: Callable[[str], str],
+    faults: tuple[str, ...],
+    bridge: tuple[str, ...] | None,
+    reference_template: ReferenceFixture,
+    repo_paths: RepoPaths,
+) -> None:
+    """Control acceptance and the bridge apply one rule to a listing: exactly the two mapped
+    ParameterEstimates tables, each parsed without a problem, under ``Dependent Variable: CHG`` and
+    no BY line, a blank line after its column header and exactly its five parameter rows in order.
+    A column header without rows is no table, and a table under another dependent variable or
+    with an unparseable row is not verified evidence: control acceptance names each fault, and the
+    bridge gives no result, never 46 of 46 or a count of mismatched cells (AAP 0.5.6, 0.6.6)."""
+
+    def text(run: str, role: str) -> str:
+        row = reference_template.row(run, role, "text")
+        return reference_template.path(row).read_bytes().decode("latin-1")
+
+    session = text("control", "control_session_log")
+    program = text("control", "control_program_log")
+    control_listing = text("control", "control_listing")
+    assert qualify.control_accepted(session, program, control_listing, paths=repo_paths) == ()
+
+    assert qualify.control_accepted(
+        session, program, transform(control_listing), paths=repo_paths
+    ) == tuple(fault.format(listing="control listing") for fault in faults)
+    assert qualify.compute_bridge(
+        text("final", "program_log"), transform(text("final", "program_listing")), paths=repo_paths
+    ) == (
+        None,
+        tuple(fault.format(listing="program listing") for fault in faults)
+        if bridge is None
+        else bridge,
+    )
+
+
+def test_control_acceptance_without_memory_files_writes_no_named_copy(
+    reference_template: ReferenceFixture,
+    repo_paths: RepoPaths,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Control acceptance parses the listing from a sealed memory file, writing nothing. Where the
+    platform has no ``memfd_create``, it refuses, as the ODA driver and admission call it alike,
+    rather than write the listing to a named file: the temporary directory stays empty (AAP 0.5.6,
+    0.8.3)."""
+
+    def text(role: str) -> str:
+        row = reference_template.row("control", role, "text")
+        return reference_template.path(row).read_bytes().decode("latin-1")
+
+    texts = (text("control_session_log"), text("control_program_log"), text("control_listing"))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(qualify.tempfile, "tempdir", str(scratch))
+    monkeypatch.setenv("TMPDIR", str(scratch))
+
+    assert qualify.control_accepted(*texts, paths=repo_paths) == ()
+    _without_memory_files(monkeypatch)
+    with pytest.raises(OSError, match=f"^{re.escape(_NO_MEMORY_FILES)}$"):
+        qualify.control_accepted(*texts, paths=repo_paths)
+    assert _entries(scratch) == []
+
+
 # --- Historical bridge: matched counts and mismatch IDs (AAP 0.6.6) ------------------------------
 
 #: A dataset NOTE of a program log, its printed observation count apart.
@@ -5282,7 +5779,8 @@ def test_bridge_is_recomputed_on_admission(
     """A historical value changed in the bound texts, their raw copies and digests, under a
     manifest bridge that is not the one the texts give: left at match, naming other slots, or
     leaving out the repeated TRTPN ``PVAL`` slot. qualify recomputes the bridge on admission,
-    so the difference is BLOCKED under row 5 and nothing is compared (AAP 0.6.4, 0.6.6)."""
+    so the difference is BLOCKED under row 5 and nothing is compared; the recomputed bridge, from
+    references that were not admitted, is unavailable (AAP 0.6.4, 0.6.6)."""
     reference.install_seam(monkeypatch)
     mutate(reference, _Context(tolerances, listing_tables))
     reference.manifest["bridge"] = {"mismatches": [], **bridge}
@@ -5293,6 +5791,137 @@ def test_bridge_is_recomputed_on_admission(
     _assert_outcome(result, _BLOCKED, _STOP, row="5", phrase=_BRIDGE_RECOMPUTED)
     assert [reason.row for reason in result.reasons if reason.text == _BRIDGE_RECOMPUTED] == ["5"]
     assert not [quantity.quantity_id for quantity in result.quantities if quantity.evaluated]
+    assert (result.bridge, result.references_label) == (None, "none admitted")
+
+
+def _header_only_bridge(
+    listing_tables: Mapping[str, tuple[sas_reference.ListingTable, ...]],
+) -> dict[str, Any]:
+    """The bridge a row-blind count gives tables without rows: 15 log counts and none of the 46
+    listing cells, every cell's ID in bridge order."""
+    return {
+        "status": "mismatch",
+        "log_counts_matched": 15,
+        "listing_cells_matched": 0,
+        "mismatches": [
+            f"lst:{table.spec.PARAMCD}/{int(table.spec.ATPTN)}/{row.PARAMETER}/{slot}"
+            for table in listing_tables[PROGRAM_07_02]
+            if table.spec is not None
+            for row in table.rows
+            for slot in (
+                "ESTIMATE",
+                "STDERR",
+                "TVALUE",
+                "PROBT",
+                *(("PVAL",) if row.EFFECT == "TRTPN" else ()),
+            )
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    ("transform", "faults", "stale_bridge"),
+    [
+        pytest.param(_base_as_dependent, _WRONG_DEPENDENT_FAULTS, None, id="wrong_dependent"),
+        pytest.param(_HEADER_ONLY, _HEADER_ONLY_FAULTS, _header_only_bridge, id="header_only"),
+    ],
+)
+def test_a_structurally_invalid_listing_is_blocked_and_never_bridged(
+    transform: Callable[[str], str],
+    faults: tuple[str, ...],
+    stale_bridge: Callable[[Mapping[str, tuple[sas_reference.ListingTable, ...]]], dict[str, Any]]
+    | None,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    listing_tables: Mapping[str, tuple[sas_reference.ListingTable, ...]],
+) -> None:
+    """The capture, control and baseline listings alike, so control agreement holds, carry their
+    tables under ``Dependent Variable: BASE`` with every printed token unchanged, or only their
+    column headers, and the manifest's bridge is the one a count of matching tokens gives them:
+    46 of 46 cells, or none. Neither listing is verified evidence: the control is rejected (row 4)
+    and the bridge names each table's structural fault under row 5, so the verdict is BLOCKED with
+    exit 2, the bridge is unavailable, never a match, and nothing is compared (AAP 0.5.6, 0.6.4,
+    0.6.6)."""
+    reference.install_seam(monkeypatch)
+    for run, role in _LISTING_ROLES:
+        reference.edit_text(run, role, transform)
+    if stale_bridge is not None:
+        reference.manifest["bridge"] = stale_bridge(listing_tables)
+    reference.reseal()
+
+    result = _run(reference)
+
+    _assert_outcome(result, _BLOCKED, _STOP, row="4")
+    shown = [(reason.row, reason.text) for reason in result.reasons]
+    for fault in faults:
+        control = fault.format(listing="control listing")
+        bridge = fault.format(listing="program listing")
+        assert ("4", f"control: {control}") in shown, shown
+        assert ("5", f"historical bridge: {bridge}") in shown, shown
+    assert _BRIDGE_RECOMPUTED not in [text for _row, text in shown]
+    assert not [quantity.quantity_id for quantity in result.quantities if quantity.evaluated]
+    assert (result.bridge, result.references_label) == (None, "none admitted")
+
+    code, out, err = _cli(_reference_argv(reference), capsys)
+    assert code == _STOP, "\n".join(out + err)
+    assert out[3:5] == ["bridge: unavailable", "references: none admitted"], "\n".join(out)
+    assert [
+        line for line in out if line.startswith("reason: blocked: historical bridge: ")
+    ] == [
+        f"reason: blocked: historical bridge: {fault.format(listing='program listing')}"
+        for fault in faults
+    ], "\n".join(out)
+
+
+def test_bridge_is_unavailable_when_admission_fails(
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    write_paths: RepoPaths,
+    result_07_02: ProgramResult,
+    tolerances: compare.Tolerances,
+    listing_tables: Mapping[str, tuple[sas_reference.ListingTable, ...]],
+) -> None:
+    """One byte of a committed HEX16 file changed after hashing (row 3): the bound log and listing
+    still give a bridge, but the references were not admitted, so stdout, ``--json``, the bridge
+    criterion and the report's bridge subsection all say unavailable beside ``none admitted``,
+    never a bridge result of evidence that was not admitted (AAP 0.6.4, 0.6.6, 0.7.3)."""
+    reference.install_seam(monkeypatch)
+    _hex16_byte(reference, _Context(tolerances, listing_tables))
+    run_record = reference.run_record("capture")
+
+    result = _run(reference, run_record=run_record)
+    _assert_outcome(result, _BLOCKED, _STOP, row="3", phrase="SHA-256 or size differs")
+    assert (result.bridge, result.references_label) == (None, "none admitted")
+    assert [
+        (item.status, item.detail) for item in result.criteria if item.name == _BRIDGE_CRITERION
+    ] == [("not met", "unavailable")]
+
+    target = tmp_path / "blocked.json"
+    code, out, err = _cli([*_reference_argv(reference), "--json", str(target)], capsys)
+    assert code == _STOP, "\n".join(out + err)
+    assert out[1].startswith(f"verdict: {_BLOCKED}"), "\n".join(out)
+    assert out[3:5] == ["bridge: unavailable", "references: none admitted"], "\n".join(out)
+    payload = json.loads(target.read_text(encoding="ascii"))
+    assert (payload["bridge"], payload["references"]) == ("unavailable", "none admitted")
+
+    qualify.write_qualification_report(
+        result,
+        qualify.read_run_record(run_record),
+        (reference.python_tables, result_07_02),
+        paths=write_paths,
+        references=str(reference.references),
+    )
+    lines = _section(write_paths.report_file).splitlines()
+    assert "- Bridge to the 2016 log counts and listing cells: unavailable" in lines
+    assert "- References: none admitted" in lines
+    position = lines.index("### Historical bridge")
+    assert lines[position + 1 : position + 3] == [
+        "",
+        "Unavailable: no capture program log and listing were admitted.",
+    ]
 
 
 def test_coverage_map_entry_14_compares_parameter_and_aliased(
@@ -5322,6 +5951,279 @@ def test_coverage_map_entry_14_compares_parameter_and_aliased(
     quantity = _run(reference).quantities[13]
     assert quantity.quantity_id == "parameter_estimates.values"
     assert (quantity.evaluated, quantity.expected, quantity.matched) == (True, 40, 40)
+
+
+def test_production_python_frames_pass_the_shape_check_and_exact_pass(
+    reference: ReferenceFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The frames the production run gives in memory (``qualify.run_python``), with the dtypes it
+    emits (an int64 ``n``, float64 numerics, text codes, a boolean ``ALIASED``), have no column
+    refused against ``schemas.EXPORTS``, and they and the nominal fixture's frames, which the
+    fixture is built from, both give EXACT PASS against it."""
+    reference.install_seam(monkeypatch)
+    outcome, program_result = qualify.run_python()
+    assert isinstance(outcome, Mapping) and program_result is not None, outcome
+    assert set(outcome) == set(_PYTHON_TABLES)
+    assert outcome["css_stats"]["n"].dtype == np.dtype("int64")
+    assert outcome["parameter_estimates"]["ALIASED"].dtype == np.dtype("bool")
+    for name, frame in outcome.items():
+        assert qualify._python_refusals(name, frame) == {}, name
+
+    for python_tables in (outcome, None):
+        result = _run(reference, python_tables=python_tables)
+        _assert_outcome(result, _EXACT, _PASS, row="13")
+        assert all(q.evaluated and q.matched == q.expected for q in result.quantities)
+
+
+def test_unestablished_aliasing_withholds_only_that_stratum_aliased_flags(
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    write_paths: RepoPaths,
+    result_07_02: ProgramResult,
+) -> None:
+    """SYSBP/816's replica BASE estimate 1 ULP from the captured fit, in its native, CSV and HEX16
+    files, resealed, leaves that stratum's aliasing unestablished: BLOCKED under row 5, exit 2,
+    with the reason naming the stratum and the missing evidence (AAP 0.6.1). That evidence bears
+    only on SYSBP/816's ``ALIASED`` comparison, so every other comparison still runs beside it
+    (AAP 0.6.4): with Python's ``TRTPN 0`` flag cleared in both strata, DIABP/815's established
+    aliasing gives a row-8 reason, SYSBP/816's flags are not compared and a warning says why, and
+    the references, their bridge and the report say what was admitted."""
+    reference.install_seam(monkeypatch)
+    paramcd, atptn = qualify.STRATA[1]
+    label = _stratum_label(paramcd, atptn)
+    row = _sas_row(
+        reference, "glm_replica_estimates", PARAMCD=paramcd, ATPTN=atptn, Parameter="BASE"
+    )
+    frame = reference.native(reference.row("final", "glm_replica_estimates", "sas7bdat")).frame
+    moved = _moved(float(frame["Estimate"].iat[row]), 1)
+    _set_sas_values(reference, "glm_replica_estimates", {(row, "Estimate"): moved})
+    unestablished = (
+        f"aliasing unestablished for {label}: the replica fit does not reproduce the captured "
+        "ParameterEstimates by bits (missing evidence: glm_replica_estimates)"
+    )
+    report_id = qualify.COVERAGE_MAP[13].report_id
+    withheld = (
+        f"{report_id}: {label}: ALIASED: 5 flags not compared: the stratum's SAS aliasing is "
+        "unestablished"
+    )
+
+    code, out, err = _cli(_reference_argv(reference), capsys)
+    assert code == _STOP, "\n".join(out + err)
+    assert out[1:5] == [
+        f"verdict: {_BLOCKED} [SAS {_SYSVLONG}; SAS/STAT {_SAS_STAT}]",
+        "residue_threshold_ulps: 4",
+        "bridge: match",
+        f"references: {reference.references}",
+    ], "\n".join(out)
+    assert int(next(line for line in out if line.startswith("matched_cells: ")).split()[1]) > 0
+    assert f"reason: blocked: {unestablished}" in out and f"reason: warning: {withheld}" in out
+
+    estimates = reference.python_tables["parameter_estimates"]
+    cleared = (estimates["PARAMETER"] == "TRTPN 0").to_numpy(dtype=bool)
+    assert int(cleared.sum()) == 2 and estimates.loc[cleared, "ALIASED"].astype(bool).all()
+    estimates.loc[cleared, "ALIASED"] = False
+    run_record = reference.run_record("capture")
+
+    result = _run(reference, run_record=run_record)
+    _assert_outcome(result, _BLOCKED, _STOP, row="5", phrase=unestablished)
+    found = [(reason.row, reason.text) for reason in result.reasons if reason.row is not None]
+    differs = (
+        f"{report_id}: {_stratum_label(*qualify.STRATA[0])}: ALIASED: 1 cell: ALIASED differs "
+        "from the established SAS aliasing"
+    )
+    assert sorted(found) == [("5", unestablished), ("8", differs)], found
+    assert [reason.text for reason in result.reasons if reason.kind == "warning"] == [withheld]
+    assert all(
+        quantity.evaluated and quantity.matched == quantity.expected > 0
+        for quantity in result.quantities
+    ), result.quantities
+    assert [stratum for stratum, _reason in result.unestablished_aliasing] == [label]
+    assert result.references_admitted and not result.admitted
+    assert result.references_label == str(reference.references)
+    assert result.bridge is not None and result.bridge.status == "match"
+    assert result.loader_csvs is not None
+
+    qualify.write_qualification_report(
+        result,
+        qualify.read_run_record(run_record),
+        (reference.python_tables, result_07_02),
+        paths=write_paths,
+        references=str(reference.references),
+    )
+    section = _section(write_paths.report_file)
+    lines = section.splitlines()
+    assert "- References: the --references directory (outside the checkout)" in lines
+    assert "- Bridge to the 2016 log counts and listing cells: match" in lines
+    assert (
+        f"The SAS aliasing of {label} is unestablished, so ALIASED was not compared there and the "
+        "verdict is BLOCKED (row 5)."
+    ) in section
+
+
+def _invxpx_unbound(fixture: ReferenceFixture, context: _Context) -> None:
+    """Every ``glm_invxpx`` file removed with its index rows and manifest entries, resealed."""
+    _unbound_files("glm_invxpx")(fixture, context)
+
+
+def _sysbp_invxpx_label_removed(fixture: ReferenceFixture, _context: _Context) -> None:
+    """SYSBP/816's ``BASE`` row of ``glm_invxpx`` with its ``Parameter`` label removed, alike in
+    its native, CSV and HEX16 files, resealed: that stratum's matrix rows no longer name its
+    parameters, while DIABP/815's still do."""
+    paramcd, atptn = qualify.STRATA[1]
+    row = _sas_row(fixture, "glm_invxpx", PARAMCD=paramcd, ATPTN=atptn, Parameter="BASE")
+    _set_sas_values(fixture, "glm_invxpx", {(row, "Parameter"): ""})
+
+
+def _final_file_byte(table: str, file_format: str) -> Callable[[ReferenceFixture, _Context], None]:
+    """One byte of the final ``table``'s ``file_format`` file changed after the reseal: that file
+    alone no longer matches its manifest entry."""
+
+    def mutate(fixture: ReferenceFixture, _context: _Context) -> None:
+        path = fixture.path(fixture.row("final", table, file_format))
+        data = bytearray(path.read_bytes())
+        position = len(data.rstrip(b"\r\n")) - 1
+        data[position] = ord("1") if data[position] != ord("1") else ord("2")
+        path.write_bytes(bytes(data))
+
+    return mutate
+
+
+@pytest.mark.parametrize(
+    ("mutate", "row", "withheld", "problem"),
+    [
+        pytest.param(
+            _invxpx_unbound,
+            "5",
+            (0, 1),
+            "missing evidence: glm_invxpx, not admitted",
+            id="invxpx_unbound",
+        ),
+        pytest.param(
+            _sysbp_invxpx_label_removed,
+            "4",
+            (1,),
+            "glm_invxpx (SYSBP/816): a Parameter label names no parameter (missing evidence: "
+            "glm_invxpx)",
+            id="sysbp_invxpx_label_removed",
+        ),
+        *(
+            pytest.param(
+                _final_file_byte("glm_replica_estimates", file_format),
+                "3",
+                (0, 1),
+                "missing evidence: glm_replica_estimates, not admitted",
+                id=f"replica_{file_format}_digest",
+            )
+            # The HEX16 file leaves the table unbuilt; the CSV leaves it built from its HEX16 and
+            # native files, yet not admitted, so it establishes no aliasing either.
+            for file_format in ("hex16", "csv")
+        ),
+    ],
+)
+def test_aliasing_evidence_not_admitted_withholds_only_those_strata_aliased_flags(
+    mutate: Callable[[ReferenceFixture, _Context], None],
+    row: str,
+    withheld: tuple[int, ...],
+    problem: str,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tolerances: compare.Tolerances,
+    listing_tables: Mapping[str, tuple[sas_reference.ListingTable, ...]],
+) -> None:
+    """Evidence only the SAS aliasing reads, the final ``glm_replica_estimates`` and
+    ``glm_invxpx``, that is not admitted (unbound, refused by its digest, or one stratum's matrix
+    rows unbound) gives BLOCKED with exit 2, decided by the first row its reasons match. Only the
+    ``ALIASED`` comparison depends on it (AAP 0.6.4): every quantity is still compared, and with
+    Python's ``TRTPN 0`` flag cleared in both strata each stratum whose aliasing stands gives its
+    row-8 reason, while each other stratum's flags are not compared, a warning says why and its
+    row-5 reason names the stratum and the missing evidence (AAP 0.6.1). The references, their
+    bridge and the report's opening say what was admitted."""
+    reference.install_seam(monkeypatch)
+    mutate(reference, _Context(tolerances, listing_tables))
+    labels = [_stratum_label(*stratum) for stratum in qualify.STRATA]
+    unestablished = [labels[position] for position in withheld]
+    compared = [label for label in labels if label not in unestablished]
+    report_id = qualify.COVERAGE_MAP[13].report_id
+
+    code, out, err = _cli(_reference_argv(reference), capsys)
+    assert code == _STOP, "\n".join(out + err)
+    assert out[1:5] == [
+        f"verdict: {_BLOCKED} [SAS {_SYSVLONG}; SAS/STAT {_SAS_STAT}]",
+        "residue_threshold_ulps: 4",
+        "bridge: match",
+        f"references: {reference.references}",
+    ], "\n".join(out)
+    assert int(next(line for line in out if line.startswith("matched_cells: ")).split()[1]) > 0
+
+    estimates = reference.python_tables["parameter_estimates"]
+    cleared = (estimates["PARAMETER"] == "TRTPN 0").to_numpy(dtype=bool)
+    assert int(cleared.sum()) == 2 and estimates.loc[cleared, "ALIASED"].astype(bool).all()
+    estimates.loc[cleared, "ALIASED"] = False
+    result = _run(reference)
+
+    _assert_outcome(result, _BLOCKED, _STOP, row=row)
+    assert [(label, reason.row, reason.text) for label, reason in result.unestablished_aliasing] == [
+        (label, "5", f"aliasing unestablished for {label}: {problem}") for label in unestablished
+    ]
+    assert result.aliasing_evidence_reasons, result.reasons
+    assert result.references_admitted and not result.admitted
+    assert all(
+        quantity.evaluated and quantity.matched == quantity.expected > 0
+        for quantity in result.quantities
+    ), result.quantities
+    admission = {"0", "1", "2", "3", "4", "5"}
+    differs = "ALIASED: 1 cell: ALIASED differs from the established SAS aliasing"
+    assert sorted(
+        (reason.row, reason.text)
+        for reason in result.reasons
+        if reason.row is not None and reason.row not in admission
+    ) == [("8", f"{report_id}: {label}: {differs}") for label in compared]
+    warnings = [reason.text for reason in result.reasons if reason.kind == "warning"]
+    for label in labels:
+        withheld_warning = (
+            f"{report_id}: {label}: ALIASED: 5 flags not compared: the stratum's SAS aliasing is "
+            "unestablished"
+        )
+        assert (withheld_warning in warnings) == (label in unestablished), warnings
+    assert result.references_label == str(reference.references)
+    assert result.bridge is not None and result.bridge.status == "match"
+    assert result.loader_csvs is not None
+    coverage = next(item for item in result.criteria if item.name.startswith("The 14-entry"))
+    assert coverage.detail == "14 of 14 entries evaluated"
+    opening = qualify._introduction(result)
+    assert (
+        "In this run the SAS evidence was admitted, apart from aliasing evidence the findings "
+        "below name, and 14 of 14 in-scope quantities were compared keyed"
+    ) in opening
+    assert (
+        f"The SAS aliasing of {', '.join(unestablished)} is unestablished, so ALIASED was not "
+        f"compared there and the verdict is BLOCKED (row {row})."
+    ) in opening
+
+
+def test_digest_mismatch_outside_aliasing_evidence_stops_every_comparison(
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tolerances: compare.Tolerances,
+    listing_tables: Mapping[str, tuple[sas_reference.ListingTable, ...]],
+) -> None:
+    """The control of the case above: the same one-byte change to the ``css_stats`` HEX16 file,
+    evidence the comparisons read, leaves the references not admitted (row 3), so none of the 14
+    quantities is evaluated and neither the references nor their bridge stand (AAP 0.6.4)."""
+    reference.install_seam(monkeypatch)
+    _final_file_byte("css_stats", "hex16")(reference, _Context(tolerances, listing_tables))
+
+    result = _run(reference)
+
+    _assert_outcome(result, _BLOCKED, _STOP, row="3", phrase="SHA-256 or size differs")
+    assert [
+        (quantity.evaluated, quantity.not_evaluated_reason) for quantity in result.quantities
+    ] == [(False, "the references were not admitted")] * len(qualify.COVERAGE_MAP)
+    assert not result.aliasing_evidence_reasons and not result.unestablished_aliasing
+    assert not result.references_admitted
+    assert result.references_label == "none admitted" and result.bridge is None
 
 
 @pytest.mark.parametrize(
@@ -5381,6 +6283,70 @@ def test_key_coverage_differences_are_walked(
     assert walked == expected and len(findings) == len(expected), findings
     text = json.dumps([finding.as_row() for finding in findings])
     assert not any(value in text for value in _subject_values(reference))
+
+
+def _python_table_without_rows(table: str) -> Callable[[ReferenceFixture, _Context], None]:
+    """Keep a Python table's columns and dtypes and drop every row."""
+
+    def mutate(fixture: ReferenceFixture, _context: _Context) -> None:
+        fixture.python_tables[table] = fixture.python_tables[table].iloc[0:0].copy()
+
+    return mutate
+
+
+@pytest.mark.parametrize(
+    "emptied",
+    [
+        pytest.param(_python_table_without_rows, id="no_rows"),
+        pytest.param(_drop_python_table, id="absent"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("table", "expected"),
+    [
+        pytest.param(
+            "css_anadata",
+            {("css_anadata.categorical", 1, "logic", 1774), ("css_anadata.counts", 1, "logic", 30)},
+            id="css_anadata",
+        ),
+        pytest.param("css_stats", {("css_stats.rows", 3, "none", 30)}, id="css_stats"),
+        pytest.param(
+            "parameter_estimates",
+            {("parameter_estimates.values", 5, "logic", 5)},
+            id="parameter_estimates",
+        ),
+    ],
+)
+def test_python_tables_without_rows_are_walked(
+    table: str,
+    expected: set[tuple[str, int, str, int]],
+    emptied: Callable[[str], Callable[[ReferenceFixture, _Context], None]],
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tolerances: compare.Tolerances,
+    listing_tables: Mapping[str, tuple[sas_reference.ListingTable, ...]],
+) -> None:
+    """A Python table without rows, or absent from the outcome, leaves every pinned key of each
+    stratum missing (row 7). The walk finishes for each of them (AAP 0.6.5): every stratum gets
+    one finding per quantity that compares the table's key set, with the stage and outcome it
+    reaches and a cell for each pinned key, alike for both, and a frame without rows never
+    raises."""
+    reference.install_seam(monkeypatch)
+    emptied(table)(reference, _Context(tolerances, listing_tables))
+    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    assert admission.admitted and admission.evidence is not None, admission.reasons
+
+    findings = qualify.walk_6b(admission.evidence, reference.python_tables)
+
+    for stratum in qualify.STRATA:
+        label = _stratum_label(*stratum)
+        walked = {
+            (finding.quantity_id, finding.stage, finding.outcome, finding.cells)
+            for finding in findings
+            if f"{finding.paramcd}/{finding.atptn}" == label
+        }
+        assert walked == expected, (label, findings)
+    assert len(findings) == len(qualify.STRATA) * len(expected), findings
 
 
 @pytest.mark.parametrize(
@@ -5808,6 +6774,112 @@ def test_triage_outputs_are_written_as_a_pair_or_not_at_all(
     assert {path.name: path.read_bytes() for path in target.iterdir()} == expected
 
 
+#: Synthetic ``SODA_USER`` and ``SODA_PASSWORD`` stand-ins for the record-key checks; the password
+#: holds the two characters a JSON string escapes, so only its escaped form stands in the JSON.
+_RECORD_KEY_USER = "synthetic-user-q15"
+_RECORD_KEY_PASSWORD = 'synthetic"pass\\q15'
+_JSON_PROTECTED_TEXT = (
+    "the evidence records are invalid: their JSON holds a secret or a subject value (text not "
+    "shown)"
+)
+
+
+@pytest.mark.parametrize(
+    ("component", "text", "environment", "refusal"),
+    [
+        pytest.param("LEVEL", "54", {}, None, id="clean_key_is_written"),
+        pytest.param(
+            "LEVEL", "TRTPN {subject}", {}, _JSON_PROTECTED_TEXT, id="subject_value_in_level"
+        ),
+        pytest.param(
+            "LEVEL",
+            f"TRTPN {_TRIAGE_SUBJECT}",
+            {},
+            _JSON_PROTECTED_TEXT,
+            id="subject_value_in_its_json_escape",
+        ),
+        pytest.param(
+            "EFFECT",
+            _SYNTHETIC_SECRET,
+            {"SODA_PASSWORD": _SYNTHETIC_SECRET},
+            _JSON_PROTECTED_TEXT,
+            id="password_in_effect",
+        ),
+        pytest.param(
+            "LEVEL",
+            f"TRTPN {_RECORD_KEY_PASSWORD}",
+            {"SODA_PASSWORD": _RECORD_KEY_PASSWORD},
+            _JSON_PROTECTED_TEXT,
+            id="password_in_its_json_escape",
+        ),
+        pytest.param(
+            "LEVEL",
+            f"seen by {_RECORD_KEY_USER}",
+            {"SODA_USER": _RECORD_KEY_USER},
+            _JSON_PROTECTED_TEXT,
+            id="user_in_level",
+        ),
+        pytest.param(
+            "PARAMCD",
+            "{subject}",
+            {},
+            "an evidence record is invalid: its key names no pinned stratum",
+            id="subject_value_as_paramcd",
+        ),
+    ],
+)
+def test_triage_outputs_refuse_protected_text_in_a_record_key(
+    component: str,
+    text: str,
+    environment: Mapping[str, str],
+    refusal: str | None,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """``write_triage_outputs`` holds the evidence JSON to the protected-value check the CSV gets
+    and admission's subject scan applies to the committed file (AAP 0.5.8, 0.6.5): a record whose
+    key carries a subject value or a ``SODA_USER`` or ``SODA_PASSWORD`` value, in any byte form,
+    or names no pinned stratum, is refused by its rule before either output is created, so
+    neither file exists afterwards and the message shows no protected text. The same record with
+    a clean key is written."""
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    subject = str(reference.python_tables["css_anadata"]["USUBJID"].iat[0])
+    paramcd, atptn = qualify.STRATA[0]
+    key: dict[str, object] = {
+        "PARAMCD": paramcd,
+        "ATPTN": int(atptn),
+        "EFFECT": "TRTPN",
+        "LEVEL": "54",
+    }
+    key[component] = text.format(subject=subject)
+    record = _record(
+        "parameter_estimates.values", "ESTIMATE", {}, 2, method="walk_6b", stage=6, recomputed=False
+    )
+    record["key"] = key
+    row = reference.finding("css_stats.mean", _stratum_label(paramcd, atptn), 4, "logic")
+    target = tmp_path / "triage"
+    target.mkdir()
+    subjects = {subject, _TRIAGE_SUBJECT}
+
+    if refusal is None:
+        written = qualify.write_triage_outputs(
+            target, [record], [_typed_finding(row)], subject_values=subjects
+        )
+        assert written == (target / _EVIDENCE_NAME, target / _FINDINGS_NAME)
+        assert json.loads(written[0].read_bytes()) == [record]
+        return
+    with pytest.raises(ValueError) as refused:
+        qualify.write_triage_outputs(
+            target, [record], [_typed_finding(row)], subject_values=subjects
+        )
+    assert str(refused.value) == refusal
+    assert list(target.iterdir()) == []
+    protected = [subject, _TRIAGE_SUBJECT, *environment.values()]
+    assert not [value for value in protected if value in str(refused.value)]
+
+
 # --- Triage: the stage a seeded difference reaches (AAP 0.6.5) -----------------------------------
 
 
@@ -5853,13 +6925,15 @@ def _set_sas_values(
 ) -> None:
     """Give the final run's SAS ``table`` new values at ``(row, column)`` alike in its native
     frame, its CSV and HEX16 files and a baseline HEX16 copy, then reseal: a SAS that computed
-    those values, not a damaged file."""
+    those values, not a damaged file. A numeric cell given a SAS missing code as text (``"."``,
+    ``".A"``) holds that missing value."""
 
     def mutate(native: _Native) -> None:
         for (row, column), value in changes.items():
-            native.frame.loc[row, column] = value
+            code = value if column in native.markers and isinstance(value, str) else None
+            native.frame.loc[row, column] = math.nan if code is not None else value
             if column in native.markers:
-                native.markers[column][row] = None
+                native.markers[column][row] = code
 
     fixture.set_native("final", table, mutate)
     native = fixture.native(fixture.row("final", table, "sas7bdat"))
@@ -6048,6 +7122,16 @@ def _error_ms_one_ulp(fixture: ReferenceFixture, context: _Context) -> None:
     _set_sas_values(fixture, "glm_overallanova", {(row, "MS"): moved})
 
 
+def _error_ss_one_ulp(fixture: ReferenceFixture, _context: _Context) -> None:
+    """SAS's Error SS of the first stratum 1 ULP away from the refit's residual sum of squares,
+    alone: its DF, MS, RootMSE and ModelANOVA SS keep their values."""
+    paramcd, atptn = qualify.STRATA[0]
+    row = _sas_row(fixture, "glm_overallanova", PARAMCD=paramcd, ATPTN=atptn, Source="Error")
+    frame = fixture.native(fixture.row("final", "glm_overallanova", "sas7bdat")).frame
+    moved = _moved(float(frame["SS"].iat[row]), 1)
+    _set_sas_values(fixture, "glm_overallanova", {(row, "SS"): moved})
+
+
 def _ascending_class_levels(fixture: ReferenceFixture, _context: _Context) -> None:
     """SAS's ClassLevels lists the first stratum's levels ascending, the REF= level first, while
     Python's design keeps the reference last."""
@@ -6164,6 +7248,14 @@ _DERIVATION_MODULES = (
             id="estimate_refit_mse_differs",
         ),
         pytest.param(
+            _all_of(_python_least_squares_ss, _error_ss_one_ulp, _ESTIMATE_TWO_ULPS),
+            "parameter_estimates.values",
+            "ESTIMATE",
+            ("walk_6b", 6, True),
+            (6, "residue", "every stage agrees on its inputs; arithmetic at stage 6", ""),
+            id="estimate_refit_error_ss_differs",
+        ),
+        pytest.param(
             _all_of(_ascending_class_levels, _ESTIMATE_TWO_ULPS),
             "parameter_estimates.values",
             "ESTIMATE",
@@ -6213,11 +7305,11 @@ def test_triage_names_the_stage_a_seeded_difference_reaches(
     A matched mean or standard deviation is read only after Python's SUM or CSS is compared
     with SAS's; quantile operands group by the full BY list, and operands that differ leave the
     cell to the 6b walk, which names the first stage whose inputs differ; the GLM refit follows
-    the CLASS order of ``glm_classlevels`` and stands for SAS's fit only when its DFE, MSE,
-    RootMSE and SS have SAS's bits; Python's X'X must be ``glm_xpx``; and a PROBT is recomputed
-    only once
-    Python's t and DFE have SAS's bits, the walk placing it at stage 6 otherwise. A logic finding
-    names the modules a fix of its stage may touch; no other finding names one.
+    the CLASS order of ``glm_classlevels`` and stands for SAS's fit only when its DFE, Error SS,
+    MSE, RootMSE and ModelANOVA SS have SAS's bits; Python's X'X must be ``glm_xpx``; and a PROBT
+    is recomputed only once Python's t and DFE have SAS's bits, the walk placing it at stage 6
+    otherwise. A logic finding names the modules a fix of its stage may touch; no other finding
+    names one.
     """
     reference.install_seam(monkeypatch)
     mutate(reference, _Context(tolerances, listing_tables))
@@ -6254,6 +7346,59 @@ def test_triage_names_the_stage_a_seeded_difference_reaches(
         assert "a fix may touch" not in rows[0].detail, rows[0]
 
 
+def test_walk_6b_selects_a_differing_cell_at_its_own_key(
+    reference: ReferenceFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A differing cell handed to :func:`qualify.walk_6b` selects that cell alone: its quantity,
+    field, stratum, aggregate key and bit pair, the key matched as keys pair (AAP 0.6.1), numeric
+    values by bit pattern and text without trailing blanks. Another key of the stratum with the
+    same bit pair is not walked with it, and a cell given without its key selects no aggregate
+    cell."""
+    reference.install_seam(monkeypatch)
+    stats = reference.python_tables["css_stats"]
+    medians = stats["median"].to_numpy(dtype="float64")
+    movable = _stratum_mask(stats, *qualify.STRATA[0]) & np.isfinite(medians) & (medians != 0)
+    shared = next(value for value in medians[movable] if (medians[movable] == value).sum() > 1)
+    for position in np.flatnonzero(movable & (medians == shared))[:2]:
+        stats.loc[position, "median"] = _moved(float(shared), 1)
+    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    assert admission.admitted and admission.evidence is not None, admission.reasons
+    cells = [
+        cell
+        for cell in qualify.differing_cells(admission.evidence, reference.python_tables)
+        if cell.quantity_id == "css_stats.median"
+    ]
+    assert len(cells) == 2 and cells[0].key != cells[1].key, cells
+    assert len({(cell.sas_pattern, cell.python_pattern) for cell in cells}) == 1, cells
+
+    def walked(selection: Sequence[qualify.DifferingCell]) -> list[tuple[str, str, int, str, int]]:
+        findings = qualify.walk_6b(admission.evidence, reference.python_tables, selection)
+        return [
+            (
+                finding.quantity_id,
+                f"{finding.paramcd}/{finding.atptn}",
+                finding.stage,
+                finding.outcome,
+                finding.cells,
+            )
+            for finding in findings
+        ]
+
+    label = _stratum_label(*qualify.STRATA[0])
+    for cell in cells:
+        written = replace(
+            cell,
+            key={
+                column: f"{value}  " if isinstance(value, str) else int(value)
+                for column, value in cell.key.items()
+            },
+        )
+        for selection in ([cell], [written]):
+            assert walked(selection) == [("css_stats.median", label, 4, "residue", 1)], selection
+        assert walked([replace(cell, key=None)]) == [], cell
+    assert walked(cells) == [("css_stats.median", label, 4, "residue", 2)]
+
+
 @pytest.mark.parametrize(
     ("mutate", "method"),
     [
@@ -6285,6 +7430,198 @@ def test_generated_residue_record_is_the_one_qualify_accepts(
     reference.add_evidence(records)
 
     _assert_outcome(_run(reference), "RESIDUE PASS", 0, row="11")
+
+
+_ESTIMATES_ID = "parameter_estimates: full-precision GLM values (ESTIMATE STDERR TVALUE PROBT)"
+_STD_ID = "css_stats: PROC SUMMARY statistic std"
+_NOT_REPRODUCED = "the 6a recomputation from SAS's own values does not reproduce SAS"
+
+
+def test_a_glm_residue_record_needs_the_sas_error_ss_reproduced(
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tolerances: compare.Tolerances,
+    listing_tables: Mapping[str, tuple[sas_reference.ListingTable, ...]],
+) -> None:
+    """The 6a refit stands for SAS's fit only when its residual sum of squares has the bits of
+    the OverallANOVA Error SS too (AAP 0.5.4, 0.6.5): the ``recompute_6a`` record generated for a
+    2-ULP estimate on a corroborated refit is accepted residue, and once SAS's Error SS alone moves
+    1 ULP, alike in its native, CSV and HEX16 files and resealed, the same record is invalid and
+    leaves the cell under row 10 (AAP 0.6.4)."""
+    reference.install_seam(monkeypatch)
+    context = _Context(tolerances, listing_tables)
+    _all_of(_python_least_squares_ss, _ESTIMATE_TWO_ULPS)(reference, context)
+    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    assert admission.admitted and admission.evidence is not None, admission.reasons
+    records, _located = qualify.recompute_6a(admission.evidence, reference.python_tables)
+    assert [(record["field"], record["method"]) for record in records] == [
+        ("ESTIMATE", "recompute_6a")
+    ], records
+    reference.add_evidence(records)
+    _assert_outcome(_run(reference), _RESIDUE, _PASS, row="11")
+
+    _error_ss_one_ulp(reference, context)
+    result = _run(reference)
+
+    _assert_outcome(result, _NUMERIC, _FAIL, row="10")
+    assert [(reason.row, reason.kind, reason.text) for reason in result.reasons] == [
+        (
+            "10",
+            "numeric",
+            f"{_ESTIMATES_ID}: {_FIRST_LABEL}: ESTIMATE: {_INVALID_RECORD}{_NOT_REPRODUCED}",
+        )
+    ]
+
+
+def test_triage_takes_a_negative_sas_css_without_raising(
+    reference: ReferenceFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A finite negative SAS CSS, alike in its native, CSV and HEX16 files and resealed, lies
+    outside the domain of sqrt(CSS / (N - 1)) (AAP 0.6.5, 6a standard deviation), so 6a cannot
+    reproduce SAS from it, and nothing raises: :func:`qualify.recompute_6a` and
+    :func:`qualify.walk_6b` return, the 6b walk ending the 3-ULP std cell in a stage-4 gap, for
+    which no record is generated, and a ``recompute_6a`` record for the cell is invalid, leaving
+    it under row 10 (AAP 0.6.4)."""
+    reference.install_seam(monkeypatch)
+    stats = reference.python_tables["css_stats"]
+    position = _first_stats_row(reference, "std")
+    key = {name: stats[name].iat[position] for name in ("PARAMCD", "ATPTN", "AVISITN", "TRTPN")}
+    sums_row = _sas_row(reference, "summary_sums", **key)
+    sums = reference.native(reference.row("final", "summary_sums", "sas7bdat")).frame
+    css = float(sums["css"].iat[sums_row])
+    assert css > 0
+    _set_sas_values(reference, "summary_sums", {(sums_row, "css"): -css})
+    stats.loc[position, "std"] = _moved(float(stats["std"].iat[position]), 3)
+    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    assert admission.admitted and admission.evidence is not None, admission.reasons
+
+    records, located = qualify.recompute_6a(admission.evidence, reference.python_tables)
+    walked = qualify.walk_6b(admission.evidence, reference.python_tables)
+
+    paramcd, atptn = qualify.STRATA[0]
+    assert records == []
+    assert not located
+    assert [
+        (item.quantity_id, item.paramcd, item.atptn, item.stage, item.outcome) for item in walked
+    ] == [("css_stats.std", paramcd, _int_text(atptn), 4, "gap")], walked
+    reference.add_evidence([_record("css_stats.std", "std", _stats_key(reference, position), 3)])
+    result = _run(reference)
+
+    _assert_outcome(result, _NUMERIC, _FAIL, row="10")
+    assert [(reason.row, reason.kind, reason.text) for reason in result.reasons] == [
+        ("10", "numeric", f"{_STD_ID}: {_FIRST_LABEL}: std: {_INVALID_RECORD}{_NOT_REPRODUCED}")
+    ]
+
+
+_CSS_GAP = (
+    "the admitted evidence cannot establish stage 4: summary_sums.css, from output "
+    "out=work._wpct_sums sum=sum css=css uss=uss;, holds no CSS PROC SUMMARY gives the BY "
+    "group's operands"
+)
+_WALK_STAGE_4_UNESTABLISHED = (
+    "the repeated 6b walk cannot establish stage 4 from the admitted evidence"
+)
+
+
+@pytest.mark.parametrize(
+    "css",
+    [
+        pytest.param("negative", id="negative"),
+        pytest.param(".", id="missing_beside_operands"),
+        pytest.param(".A", id="special_missing_code"),
+    ],
+)
+def test_a_walk_6b_record_needs_a_sas_css_in_its_domain(
+    css: str, reference: ReferenceFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The 6b walk reads SAS's CSS at stage 4 of a ``css_stats`` cell, so a CSS outside the domain
+    of a sum of squared deviations of the BY group's operands is a gap naming ``summary_sums.css``
+    and its statement, never arithmetic (AAP 0.6.5 Gaps): the generated ``walk_6b`` record that
+    makes a 3-ULP std difference RESIDUE PASS on SAS's own CSS gets no successor once the CSS,
+    alike in its native, CSV and HEX16 files and resealed, is negative, missing beside operands
+    or a special missing code, and the same record is then invalid, leaving the cell under row 10
+    (AAP 0.6.4)."""
+    reference.install_seam(monkeypatch)
+    stats = reference.python_tables["css_stats"]
+    position = _first_stats_row(reference, "std")
+    key = {name: stats[name].iat[position] for name in ("PARAMCD", "ATPTN", "AVISITN", "TRTPN")}
+    stats.loc[position, "std"] = _moved(float(stats["std"].iat[position]), 3)
+    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    assert admission.admitted and admission.evidence is not None, admission.reasons
+    records, _located = qualify.recompute_6a(admission.evidence, reference.python_tables)
+    walked = qualify.walk_6b(admission.evidence, reference.python_tables)
+    assert [(record["field"], record["method"], record["stage"]) for record in records] == [
+        ("std", "walk_6b", 4)
+    ], records
+    assert [(item.stage, item.outcome) for item in walked] == [(4, "residue")], walked
+    reference.add_evidence(records)
+    _assert_outcome(_run(reference), _RESIDUE, _PASS, row="11")
+
+    sums_row = _sas_row(reference, "summary_sums", **key)
+    sums = reference.native(reference.row("final", "summary_sums", "sas7bdat")).frame
+    before = float(sums["css"].iat[sums_row])
+    assert before > 0
+    _set_sas_values(
+        reference, "summary_sums", {(sums_row, "css"): -before if css == "negative" else css}
+    )
+    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    assert admission.admitted and admission.evidence is not None, admission.reasons
+    again, _located = qualify.recompute_6a(admission.evidence, reference.python_tables)
+    walked = qualify.walk_6b(admission.evidence, reference.python_tables)
+    result = _run(reference)
+
+    paramcd, atptn = qualify.STRATA[0]
+    assert again == []
+    assert [
+        (item.quantity_id, item.paramcd, item.atptn, item.stage, item.outcome, item.cause)
+        for item in walked
+    ] == [("css_stats.std", paramcd, _int_text(atptn), 4, "gap", _CSS_GAP)], walked
+    _assert_outcome(result, _NUMERIC, _FAIL, row="10")
+    assert [(reason.row, reason.kind, reason.text) for reason in result.reasons] == [
+        (
+            "10",
+            "numeric",
+            f"{_STD_ID}: {_FIRST_LABEL}: std: {_INVALID_RECORD}{_WALK_STAGE_4_UNESTABLISHED}",
+        )
+    ]
+
+
+@pytest.mark.parametrize("column", ["TRTPN", "AVISITN"])
+def test_a_record_keyed_by_negative_zero_names_its_own_cell(column: str, tmp_path: Path) -> None:
+    """Signed zero counts in a key as in a value (AAP 0.6.2): the record triage generates for a
+    cell on a ``-0.0`` key component is written with ``-0.0``, which validation reads back as that
+    cell's ``0x8000000000000000`` key bits, so the record names its own cell and the record of the
+    ``+0`` cell beside it names that one; the two never claim one cell (AAP 0.6.5)."""
+    entry = qualify._ENTRY_BY_ID["css_stats.mean"]
+    paramcd, atptn = qualify.STRATA[0]
+
+    def cell_key(zero: float) -> tuple[Any, ...]:
+        numbers = {"ATPTN": atptn, "AVISITN": 2.0, "TRTPN": 54.0, column: zero}
+        return tuple(paramcd if name == "PARAMCD" else _bits(numbers[name]) for name in entry.key)
+
+    negative, positive = cell_key(-0.0), cell_key(0.0)
+    records = []
+    for key in (negative, positive):
+        record = _record(entry.quantity_id, "mean", {}, 1)
+        record["key"] = qualify._json_key(qualify._key_values(entry.key, key))
+        records.append(record)
+    target = tmp_path / "triage"
+    target.mkdir()
+
+    evidence, _ = qualify.write_triage_outputs(target, records, [])
+
+    text = evidence.read_text(encoding="ascii")
+    assert re.findall(rf'"{column}": (\S+?),?\n', text) == ["-0.0", "0"], text
+    loaded = json.loads(text)
+    position = entry.key.index(column)
+    assert [qualify._record_key(entry, item["key"])[position] for item in loaded] == [
+        0x8000_0000_0000_0000,
+        0,
+    ]
+    assert [qualify._record_identity(item) for item in loaded] == [
+        qualify._cell_identity(entry.quantity_id, "mean", negative),
+        qualify._cell_identity(entry.quantity_id, "mean", positive),
+    ]
 
 
 # --- Triage end to end: generated, written, restaged and readmitted (AAP 0.6.5) ------------------
@@ -7377,6 +8714,30 @@ def test_matrix_binding_by_label() -> None:
         assert (binding.response_row, binding.response_column) == (first + 5, "CHG")
 
 
+def _held_as_numbers(table: qualify._SasTable, column: str) -> qualify._SasTable:
+    """``table`` with its character ``column`` held as patterns instead of text."""
+    char = {name: values for name, values in table.char.items() if name != column}
+    num = {**table.num, column: tuple(range(table.rows))}
+    return replace(table, char=MappingProxyType(char), num=MappingProxyType(num))
+
+
+def test_type_specific_readers_refuse_a_column_of_another_type() -> None:
+    """The readers that take a column by its declared type fail closed on a column held as the
+    other type, without raising: a numeric ``Parameter`` binds no matrix row and gives no
+    parameter rows, and a numeric ``PARAMCD`` places no row in a stratum."""
+    matrix = _synthetic_matrix(_MATRIX_LABELS, _MATRIX_COLUMNS)
+    label = _stratum_label(*qualify.STRATA[0])
+    numeric_parameter = _held_as_numbers(matrix, "PARAMETER")
+
+    assert qualify._bind_matrix(numeric_parameter, label, _MATRIX_PARAMETERS, "CHG") == (
+        None,
+        f"glm_invxpx ({label}): there is no character Parameter column",
+    )
+    assert qualify._parameter_rows(numeric_parameter, label) is None
+    numeric_stratum = _held_as_numbers(matrix, "PARAMCD")
+    assert {qualify._row_stratum(numeric_stratum, row) for row in range(matrix.rows)} == {""}
+
+
 # --- Staged copies, the settings copy and the instrumentation diff (AAP 0.5.2, 0.5.3, 0.5.8) ---
 
 #: The baseline launcher's staged-copy inserts, as the launcher committed at build base writes
@@ -7655,7 +9016,7 @@ def test_settings_copy_fills_exactly_the_three_values(
     uploaded = edit(_settings_copy(launcher, _ATTEMPTS["final"]).decode("latin-1"))
     data = uploaded.encode("latin-1")
 
-    found = qualify._settings_problems(
+    found = qualify.settings_copy_problems(
         launcher, data, qualify.launcher_settings_diff(launcher, data), _NUMFMT, attempt=attempt
     )
 
@@ -7943,6 +9304,12 @@ def test_settings_hunks_outside_the_block_are_each_located(
     assert not any("differs from the raw settings diff" in r.text for r in result.reasons)
 
 
+def _declared_columns_of(table: str) -> list[str]:
+    """The columns ``table``'s reference table declares, as admission passes them to
+    :func:`qualify.parse_hex16_file`."""
+    return [column.name for column in qualify.REFERENCE_TABLES[table].columns]
+
+
 def _pair_inputs(
     fixture: ReferenceFixture,
 ) -> tuple[qualify.HexTable, _Native, qualify.DecoderTable]:
@@ -7950,10 +9317,13 @@ def _pair_inputs(
     hex_table, problems = qualify.parse_hex16_file(
         fixture.path(fixture.row("baseline", "css_anadata", "hex16")).read_bytes(),
         qualify.REFERENCE_TABLES["css_anadata"].key,
+        declared_columns=_declared_columns_of("css_anadata"),
     )
     assert hex_table is not None, problems
     decoder_hex, problems = qualify.parse_hex16_file(
-        fixture.path(fixture.row("final", "decoder_check", "hex16")).read_bytes(), ("LABEL",)
+        fixture.path(fixture.row("final", "decoder_check", "hex16")).read_bytes(),
+        ("LABEL",),
+        declared_columns=_declared_columns_of("decoder_check"),
     )
     assert decoder_hex is not None, problems
     decoder, problems = qualify.build_decoder_table(
@@ -8054,7 +9424,7 @@ def test_baseline_pairs_are_cross_checked_without_and_with_the_decoder(
     if callable(edit):
         edit(native)
 
-    problems = qualify._native_cross_check(
+    problems = qualify.native_cross_check(
         "css_anadata",
         qualify.REFERENCE_TABLES["css_anadata"],
         "",
@@ -8620,6 +9990,97 @@ def test_gate_blocked_report_never_opens_a_present_folder(
     _assert_outcome(result, _BLOCKED, _STOP, row="0", phrase=phrase)
 
 
+@pytest.mark.parametrize("option", ["--references", "--external-evidence"])
+@pytest.mark.parametrize("placement", ["is_exports", "holds_exports"])
+def test_gate_blocked_fallback_never_reads_default_exports_inside_a_store(
+    option: str,
+    placement: str,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    write_paths: RepoPaths,
+    repo_paths: RepoPaths,
+    file_state: Callable[[str | Path], Any],
+) -> None:
+    """Row 0 admits nothing, so the ``--json`` tolerance result and the report's existing sections
+    fall back to the default export directory; where ``--references`` or ``--external-evidence``
+    is or holds that directory, a stand-in for it under ``tmp_path``, nothing under either store
+    is opened or listed, and its exports are unavailable as absent files are: the malformed export
+    standing there neither leaves the tolerance result null nor carries the sections (AAP 0.4.5,
+    0.6.7)."""
+    reference.install_seam(monkeypatch)
+    record = reference.run_record("blocked")
+    checkout_report = file_state(repo_paths.report_file)
+    holder = tmp_path / "store"
+    exports = holder / "sas_exports"
+    exports.mkdir(parents=True)
+    # Read, this headerless export raises InputDataError, which no fresh result survives.
+    (exports / schemas.SAS_EXPORT_FILES[0]).write_bytes(b"")
+    monkeypatch.setattr(RepoPaths, "sas_exports_dir", property(lambda _paths: exports))
+    argv = _reference_argv(reference)
+    argv[argv.index(option) + 1] = str(exports if placement == "is_exports" else holder)
+    folders = tuple(
+        os.path.realpath(argv[argv.index(name) + 1])
+        for name in ("--references", "--external-evidence")
+    )
+    target = tmp_path / "q.json"
+    touched: list[str] = []
+
+    def note(path: str | None) -> None:
+        if any(_under(path, folder) for folder in folders):
+            touched.append(str(path))
+
+    real_open, real_builtin_open, real_path_open = os.open, builtins.open, Path.open
+    real_listdir, real_scandir = os.listdir, os.scandir
+
+    def spy_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        note(_opened_path(path, dir_fd))
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    def spy_builtin_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        note(_opened_path(file))
+        return real_builtin_open(file, *args, **kwargs)
+
+    def spy_path_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+        # Python 3.10's Path.open calls the io.open its accessor bound at import, which no patch
+        # of io.open reaches, and the export loader reads through Path.open.
+        note(_opened_path(path))
+        return real_path_open(path, *args, **kwargs)
+
+    def spy_listdir(path: Any = ".") -> list[str]:
+        note(_opened_path(path))
+        return real_listdir(path)
+
+    def spy_scandir(path: Any = ".") -> Iterator[os.DirEntry[str]]:
+        note(_opened_path(path))
+        return real_scandir(path)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(qualify, "RepoPaths", SimpleNamespace(checkout=lambda: write_paths))
+        patched.setattr(os, "open", spy_open)
+        patched.setattr(builtins, "open", spy_builtin_open)
+        patched.setattr(io, "open", spy_builtin_open)
+        patched.setattr(Path, "open", spy_path_open)
+        patched.setattr(os, "listdir", spy_listdir)
+        patched.setattr(os, "scandir", spy_scandir)
+        code, out, err = _cli(
+            [*argv, "--json", str(target), "--report", "--run-record", str(record)], capsys
+        )
+
+    assert code == _STOP, "\n".join(out + err)
+    assert f"verdict: {_BLOCKED}" in out and "references: none admitted" in out
+    assert _errors(err) == [], err
+    assert touched == []
+    counts = json.loads(target.read_text(encoding="ascii"))["tolerance_result"]
+    assert counts is not None and set(counts) == set(compare.STATUSES), counts
+    lines = _section(write_paths.report_file).splitlines()
+    assert not any(line.startswith("The sections above are carried") for line in lines)
+    tolerance = next(line for line in lines if line.startswith("- Tolerance result ("))
+    assert "unavailable" not in tolerance, tolerance
+    assert file_state(repo_paths.report_file) == checkout_report
+
+
 # --- Admission: table shapes, the column catalog and the decoder (AAP 0.5.4, 0.5.7, 0.6.3) ------
 
 _FIRST_LABEL = _stratum_label(*qualify.STRATA[0])
@@ -8787,6 +10248,457 @@ def test_committed_keys_and_pinned_shapes_in_both_scopes(
     _assert_outcome(_run(reference), "BLOCKED", 2, row=row, phrase=phrase)
 
 
+def _numbers_in_hex16(column: str) -> Callable[[list[str], list[list[str]]], None]:
+    """A HEX16 edit storing the character key ``column`` as the numbers 1 to the row count, in
+    file order: its key text as the native file's text of each number, and a ``<column>_hex16``
+    counterpart holding its bits."""
+
+    def edit(header: list[str], records: list[list[str]]) -> None:
+        at = header.index(column)
+        header.append(f"{column}_hex16")
+        for position, record in enumerate(records):
+            record[at] = str(float(position + 1))
+            record.append(_hex16(_bits(float(position + 1))))
+
+    return edit
+
+
+def _numbers_in_native(column: str) -> Callable[[_Native], None]:
+    """The native edit agreeing with :func:`_numbers_in_hex16`: ``column`` stored as the numbers 1
+    to the row count, in row order, as a numeric column 8 bytes wide."""
+
+    def edit(native: _Native) -> None:
+        native.frame[column] = [float(position + 1) for position in range(len(native.frame))]
+        native.markers[column] = [None] * len(native.frame)
+        native.columns = [
+            qualify.NativeColumn(entry.name, "num", 8) if entry.name == column else entry
+            for entry in native.columns
+        ]
+
+    return edit
+
+
+def _text_stored_as_numbers(table: str, column: str) -> Callable[[ReferenceFixture], None]:
+    """Store the character ``column`` of the final ``table`` as the numbers 1 to its row count,
+    alike in its native file and its HEX16 file (key text and a ``<column>_hex16`` counterpart),
+    and in its column catalog row for an external table, then reseal: the pair agrees cell by cell
+    and only the declared type is broken. A baseline HEX16 counterpart gets the same edit, so
+    baseline agreement holds."""
+
+    def mutate(fixture: ReferenceFixture) -> None:
+        fixture.edit_hex16("final", table, _numbers_in_hex16(column))
+        fixture.set_native("final", table, _numbers_in_native(column))
+        _catalog_column_type(fixture, table, column)
+        fixture.reseal()
+
+    return mutate
+
+
+def _catalog_column_type(fixture: ReferenceFixture, table: str, column: str) -> None:
+    """For an external ``table``, set the ``external_columns.csv`` type and width of ``column`` to
+    those its final native file now stores; a committed table has no catalog row."""
+    if qualify.REFERENCE_TABLES[table].committed:
+        return
+    stored = next(
+        entry
+        for entry in fixture.native(fixture.row("final", table, "sas7bdat")).columns
+        if entry.name == column
+    )
+    path = fixture.references / _CATALOG_NAME
+    header, records = _read_csv(path)
+    for record in records:
+        if (record[header.index("table")], record[header.index("column")]) == (table, column):
+            record[header.index("type")] = stored.type
+            record[header.index("length")] = str(stored.length)
+    _write_csv(path, header, records)
+
+
+def _text_in_hex16(column: str) -> Callable[[list[str], list[list[str]]], None]:
+    """A HEX16 edit storing the numeric key ``column`` as text: its ``<column>_hex16`` counterpart
+    dropped and each key text written as ``T`` and the number, as :func:`_text_in_native` stores
+    it, so no key text is a number."""
+
+    def edit(header: list[str], records: list[list[str]]) -> None:
+        drop = header.index(f"{column}_hex16")
+        del header[drop]
+        at = header.index(column)
+        for record in records:
+            del record[drop]
+            record[at] = f"T{record[at]}"
+
+    return edit
+
+
+def _text_in_native(column: str) -> Callable[[_Native], None]:
+    """The native edit agreeing with :func:`_text_in_hex16`: the numeric key ``column`` stored as
+    character, each value as ``T`` and its integer text, as wide as its longest text."""
+
+    def edit(native: _Native) -> None:
+        texts = [f"T{_int_text(value)}" for value in native.frame[column]]
+        native.frame[column] = texts
+        del native.markers[column]
+        native.columns = [
+            qualify.NativeColumn(entry.name, "char", max(map(len, texts)))
+            if entry.name == column
+            else entry
+            for entry in native.columns
+        ]
+
+    return edit
+
+
+def _numbers_stored_as_text(table: str, column: str) -> Callable[[ReferenceFixture], None]:
+    """Store the numeric key ``column`` of the final ``table`` as text that is no number, alike in
+    its native file and its HEX16 file, and in its column catalog row for an external table, then
+    reseal: the pair agrees cell by cell and only the declared type is broken, so reading the key
+    by that type would convert text to a number. A baseline HEX16 counterpart gets the same
+    edit."""
+
+    def mutate(fixture: ReferenceFixture) -> None:
+        fixture.edit_hex16("final", table, _text_in_hex16(column))
+        fixture.set_native("final", table, _text_in_native(column))
+        _catalog_column_type(fixture, table, column)
+        fixture.reseal()
+
+    return mutate
+
+
+@pytest.mark.parametrize(
+    ("table", "column"),
+    [
+        pytest.param("glm_xpx", "Parameter", id="xpx_parameter_numeric"),
+        pytest.param("glm_invxpx", "Parameter", id="invxpx_parameter_numeric"),
+        pytest.param("parameter_estimates", "Parameter", id="estimates_parameter_numeric"),
+        pytest.param("css_anadata", "USUBJID", id="anadata_subject_key_numeric"),
+        pytest.param("css_anadata", "PARAMCD", id="anadata_stratum_key_numeric"),
+    ],
+)
+def test_wrongly_typed_native_column_is_refused_before_any_check_reads_it(
+    table: str, column: str, reference: ReferenceFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A character column that a native and HEX16 pair stores consistently, but as numbers, is a
+    shape difference (AAP 0.5.6 Shapes, row 4) naming the table and the column; the table is
+    withdrawn before the matrix binding, aliasing, stratum counts or the subject scan read it by
+    its declared type, so admission gives BLOCKED with exit 2 and never raises."""
+    reference.install_seam(monkeypatch)
+    _text_stored_as_numbers(table, column)(reference)
+
+    result = _run(reference)
+
+    phrase = f"{table}: column {column} is stored as num, not as the declared char"
+    _assert_outcome(result, _BLOCKED, _STOP, row="4", phrase=phrase)
+    shown = " ".join(reason.text for reason in result.reasons)
+    assert not any(value in shown for value in _subject_values(reference))
+
+
+@pytest.mark.parametrize(
+    ("table", "column"),
+    [
+        pytest.param("css_stats", "ATPTN", id="stats_stratum_key_text"),
+        pytest.param("css_stats", "AVISITN", id="stats_visit_key_text"),
+        pytest.param("summary_sums", "TRTPN", id="sums_treatment_key_text"),
+        pytest.param("css_anadata", "ATPTN", id="anadata_stratum_key_text"),
+    ],
+)
+def test_wrongly_typed_numeric_key_is_refused_before_any_pairing(
+    table: str, column: str, reference: ReferenceFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A numeric key that a native and HEX16 pair stores consistently, but as text that is no
+    number, is a shape difference naming the table and the declared column (AAP 0.5.6 Shapes,
+    row 4). Admission refuses the native file before pairing it, so no key text is converted to a
+    number; the table is not admitted and the run gives BLOCKED with exit 2. The public native
+    cross-check the capture driver calls refuses the pair with the same problem, through the
+    verified decoder or the pair's own table, and returns it instead of raising (AAP 0.6.3)."""
+    reference.install_seam(monkeypatch)
+    _numbers_stored_as_text(table, column)(reference)
+
+    result = _run(reference)
+
+    phrase = f"{table}: column {column} is stored as char, not as the declared num"
+    _assert_outcome(result, _BLOCKED, _STOP, row="4", phrase=phrase)
+    spec = qualify.REFERENCE_TABLES[table]
+    hex_table, problems = qualify.parse_hex16_file(
+        reference.path(reference.row("final", table, "hex16")).read_bytes(),
+        spec.key,
+        declared_columns=_declared_columns_of(table),
+    )
+    assert hex_table is not None, problems
+    native = reference.native(reference.row("final", table, "sas7bdat")).table()
+    for decoder in (_pair_inputs(reference)[2], None):
+        assert qualify.native_cross_check(table, spec, "", hex_table, native, decoder) == (phrase,)
+
+
+def _subject_named_column(
+    table: str, kind: str, width: int, subject: str = "USUBJID"
+) -> Callable[[ReferenceFixture], str]:
+    """Add to the final ``table`` a stored column named with a ``subject`` value of the external
+    store, ``kind`` and ``width`` bytes wide: numeric in its native file and its HEX16 file alike,
+    or character in its native file alone, and listed in the column catalog for an external
+    table; then reseal and return the value."""
+
+    def mutate(fixture: ReferenceFixture) -> str:
+        value = min(str(entry) for entry in fixture.python_tables["css_anadata"][subject])
+        rows = len(fixture.native(fixture.row("final", table, "sas7bdat")).frame)
+        numbers = [float(position + 1) for position in range(rows)]
+
+        def native(entry: _Native) -> None:
+            entry.frame[value] = numbers if kind == "num" else ["x"] * rows
+            if kind == "num":
+                entry.markers[value] = [None] * rows
+            entry.columns.append(qualify.NativeColumn(value, kind, width))
+
+        def hex16(header: list[str], records: list[list[str]]) -> None:
+            header.append(value)
+            for record, number in zip(records, numbers, strict=True):
+                record.append(_hex16(_bits(number)))
+
+        fixture.set_native("final", table, native)
+        if kind == "num":
+            fixture.edit_hex16("final", table, hex16, baseline=False)
+        if not qualify.REFERENCE_TABLES[table].committed:
+            path = fixture.references / _CATALOG_NAME
+            header, records = _read_csv(path)
+            added = {"role": table, "run": "final", "table": table, "stratum": ""}
+            added.update(column=value, type=kind, length=str(width))
+            _write_csv(path, header, [*records, [added[name] for name in header]])
+        fixture.reseal()
+        return value
+
+    return mutate
+
+
+_SHORT_UNDECLARED = (
+    "css_stats: 1 undeclared column is stored in fewer than 8 bytes and is compared as its 8-byte "
+    "in-memory pattern"
+)
+_CATALOG_UNDECLARED = (
+    "external_columns.csv does not describe exactly the columns and types of the final "
+    "css_anadata: 1 undeclared column"
+)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "phrases"),
+    [
+        pytest.param(
+            _subject_named_column("css_stats", "num", 8),
+            ("css_stats: 1 stored column is not a declared column",),
+            id="numeric_pair",
+        ),
+        pytest.param(
+            _subject_named_column("css_stats", "num", 4),
+            ("css_stats: 1 stored column is not a declared column", _SHORT_UNDECLARED),
+            id="short_numeric_pair",
+        ),
+        pytest.param(
+            _subject_named_column("css_stats", "char", 1),
+            ("css_stats: 1 stored column is not a declared column",),
+            id="character_native_column",
+        ),
+        pytest.param(
+            _subject_named_column("glm_xpx", "char", 1),
+            (
+                "glm_xpx: 1 matrix column is not numeric",
+                "glm_xpx: it holds 7 matrix columns, not the 6 of its rows per stratum",
+            ),
+            id="character_matrix_column",
+        ),
+        pytest.param(
+            # A STUDYID value is a SAS name, so the catalog row naming it is well formed.
+            _subject_named_column("css_anadata", "char", 1, subject="STUDYID"),
+            ("css_anadata: 1 stored column is not a declared column", _CATALOG_UNDECLARED),
+            id="external_column_in_the_catalog",
+        ),
+    ],
+)
+def test_a_stored_column_the_table_does_not_declare_is_counted_never_named(
+    mutate: Callable[[ReferenceFixture], str],
+    phrases: tuple[str, ...],
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    write_paths: RepoPaths,
+) -> None:
+    """A native column the reference table does not declare is the file's own: the shape problems,
+    the cross-check's warnings and the column-catalog reasons count it and never name it, so a
+    column named with a subject value of the external store gives BLOCKED with exit 2 while no
+    reason, stdout or stderr line, ``--json`` text or report text shows the value (AAP 0.5.6
+    Shapes, 0.6.3, 0.6.4, 0.8.3)."""
+    reference.install_seam(monkeypatch)
+    value = mutate(reference)
+    record = reference.run_record("capture")
+    target = tmp_path / "result.json"
+
+    result = _run(reference)
+    argv = [*_reference_argv(reference), "--json", str(target)]
+    with monkeypatch.context() as patched:
+        patched.setattr(qualify, "RepoPaths", SimpleNamespace(checkout=lambda: write_paths))
+        code, out, err = _cli([*argv, "--report", "--run-record", str(record)], capsys)
+
+    _assert_outcome(result, _BLOCKED, _STOP, row="4", phrase=phrases[0])
+    texts = [reason.text for reason in result.reasons]
+    assert all(any(phrase in text for text in texts) for phrase in phrases), texts
+    assert code == _STOP, "\n".join(out + err)
+    assert any(line.startswith(f"verdict: {_BLOCKED}") for line in out), "\n".join(out)
+    report = write_paths.report_file.read_text(encoding="utf-8")
+    shown = [*texts, *out, *err, target.read_text(encoding="ascii"), report]
+    assert not [text for text in shown if value in text]
+
+
+def _studyid_named_header(
+    table: str, file_format: str, cell: str
+) -> Callable[[ReferenceFixture], str]:
+    """Add to the final ``table``'s ``file_format`` file, HEX16 or CSV, a header column named with
+    a STUDYID value of the external store and holding ``cell`` in every row, as a supplier could;
+    a HEX16 edit reaches its baseline counterpart alike. Reseal and return the value."""
+
+    def mutate(fixture: ReferenceFixture) -> str:
+        value = min(str(entry) for entry in fixture.python_tables["css_anadata"]["STUDYID"])
+
+        def edit(header: list[str], records: list[list[str]]) -> None:
+            header.append(value)
+            for record in records:
+                record.append(cell)
+
+        if file_format == "hex16":
+            fixture.edit_hex16("final", table, edit)
+        else:
+            path = fixture.path(fixture.row("final", table, file_format))
+            header, records = _read_csv(path)
+            edit(header, records)
+            _write_csv(path, header, records)
+        fixture.reseal()
+        return value
+
+    return mutate
+
+
+@pytest.mark.parametrize(
+    ("mutate", "row", "phrases"),
+    [
+        pytest.param(
+            _studyid_named_header("css_stats", "hex16", "not hex digits"),
+            "5",
+            (
+                (
+                    "final css_stats: 1 undeclared HEX16 column holds 60 values that are not 16 "
+                    "hex digits"
+                ),
+            ),
+            id="hex16_column_not_hex",
+        ),
+        pytest.param(
+            _studyid_named_header("css_stats", "hex16", _hex16(_bits(1.0))),
+            "5",
+            ("css_stats: 1 HEX16 column has no numeric native column",),
+            id="hex16_column_valid_hex",
+        ),
+        pytest.param(
+            _studyid_named_header("glm_xpx", "csv", "not a number"),
+            "5",
+            (
+                (
+                    "final glm_xpx CSV: dynamic header columns: 7, not the 6 design and response "
+                    "columns"
+                ),
+                "final glm_xpx CSV: 1 undeclared column: 12 cells are not numbers",
+            ),
+            id="matrix_csv_column_not_a_number",
+        ),
+        pytest.param(
+            _studyid_named_header("css_stats", "csv", "1"),
+            "5",
+            ("final css_stats CSV: header columns the export does not write: 1",),
+            id="export_csv_column",
+        ),
+    ],
+)
+def test_a_header_column_the_table_does_not_declare_is_counted_never_named(
+    mutate: Callable[[ReferenceFixture], str],
+    row: str,
+    phrases: tuple[str, ...],
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    write_paths: RepoPaths,
+) -> None:
+    """A HEX16 or CSV header column the reference table does not declare is the file's own: the
+    HEX16 digit check, the native cross-check and the CSV checks count it and never name it, so a
+    column named with a STUDYID value of the external store, in a consistently resealed folder,
+    gives BLOCKED with exit 2 while no reason, stdout or stderr line, ``--json`` text or report
+    text shows the value (AAP 0.5.7, 0.6.4, 0.8.3)."""
+    reference.install_seam(monkeypatch)
+    value = mutate(reference)
+    record = reference.run_record("capture")
+    target = tmp_path / "result.json"
+
+    result = _run(reference)
+    argv = [*_reference_argv(reference), "--json", str(target)]
+    with monkeypatch.context() as patched:
+        patched.setattr(qualify, "RepoPaths", SimpleNamespace(checkout=lambda: write_paths))
+        code, out, err = _cli([*argv, "--report", "--run-record", str(record)], capsys)
+
+    _assert_outcome(result, _BLOCKED, _STOP, row=row, phrase=phrases[0])
+    texts = [reason.text for reason in result.reasons]
+    assert all(any(phrase in text for text in texts) for phrase in phrases), texts
+    assert code == _STOP, "\n".join(out + err)
+    assert any(line.startswith(f"verdict: {_BLOCKED}") for line in out), "\n".join(out)
+    report = write_paths.report_file.read_text(encoding="utf-8")
+    shown = [*texts, *out, *err, target.read_text(encoding="ascii"), report]
+    assert not [text for text in shown if value in text]
+
+
+_UNDECLARED_HEX16 = "1 undeclared HEX16 column holds 1 value that is not 16 hex digits"
+
+
+@pytest.mark.parametrize(
+    ("table", "column", "declared", "problem"),
+    [
+        pytest.param(
+            "css_stats",
+            "mean",
+            True,
+            "HEX16 column mean: 1 value is not 16 hex digits",
+            id="declared_column",
+        ),
+        pytest.param(
+            "css_stats",
+            "AVISITN_hex16",
+            True,
+            "HEX16 column AVISITN_hex16: 1 value is not 16 hex digits",
+            id="numeric_key_counterpart",
+        ),
+        pytest.param("glm_xpx", "", True, _UNDECLARED_HEX16, id="matrix_column"),
+        pytest.param("css_stats", "mean", False, _UNDECLARED_HEX16, id="nothing_declared"),
+    ],
+)
+def test_hex16_digit_problems_name_only_declared_columns(
+    table: str, column: str, declared: bool, problem: str, reference: ReferenceFixture
+) -> None:
+    """``parse_hex16_file`` names a pattern column whose cell is not 16 hex digits only when the
+    table declares it, or declares the numeric key it is the ``_hex16`` counterpart of; an XPX
+    matrix column, whose name is a SAS parameter label, and any column of a call that declares
+    none are counted (AAP 0.5.7, 0.6.4)."""
+    spec = qualify.REFERENCE_TABLES[table]
+    header, records = _read_csv(reference.path(reference.row("final", table, "hex16")))
+    fixed = {name.upper() for name in _declared_columns_of(table)}
+    name = column or next(
+        name
+        for name in header[len(spec.key) :]
+        if name.upper() not in fixed and not name.upper().endswith("_HEX16")
+    )
+    records[0][header.index(name)] = "not hex digits"
+    options = {"declared_columns": _declared_columns_of(table)} if declared else {}
+
+    hex_table, problems = qualify.parse_hex16_file(_csv_bytes(header, records), spec.key, **options)
+
+    assert hex_table is None
+    assert problems == (problem,)
+
+
+
 def _catalog_edit(
     table: str, column: str, action: str, field_name: str = "", text: str = ""
 ) -> Callable[[ReferenceFixture], None]:
@@ -8885,6 +10797,77 @@ def test_column_catalog_describes_exactly_the_external_tables(
     committed = qualify.validate_references(reference.references, scope="committed")
     assert any(phrase in reason.text for reason in committed), [r.text for r in committed]
     _assert_outcome(_run(reference), "BLOCKED", 2, row="5", phrase=phrase)
+
+
+#: The reason a committed CSV that is no SAS table gives, after the label of its role, when its
+#: manifest ``columns`` are not those :func:`qualify.metadata_csv_columns` computes from its bytes.
+_METADATA_COLUMNS = (
+    "the manifest's columns are not the file's header, each column char and as long as its "
+    "longest value"
+)
+
+
+def _header_counted(columns: list[dict[str, Any]]) -> None:
+    """Every width at least as long as its column's name: the declaration of a writer that counts
+    the header row."""
+    for column in columns:
+        column["length"] = max(column["length"], len(column["name"]))
+
+
+def _first_column_numeric(columns: list[dict[str, Any]]) -> None:
+    columns[0]["type"] = "num"
+
+
+def _first_columns_swapped(columns: list[dict[str, Any]]) -> None:
+    columns[0], columns[1] = columns[1], columns[0]
+
+
+@pytest.mark.parametrize(
+    ("path", "label"),
+    [
+        pytest.param(_INDEX_NAME, "the evidence index", id="evidence_index"),
+        pytest.param(_CATALOG_NAME, "final external_columns csv", id="external_columns"),
+        pytest.param(_FINDINGS_NAME, "final triage_findings csv", id="triage_findings"),
+    ],
+)
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(_header_counted, id="header_counted"),
+        pytest.param(_first_column_numeric, id="numeric_type"),
+        pytest.param(_first_columns_swapped, id="columns_reordered"),
+    ],
+)
+def test_manifest_columns_of_metadata_csvs_are_bound_to_their_bytes(
+    path: str,
+    label: str,
+    change: Callable[[list[dict[str, Any]]], None],
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The manifest ``columns`` of ``evidence_index.csv``, ``external_columns.csv`` and
+    ``triage_findings.csv`` are exactly those :func:`qualify.metadata_csv_columns` computes from the
+    file's bytes. The fixture's declaration passes; one that departs from it in a width, a type or
+    the column order, under a manifest whose every digest still holds and with the file unchanged,
+    is a column-catalog mismatch naming the file's role, in both scopes (row 5, AAP 0.5.8,
+    0.6.3)."""
+    reference.install_seam(monkeypatch)
+    if path == _FINDINGS_NAME:
+        reference.add_triage_findings([])
+    entry = _manifest_entry(reference, path)
+    data = (reference.references / path).read_bytes()
+    assert entry["columns"] == qualify.metadata_csv_columns(data)
+    assert qualify.validate_references(reference.references, scope="committed") == ()
+    declared = copy.deepcopy(entry["columns"])
+    change(entry["columns"])
+    assert entry["columns"] != declared, f"the change leaves the {path} declaration as it was"
+    reference.write_manifest()
+
+    assert (reference.references / path).read_bytes() == data
+    phrase = f"{label}: {_METADATA_COLUMNS}"
+    committed = qualify.validate_references(reference.references, scope="committed")
+    assert [(reason.row, reason.text) for reason in committed] == [("5", phrase)]
+    _assert_outcome(_run(reference), _BLOCKED, _STOP, row="5", phrase=phrase)
 
 
 #: The one reason a failed decoder check adds for the pairs whose missing cells it leaves
@@ -9069,6 +11052,121 @@ def test_glm_input_consistency_counts_only_the_pinned_fit(
     )
 
 
+@pytest.mark.parametrize("row", ["Read", "Used"])
+@pytest.mark.parametrize(
+    ("kind", "computed"),
+    [
+        pytest.param("Read", "the glm_input rows the WHERE text selects", id="NObsRead"),
+        pytest.param("Used", "the complete cases of glm_input", id="NObsUsed"),
+    ],
+)
+def test_glm_input_consistency_checks_the_structured_nobs_counts(
+    kind: str,
+    computed: str,
+    row: str,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ``NObsRead`` and ``NObsUsed`` counts this release writes on every NObs row are held to
+    the WHERE and complete-case counts as each Label row's ``N`` is (AAP 0.5.6): one of them one
+    higher on one row, alike in its native, CSV and HEX16 forms and resealed, is the row-4 reason
+    alone, naming the stratum and the column, while every ``N`` still agrees."""
+    reference.install_seam(monkeypatch)
+    column = f"NObs{kind}"
+    key = _first_stratum_key(Label=f"Number of Observations {row}")
+    count = float(_native_value(reference, "glm_nobs", key, column))
+    _set_final_cells(reference, "glm_nobs", key, {column: count + 1})
+    result = _run(reference)
+
+    reason = (
+        f"{qualify._STRATUM_LABELS[0]}: NObs {kind} differs from {computed} "
+        f"({column} of 1 of the 2 rows)"
+    )
+    _assert_outcome(result, "BLOCKED", 2, row="4", phrase=reason)
+    assert [(found.row, found.text) for found in result.reasons if found.row is not None] == [
+        ("4", reason)
+    ]
+
+
+_NOBS_READ = "Number of Observations Read"
+_NOBS_USED = "Number of Observations Used"
+_NOBS_OTHER = f'whose Label is neither "{_NOBS_READ}" nor "{_NOBS_USED}"'
+_NOBS_READ_DIFFERS = "NObs Read differs from the glm_input rows the WHERE text selects"
+_NOBS_NO_READ = f'{_NOBS_READ_DIFFERS} (no row labelled "{_NOBS_READ}")'
+_NOBS_NO_USED = (
+    f'NObs Used differs from the complete cases of glm_input (no row labelled "{_NOBS_USED}")'
+)
+
+
+@pytest.mark.parametrize(
+    ("labels", "row", "phrase", "reasons"),
+    [
+        pytest.param(
+            {"Read": "unread", "Used": "unused"},
+            "4",
+            _NOBS_OTHER,
+            (f"glm_nobs holds 2 rows {_NOBS_OTHER}", _NOBS_NO_READ, _NOBS_NO_USED),
+            id="labels_only_containing_read_and_used",
+        ),
+        pytest.param(
+            {"Read": _NOBS_READ.lower()},
+            "4",
+            _NOBS_OTHER,
+            (f"glm_nobs holds 1 row {_NOBS_OTHER}", _NOBS_NO_READ),
+            id="read_label_in_another_case",
+        ),
+        pytest.param(
+            {"Used": _NOBS_READ},
+            "5",
+            "glm_nobs: HEX16 file: 1 key is duplicated",
+            (f'{_NOBS_READ_DIFFERS} (2 rows labelled "{_NOBS_READ}")', _NOBS_NO_USED),
+            id="both_rows_labelled_read",
+        ),
+    ],
+)
+def test_glm_input_consistency_binds_each_count_to_its_exact_label(
+    labels: Mapping[str, str],
+    row: str,
+    phrase: str,
+    reasons: tuple[str, ...],
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each NObs count's ``N`` is read from the one row whose Label is exactly the release's text
+    for it, trailing blanks aside and case kept, never from a Label that merely contains ``read``
+    or ``used``; the stratum holds exactly those two rows (AAP 0.5.4, 0.5.6). The first stratum's
+    Label rows rewritten as ``labels``, alike in their native, CSV and HEX16 forms and resealed,
+    while every count still agrees, is BLOCKED with exit 2 on ``row``. ``glm_input_consistency``
+    on the bound tables gives ``reasons``, each naming the stratum and the Label it lacks, repeats
+    or does not expect; on row 4 they are the admission's row-4 reasons. A repeated Label repeats
+    the table key, so admission refuses ``glm_nobs`` on row 5 before the check is reached."""
+    reference.install_seam(monkeypatch)
+    for kind, text in labels.items():
+        key = _first_stratum_key(Label=f"Number of Observations {kind}")
+        _set_final_cells(reference, "glm_nobs", key, {"Label": text})
+    result = _run(reference)
+
+    expected = tuple(f"{_FIRST_LABEL}: {reason}" for reason in reasons)
+    _assert_outcome(result, "BLOCKED", 2, row=row, phrase=phrase)
+    admitted = tuple(found.text for found in result.reasons if found.row == "4")
+    assert admitted == (expected if row == "4" else ())
+    frames = {
+        stratum: reference.native(
+            reference.row(
+                "final",
+                "glm_input",
+                "sas7bdat",
+                table=_glm_input_name(paramcd, atptn),
+                stratum=stratum,
+            )
+        ).frame
+        for (paramcd, atptn), stratum in zip(qualify.STRATA, qualify._STRATUM_LABELS, strict=True)
+    }
+    nobs = reference.native(reference.row("final", "glm_nobs", "sas7bdat")).frame
+    classlevels = reference.native(reference.row("final", "glm_classlevels", "sas7bdat")).frame
+    assert qualify.glm_input_consistency(frames, nobs, classlevels) == expected
+
+
 @pytest.mark.parametrize(
     ("table", "columns"),
     [
@@ -9212,6 +11310,24 @@ def test_table_constants_derived_from_the_schemas_keep_their_values() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("shared", "literal"),
+    [
+        pytest.param(qualify.TABLE_FORMATS, ("sas7bdat", "csv", "hex16"), id="table_formats"),
+        pytest.param(
+            qualify.INDEX_KEYS, ("role", "run", "table", "format", "stratum"), id="index_keys"
+        ),
+    ],
+)
+def test_shared_manifest_vocabulary_is_the_schema_literal(
+    shared: tuple[str, ...], literal: tuple[str, ...]
+) -> None:
+    """The table-file formats and the evidence-index key, defined once in qualify and consumed by
+    the driver and the reference fixture, are the literal values of the manifest schema and the
+    evidence index (AAP 0.5.8), asserted here apart from those consumers."""
+    assert shared == literal
+
+
 def _restart(started: str, finished: str) -> Callable[[dict[str, Any]], None]:
     """Give the manifest's run these timestamps, with the run_id that names the start."""
 
@@ -9297,6 +11413,340 @@ def test_manifest_value_domains_are_malformed(
 
     assert reasons and all(reason.row == "2" for reason in reasons), reasons
     assert any(phrase in reason.text for reason in reasons), reasons
+
+
+def _file_entry(
+    kind: str, edit: Callable[[dict[str, Any]], object]
+) -> Callable[[dict[str, Any]], None]:
+    """Apply ``edit`` to the ``committed`` summary_sums CSV entry or the first ``external`` one."""
+
+    def apply(manifest: dict[str, Any]) -> None:
+        edit(manifest["files"][_file_ordinals(manifest)[kind] - 1])
+
+    return apply
+
+
+def _file_ordinals(manifest: Mapping[str, Any]) -> dict[str, int]:
+    """The ``files[N]`` ordinals reasons give the entries :func:`_file_entry` edits."""
+    numbered = list(enumerate(manifest["files"], start=1))
+    return {
+        "committed": next(number for number, entry in numbered if entry.get("path") == _SUMS_CSV),
+        "external": next(number for number, entry in numbered if entry.get("committed") is False),
+    }
+
+
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        pytest.param(
+            lambda manifest: manifest.update(program=7, extra_key=1),
+            ("the manifest has 1 unknown key", f"program is not {PROGRAM_07_02}"),
+            id="program_and_unknown_key",
+        ),
+        pytest.param(
+            lambda manifest: (manifest.pop("bridge"), manifest.update(program=7)),
+            ("the manifest lacks bridge", f"program is not {PROGRAM_07_02}"),
+            id="no_bridge_and_program",
+        ),
+        pytest.param(
+            lambda manifest: manifest["run"].update(attempt="bad id!", zzz=1),
+            ("run has 1 unknown key", "run.attempt is not a valid string"),
+            id="run",
+        ),
+        pytest.param(
+            lambda manifest: (
+                manifest["sas"]["options"].pop("LOCALE"),
+                manifest["sas"]["options"].update(java_version=5),
+            ),
+            ("sas.options lacks LOCALE", "sas.options.java_version is not a string"),
+            id="sas_options",
+        ),
+        pytest.param(
+            lambda manifest: (
+                manifest["python"].update(zzz=1),
+                manifest["python"]["dependencies"].pop("scipy"),
+            ),
+            ("python has 1 unknown key", "python.dependencies does not name scipy"),
+            id="python",
+        ),
+        pytest.param(
+            lambda manifest: (
+                manifest["inputs"]["macros"].pop(qualify.LAUNCHER_MACROS[0]),
+                manifest["inputs"]["macros"].update({qualify.LAUNCHER_MACROS[1]: "nothex"}),
+            ),
+            (
+                f"inputs.macros lacks {qualify.LAUNCHER_MACROS[0]}",
+                f"inputs.macros.{qualify.LAUNCHER_MACROS[1]} is not a valid string",
+            ),
+            id="input_macros",
+        ),
+        pytest.param(
+            lambda manifest: manifest["log"].update(zzz=1, error_count=-1),
+            ("log has 1 unknown key", "log.error_count is not an integer of at least 0"),
+            id="log",
+        ),
+        pytest.param(
+            _file_entry("committed", lambda entry: (entry.pop("rows"), entry.update(bytes=-1))),
+            (
+                "files[{committed}] lacks rows",
+                "files[{committed}].bytes is not an integer of at least 0",
+            ),
+            id="committed_file",
+        ),
+        pytest.param(
+            _file_entry(
+                "committed",
+                lambda entry: (
+                    entry["columns"][0].pop("length"),
+                    entry["columns"][0].update(type="float"),
+                ),
+            ),
+            (
+                "files[{committed}].columns[1] lacks length",
+                "files[{committed}].columns[1].type is neither num nor char",
+            ),
+            id="committed_column",
+        ),
+        pytest.param(
+            _file_entry("external", lambda entry: entry.update(zzz=1, sha256="x")),
+            (
+                "files[{external}] has 1 unknown key",
+                "files[{external}].sha256 is not a valid string",
+            ),
+            id="external_file",
+        ),
+        pytest.param(
+            lambda manifest: manifest.update(evidence={"path": 5, "zzz": 1}),
+            (
+                "evidence lacks sha256",
+                "evidence has 1 unknown key",
+                "evidence.path is not a string",
+            ),
+            id="evidence",
+        ),
+        pytest.param(
+            lambda manifest: manifest["bridge"].update(zzz=1, status="bogus"),
+            (
+                "bridge has 1 unknown key",
+                "bridge.status is neither match nor mismatch",
+                "bridge.status disagrees with its matched counts",
+            ),
+            id="bridge",
+        ),
+        # A files entry of unknown kind still has the fields both kinds share checked; the
+        # committed-only fields it holds are neither unknown keys nor judged.
+        pytest.param(
+            _file_entry(
+                "committed",
+                lambda entry: (entry.pop("committed"), entry.update(rows=-1, sha256="x")),
+            ),
+            (
+                "files[{committed}] lacks committed",
+                "files[{committed}].sha256 is not a valid string",
+                "files[{committed}].rows is not an integer of at least 0",
+            ),
+            id="file_without_committed",
+        ),
+        pytest.param(
+            _file_entry("external", lambda entry: entry.update(committed="no", rows=1.5, zzz=1)),
+            (
+                "files[{external}] has 1 unknown key",
+                "files[{external}].committed is not a boolean",
+                "files[{external}].rows is not an integer of at least 0",
+            ),
+            id="file_committed_not_boolean",
+        ),
+        # run_id's type and form are checked without run.started_utc; naming it needs both.
+        pytest.param(
+            lambda manifest: (manifest["run"].pop("started_utc"), manifest["run"].update(run_id=7)),
+            ("run lacks started_utc", "run.run_id is not a string"),
+            id="run_id_type_without_start",
+        ),
+        pytest.param(
+            lambda manifest: (
+                manifest["run"].pop("started_utc"),
+                manifest["run"].update(run_id=f"{PROGRAM_07_02}-yesterday"),
+            ),
+            ("run lacks started_utc", "run.run_id is not the program and a UTC instant"),
+            id="run_id_form_without_start",
+        ),
+        pytest.param(
+            lambda manifest: manifest["run"].pop("started_utc"),
+            ("run lacks started_utc",),
+            id="run_id_well_formed_without_start",
+        ),
+        pytest.param(
+            lambda manifest: manifest["run"].update(run_id=f"{PROGRAM_07_02}-2000-01-01T00:00:00Z"),
+            ("run.run_id is not the program and run.started_utc",),
+            id="run_id_naming_another_start",
+        ),
+        # Malformed members are counted and hide no pin fault of the well-formed ones; a pin
+        # whose member is malformed is reported once, by that count.
+        pytest.param(
+            lambda manifest: (
+                manifest["python"]["dependencies"].update(numpy=5),
+                manifest["python"]["dependencies"].pop("scipy"),
+            ),
+            (
+                "python.dependencies is not an object of non-empty strings: 1 malformed member",
+                "python.dependencies does not name scipy",
+            ),
+            id="malformed_dependency_and_missing_pin",
+        ),
+        pytest.param(
+            lambda manifest: (
+                manifest["python"]["dependencies"].update(
+                    {"numpy": "", "saspy": None, "": "1.0", "unpinned_tool": 5, "pandas": "0.0"}
+                ),
+                manifest["python"]["dependencies"].pop("scipy"),
+            ),
+            (
+                "python.dependencies is not an object of non-empty strings: 4 malformed members",
+                "python.dependencies does not name scipy",
+                (
+                    "python.dependencies.pandas does not meet its pin ==2.3.3 in "
+                    "python/wpct/requirements.txt"
+                ),
+                "python.dependencies has 1 unpinned package",
+            ),
+            id="malformed_dependencies_beside_pin_faults",
+        ),
+    ],
+)
+def test_manifest_faults_are_reported_together(
+    reference_template: ReferenceFixture,
+    edit: Callable[[dict[str, Any]], object],
+    expected: tuple[str, ...],
+) -> None:
+    """A missing or unknown key in an object leaves the values of its present keys checked, at the
+    top level and in every nested object, so every row-2 reason is reported at once (AAP 0.6.4)."""
+    manifest = copy.deepcopy(reference_template.manifest)
+    ordinals = _file_ordinals(manifest)
+    edit(manifest)
+
+    reasons = qualify.validate_manifest(manifest)
+
+    assert all(reason.row == "2" for reason in reasons), reasons
+    assert [reason.text for reason in reasons] == [
+        f"manifest.json: {text.format(**ordinals)}" for text in expected
+    ]
+
+
+def test_every_manifest_fault_is_reported_by_qualification(
+    reference: ReferenceFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Key-set faults at the top level beside value faults in a files entry of unknown kind, in
+    run_id without run.started_utc and in python.dependencies beside a malformed member: the
+    admission reports every one of them and BLOCKS at row 2 (AAP 0.6.4)."""
+    reference.install_seam(monkeypatch)
+    manifest = reference.manifest
+    committed = _file_ordinals(manifest)["committed"]
+    manifest.update(program=7, extra_key=1)
+    manifest.pop("bridge")
+    entry = manifest["files"][committed - 1]
+    entry.pop("committed")
+    entry.update(rows=-1, sha256="x")
+    manifest["run"].pop("started_utc")
+    manifest["run"]["run_id"] = 7
+    manifest["python"]["dependencies"].update(numpy=5)
+    manifest["python"]["dependencies"].pop("scipy")
+    reference.write_manifest()
+    expected = [
+        f"manifest.json: {text}"
+        for text in (
+            "the manifest lacks bridge",
+            "the manifest has 1 unknown key",
+            f"program is not {PROGRAM_07_02}",
+            "run lacks started_utc",
+            "run.run_id is not a string",
+            "python.dependencies is not an object of non-empty strings: 1 malformed member",
+            "python.dependencies does not name scipy",
+            f"files[{committed}] lacks committed",
+            f"files[{committed}].sha256 is not a valid string",
+            f"files[{committed}].rows is not an integer of at least 0",
+        )
+    ]
+
+    result = _run(reference)
+
+    _assert_outcome(result, _BLOCKED, _STOP, row="2")
+    assert [(reason.row, reason.text) for reason in result.reasons] == [
+        ("2", text) for text in expected
+    ]
+    assert not any(quantity.evaluated for quantity in result.quantities)
+
+
+_PINS = "python/wpct/requirements.txt"
+_SAS_PINS = "python/wpct/reference/sas_capture/requirements-sas.txt"
+
+
+@pytest.mark.parametrize(
+    ("requirements", "sas", "expected"),
+    [
+        pytest.param(b"a==1\n", None, (("a", _PINS, "==1"),), id="no_sas_pin_file"),
+        pytest.param(
+            b"# pins\na==1  # direct\n\n",
+            b"saspy>=5.0,<6\n",
+            (("a", _PINS, "==1"), ("saspy", _SAS_PINS, "<6,>=5.0")),
+            id="first_install_range",
+        ),
+        pytest.param(b"a>=1\n", None, f"{_PINS} pins a to neither one exact", id="other_range"),
+        pytest.param(
+            b"saspy>=5.0,<6\n",
+            None,
+            f"{_PINS} pins saspy to neither one exact version nor saspy>=5.0,<6 of "
+            "requirements-sas.txt",
+            id="first_install_range_outside_its_file",
+        ),
+        pytest.param(b"a==1\n", b"a>=5.0,<6\n", f"{_SAS_PINS} pins a to neither", id="range_of_a"),
+        pytest.param(b"a==1.*\n", None, f"{_PINS} pins a to neither one exact", id="wildcard"),
+        pytest.param(b"a==1\n", b"A==1\n", f"{_SAS_PINS} pins A a second time", id="twice"),
+        pytest.param(b"a ==\n", None, f"{_PINS} holds a line that is not a requirement", id="no_pin"),
+        pytest.param(b"a==1\n", b"\xff\n", f"{_SAS_PINS} is not UTF-8 text", id="not_utf8"),
+    ],
+)
+def test_requirement_pins_read_exact_pins_and_the_first_install_range(
+    tmp_path: Path,
+    requirements: bytes,
+    sas: bytes | None,
+    expected: tuple[tuple[str, ...], ...] | str,
+) -> None:
+    """The pin inventory ``python.dependencies`` and the driver are held to (AAP 0.3.1): exact
+    pins and the one first-install range, requirements-sas.txt only where it exists; any other
+    line refuses the inventory with every problem named."""
+    project = tmp_path / "python" / "wpct"
+    (project / "reference" / "sas_capture").mkdir(parents=True)
+    (project / "requirements.txt").write_bytes(requirements)
+    if sas is not None:
+        (project / "reference" / "sas_capture" / "requirements-sas.txt").write_bytes(sas)
+    paths = RepoPaths(repo_root=tmp_path, write_root=tmp_path)
+
+    if isinstance(expected, str):
+        with pytest.raises(qualify.InputDataError, match=re.escape(expected)):
+            qualify.requirement_pins(paths)
+    else:
+        assert [tuple(pin) for pin in qualify.requirement_pins(paths)] == list(expected)
+
+
+@pytest.mark.parametrize(
+    ("specifier", "version", "admitted"),
+    [
+        pytest.param("==2.2.6", "2.2.6", True, id="exact"),
+        pytest.param("==2.2.6", "2.2.6.0", False, id="exact_padded"),
+        pytest.param("==2.2.6", "2.2.6+local", False, id="exact_local"),
+        pytest.param("<6,>=5.0", "5.110.0", True, id="in_range"),
+        pytest.param("<6,>=5.0", "6.0", False, id="above_range"),
+        pytest.param("<6,>=5.0", "not a version", False, id="no_version"),
+    ],
+)
+def test_requirement_pin_admits_only_its_version(
+    specifier: str, version: str, admitted: bool
+) -> None:
+    """An exact pin admits its version character for character; the first-install range admits a
+    version it contains."""
+    pin = qualify.RequirementPin("saspy", _SAS_PINS, specifier)
+
+    assert pin.admits(version) is admitted
 
 
 @pytest.mark.parametrize(
@@ -9422,7 +11872,7 @@ def test_an_entry_with_the_index_signature_does_not_displace_the_index(
     """Another manifest entry declared as format csv with the index keys is not taken for the
     index: no manifest schema signature selects evidence (AAP 0.2.6)."""
     reference.install_seam(monkeypatch)
-    _manifest_entry(reference, _CATALOG_NAME)["keys"] = list(_INDEX_KEYS)
+    _manifest_entry(reference, _CATALOG_NAME)["keys"] = list(qualify.INDEX_KEYS)
     reference.write_manifest()
     result = _run(reference)
 
@@ -9457,6 +11907,170 @@ def test_index_reasons_name_every_missing_and_duplicated_binding(
     assert unbound[0].startswith(f"{len(removed)} required evidence files")
     assert sorted(_listed(unbound[0])) == sorted(_binding_label(row) for row in removed)
     assert _listed(duplicated[0]) == [_binding_label(duplicate)]
+
+
+def _ordinal(fixture: ReferenceFixture, path: str) -> int:
+    """The ``files[N]`` ordinal, counted from 1, of the manifest entry that lists ``path``."""
+    return next(
+        number
+        for number, entry in enumerate(fixture.manifest["files"], start=1)
+        if entry.get("path") == path
+    )
+
+
+def _changed_digit(path: Path) -> None:
+    """Change the last digit of a file in place, its size kept and no digest resealed."""
+    data = bytearray(path.read_bytes())
+    data[-2] = ord("1") if data[-2] != ord("1") else ord("2")
+    path.write_bytes(bytes(data))
+
+
+def _sealed_hex16_byte(fixture: ReferenceFixture) -> tuple[tuple[str, str], ...]:
+    """One byte of the sealed final ``glm_fitstatistics`` HEX16 file changed."""
+    row = fixture.row("final", "glm_fitstatistics", "hex16")
+    _changed_digit(fixture.path(row))
+    where = f"manifest files[{_ordinal(fixture, row['path'])}] ({_binding_label(row)})"
+    return (("3", f"{where}: its SHA-256 or size differs from the manifest"),)
+
+
+def _native_row_dropped(fixture: ReferenceFixture) -> tuple[tuple[str, str], ...]:
+    """The final ``css_stats`` native frame loses a row while its bytes, and so every digest,
+    stay: the file was read and refused, which its pair's row-5 reason says."""
+
+    def drop(native: _Native) -> None:
+        native.frame = native.frame.iloc[1:].reset_index(drop=True)
+
+    fixture.set_native("final", "css_stats", drop)
+    row = fixture.row("final", "css_stats", "sas7bdat")
+    where = f"manifest files[{_ordinal(fixture, row['path'])}] ({_binding_label(row)})"
+    return (
+        ("3", f"{where}: its row count differs from the manifest"),
+        ("5", "css_stats: the native file was refused"),
+    )
+
+
+def _unbound_file_changed(fixture: ReferenceFixture) -> tuple[tuple[str, str], ...]:
+    """A changed committed file whose path no index row binds: no validated binding names it."""
+    row = fixture.row("final", "summary_sums", "csv")
+    fixture.index.remove(row)
+    fixture.reseal()
+    _changed_digit(fixture.path(row))
+    number = _ordinal(fixture, row["path"])
+    return (
+        ("3", f"manifest files[{number}]: its SHA-256 or size differs from the manifest"),
+        ("5", f"the manifest lists 1 file the index does not bind: files[{number}]"),
+    )
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        pytest.param(_sealed_hex16_byte, id="sealed_hex16_byte"),
+        pytest.param(_native_row_dropped, id="native_row_dropped"),
+        pytest.param(_unbound_file_changed, id="unbound_path"),
+    ],
+)
+def test_row_3_reasons_name_the_binding_the_index_gives_their_path(
+    mutate: Callable[[ReferenceFixture], tuple[tuple[str, str], ...]],
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A row-3 reason names its manifest entry by ordinal and, once the evidence index binds the
+    entry's path, by that binding's run, role, table, format and stratum; an entry no single index
+    row binds keeps its ordinal alone. The listed path, unvalidated manifest text, is never shown
+    (AAP 0.6.4: a rejection names the file's role)."""
+    reference.install_seam(monkeypatch)
+    expected = mutate(reference)
+    result = _run(reference)
+
+    _assert_outcome(result, "BLOCKED", 2, row="3")
+    given = [(reason.row, reason.text) for reason in result.reasons]
+    assert [pair for pair in expected if pair not in given] == [], given
+    listed = [entry["path"] for entry in reference.manifest["files"] if entry["committed"]]
+    assert [text for row, text in given if row == "3" and any(p in text for p in listed)] == []
+
+
+_GLM_INPUT_STRATA = (("DIABP/815", "glm_input_DIABP_815"), ("SYSBP/816", "glm_input_SYSBP_816"))
+
+
+def _glm_input_natives_unreadable(fixture: ReferenceFixture) -> tuple[tuple[str, str], ...]:
+    """Both external glm_input native files hold bytes the native reader refuses."""
+    expected: list[tuple[str, str]] = []
+    for stratum, table in _GLM_INPUT_STRATA:
+        row = fixture.row("final", "glm_input", "sas7bdat", table=table, stratum=stratum)
+        del fixture.native_registry[_sha256(fixture.path(row).read_bytes())]
+        label = _binding_label(row)
+        expected.append(("5", f"the {label} file cannot be read, so its rows cannot be counted"))
+        expected.append(("5", f"{table} ({stratum}): the native file was refused"))
+    return tuple(expected)
+
+
+def _glm_input_hex16_missing(fixture: ReferenceFixture) -> tuple[tuple[str, str], ...]:
+    """Both external glm_input HEX16 files are gone."""
+    expected: list[tuple[str, str]] = []
+    for stratum, table in _GLM_INPUT_STRATA:
+        row = fixture.row("final", "glm_input", "hex16", table=table, stratum=stratum)
+        fixture.path(row).unlink()
+        expected.append(("5", f"the external {_binding_label(row)} file is missing"))
+    return tuple(expected)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        pytest.param(_glm_input_natives_unreadable, id="natives_unreadable"),
+        pytest.param(_glm_input_hex16_missing, id="hex16_missing"),
+    ],
+)
+def test_external_reasons_name_each_stratum_apart(
+    mutate: Callable[[ReferenceFixture], tuple[tuple[str, str], ...]],
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same fault in both strata's external files gives one reason per stratum, each naming
+    its table and stratum, so no two strata share a line (AAP 0.6.4: a rejection names the file's
+    role and stratum); a native file that was read and refused is never called unavailable."""
+    reference.install_seam(monkeypatch)
+    expected = mutate(reference)
+    result = _run(reference)
+
+    _assert_outcome(result, "BLOCKED", 2, row="5")
+    given = [(reason.row, reason.text) for reason in result.reasons]
+    assert [pair for pair in expected if pair not in given] == [], given
+    assert len(given) == len(set(given)), given
+    assert not [text for _row, text in given if "native file is unavailable" in text], given
+
+
+def test_unlisted_golden_files_are_named_only_by_a_plain_path(
+    reference: ReferenceFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file in the golden folder that the index does not list is row 5 (AAP 0.5.8), named when
+    its path is plain ASCII and holds no protected value. Any other is counted under the nearest
+    folder that may be named, or at the top level, so neither an unusual name nor a subject value
+    is shown (AAP 0.6.4)."""
+    reference.install_seam(monkeypatch)
+    subject = min(_subject_values(reference))
+    for relative in (
+        "notes/extra_evidence.txt",
+        "notes/odd name;$x.txt",
+        "odd dir;/inner/file.txt",
+        f"{subject}.txt",
+    ):
+        path = reference.references / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"an evidence file the index does not list\n")
+    result = _run(reference)
+
+    _assert_outcome(result, "BLOCKED", 2, row="5")
+    unlisted = [reason.text for reason in result.reasons if "not listed in the index" in reason.text]
+    assert unlisted == [
+        (
+            "4 files in the golden folder are not listed in the index: notes/extra_evidence.txt, "
+            "2 files whose names are not shown at the top level, 1 file whose name is not shown "
+            "in notes/"
+        )
+    ], [reason.text for reason in result.reasons]
+    assert not [reason.text for reason in result.reasons if subject in reason.text]
 
 
 def test_a_missing_final_listing_leaves_the_independent_checks_running(
@@ -10238,6 +12852,115 @@ def test_evidence_option_is_held_to_the_indexed_file(
     assert (payload["verdict"], payload["exit_code"]) == (verdict, exit_code)
 
 
+#: The reason a regular-file refusal of ``--evidence`` gives, as ``_Admitter._read`` words it.
+_NOT_REGULAR = "is not a contained regular file with one hard link"
+
+
+def _ignored_evidence_option(problem: str) -> str:
+    """The warning of an explicit ``--evidence`` that cannot be read, beside a manifest without
+    an evidence entry; it names the option, never the path."""
+    return (
+        f"the --evidence file {problem} and the manifest has no evidence entry, so --evidence is "
+        "ignored"
+    )
+
+
+def _explicit_evidence(fixture: ReferenceFixture, kind: str) -> Path:
+    """An explicit ``--evidence`` path outside both stores: a readable empty record list, or one
+    that holds no readable file: nothing, a directory or a FIFO without a writer."""
+    path = fixture.run_dir / f"{kind}_evidence.json"
+    if kind == "readable":
+        path.write_bytes(b"[]\n")
+    elif kind == "directory":
+        path.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(path)
+    elif kind != "missing":
+        raise ValueError(f"unknown explicit evidence kind {kind!r}")
+    return path
+
+
+@contextlib.contextmanager
+def _unblocked(seconds: int = 120) -> Iterator[None]:
+    """Fail, rather than hang, when the body blocks for ``seconds``: a FIFO opened for reading
+    without ``O_NONBLOCK`` waits for a writer forever. ``pytest.fail`` is no ``OSError``, so no
+    read refusal of qualify absorbs it."""
+
+    def expire(_signum: int, _frame: object) -> None:
+        pytest.fail(f"qualification blocked for {seconds} s")
+
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        pytest.param(None, [], id="default_absent"),
+        pytest.param(
+            "readable",
+            [
+                (
+                    "an evidence file is present but the manifest has no evidence entry, so "
+                    "nothing authenticates it and it is ignored"
+                )
+            ],
+            id="readable",
+        ),
+        pytest.param("missing", [_ignored_evidence_option("is missing")], id="missing"),
+        pytest.param("directory", [_ignored_evidence_option(_NOT_REGULAR)], id="directory"),
+        pytest.param("fifo", [_ignored_evidence_option(_NOT_REGULAR)], id="fifo"),
+    ],
+)
+def test_an_evidence_option_without_an_entry_is_ignored_with_a_warning(
+    kind: str | None,
+    expected: list[str],
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a manifest evidence entry no evidence file is used, so the verdict stays EXACT
+    PASS; an explicit ``--evidence`` still gives one warning, which says why when the path is
+    missing, a directory or a FIFO (read without blocking), while the absent default file leaves
+    nothing to ignore and gives no reason (AAP 0.6.4)."""
+    reference.install_seam(monkeypatch)
+    assert "evidence" not in reference.manifest
+    assert not (reference.references / _EVIDENCE_NAME).exists()
+    evidence = None if kind is None else _explicit_evidence(reference, kind)
+    with _unblocked():
+        result = _run(reference, evidence=evidence)
+
+    _assert_outcome(result, _EXACT, _PASS, row="13")
+    assert [(reason.kind, reason.row, reason.text) for reason in result.reasons] == [
+        ("warning", None, text) for text in expected
+    ]
+
+
+def test_an_evidence_option_directory_without_an_entry_is_a_printed_warning(
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``python -m wpct qualify --evidence <directory>`` on a manifest without an evidence entry
+    prints EXACT PASS, exit 0, and one warning naming the ``--evidence`` file but not its path,
+    with nothing on stderr (AAP 0.6.4)."""
+    reference.install_seam(monkeypatch)
+    target = _explicit_evidence(reference, "directory")
+    code, out, err = _cli([*_reference_argv(reference), "--evidence", str(target)], capsys)
+    shown = "\n".join(out + err)
+
+    assert (code, err) == (_PASS, []), shown
+    assert out[1] == f"verdict: {_EXACT} [SAS {_SYSVLONG}; SAS/STAT {_SAS_STAT}]", shown
+    assert [line for line in out if line.startswith("reason: ")] == [
+        f"reason: warning: {_ignored_evidence_option(_NOT_REGULAR)}"
+    ], shown
+    assert str(target) not in shown and target.name not in shown, shown
+
+
 @pytest.mark.parametrize(
     ("store", "phrase", "unread"),
     [
@@ -10451,7 +13174,8 @@ def _set_final_cells(
 
 
 def _nobs_count(kind: str) -> Callable[[ReferenceFixture, _Context], None]:
-    """One observation more in the first stratum's NObs ``kind`` count (``Read`` or ``Used``)."""
+    """One observation more in ``N`` of the first stratum's NObs ``kind`` row (``Read`` or
+    ``Used``); its ``NObsRead`` and ``NObsUsed`` stay as they are."""
 
     def mutate(fixture: ReferenceFixture, _context: _Context) -> None:
         key = _first_stratum_key(Label=f"Number of Observations {kind}")
@@ -10524,7 +13248,7 @@ def _unestablished_with_aliased_flipped(fixture: ReferenceFixture, context: _Con
 
 
 def _unbound_files(
-    table: str, formats: Sequence[str] = _TABLE_FORMATS
+    table: str, formats: Sequence[str] = qualify.TABLE_FORMATS
 ) -> Callable[[ReferenceFixture, _Context], None]:
     """Remove the final ``table`` files in ``formats``, with their index rows and manifest
     entries, and reseal."""
@@ -10644,7 +13368,7 @@ _ADMISSION_GATE_CASES = [
             _Gate(
                 _nobs_count(kind),
                 "4",
-                (("4", f"DIABP/815: NObs {kind} differs from {text}"),),
+                (("4", f"DIABP/815: NObs {kind} differs from {text} (N of the {kind} row)"),),
             ),
             id=f"nobs_{kind.lower()}",
         )
@@ -11440,6 +14164,59 @@ def test_report_carries_the_sections_when_the_python_run_fails(
     section = _section(write_paths.report_file)
     assert "carried byte for byte" in section
     assert f"- Verdict: **{_LOGIC}**" in section
+    assert file_state(repo_paths.report_file) == checkout_report
+
+
+def test_carried_sections_leave_the_report_tolerance_unavailable_and_the_json_counts_kept(
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    write_paths: RepoPaths,
+    repo_paths: RepoPaths,
+    file_state: Callable[[str | Path], Any],
+) -> None:
+    """With ``--json --report``, a WPCT-F.07.07 run that raises ``InputDataError`` carries the
+    existing sections: the report says so and that the current tolerance result is unavailable,
+    naming the exception class and its message, and its verdict criterion is unmet for that
+    reason, while ``--json``, written before the report, keeps the 07.02 counts it computed
+    itself; the verdict and exit are unchanged (AAP 0.4.5)."""
+    reference.install_seam(monkeypatch)
+    checkout_report = file_state(repo_paths.report_file)
+    cause = f"{schemas.PROGRAM_07_07}: synthetic input fault"
+
+    def unreadable(*_args: Any, **_kwargs: Any) -> ProgramResult:
+        raise qualify.InputDataError(cause)
+
+    monkeypatch.setattr(qualify.wpct_f_07_07, "run", unreadable)
+    monkeypatch.setattr(qualify, "RepoPaths", SimpleNamespace(checkout=lambda: write_paths))
+    target = tmp_path / "q.json"
+    record = reference.run_record("capture")
+    argv = [*_reference_argv(reference), "--json", str(target)]
+
+    code, out, err = _cli([*argv, "--report", "--run-record", str(record)], capsys)
+
+    assert code == _PASS, "\n".join(out + err)
+    assert _errors(err) == [], err
+    assert out[1] == f"verdict: {_EXACT} [SAS {_SYSVLONG}; SAS/STAT {_SAS_STAT}]"
+    payload = json.loads(target.read_text(encoding="ascii"))
+    counts = payload["tolerance_result"]
+    assert counts is not None and set(counts) == set(compare.STATUSES), counts
+    assert sum(counts.values()) > 0, counts
+    (json_verdict,) = [
+        item["detail"] for item in payload["criteria"] if item["name"].startswith("One verdict")
+    ]
+    assert "the tolerance result is unavailable" not in json_verdict, json_verdict
+    lines = _section(write_paths.report_file).splitlines()
+    assert any(line.startswith("The sections above are carried byte for byte") for line in lines)
+    assert (
+        f"- Tolerance result ({PROGRAM_07_02}, `python/wpct/tolerances.json`): unavailable: "
+        f"InputDataError: {cause}; it never changes the verdict"
+    ) in lines
+    (report_verdict,) = [line for line in lines if line.startswith("| One verdict")]
+    assert "| not met | computed | " in report_verdict, report_verdict
+    assert "the tolerance result is unavailable" in report_verdict, report_verdict
+    assert f"- Verdict: **{_EXACT}**" in "\n".join(lines)
     assert file_state(repo_paths.report_file) == checkout_report
 
 
@@ -13338,6 +16115,201 @@ def test_report_destination_inside_a_reference_store_is_refused(
     assert file_state(repo_paths.report_file) == checkout_report
 
 
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        pytest.param(
+            "references_hold_report",
+            "the report destination lies inside --references",
+            id="references_hold_report",
+        ),
+        pytest.param(
+            "external_store_is_report",
+            "the report destination lies inside --external-evidence",
+            id="external_store_is_report",
+        ),
+        pytest.param(
+            "no_run_record",
+            "the report needs a validated run record (--run-record), and none was given",
+            id="no_run_record",
+        ),
+        pytest.param(
+            "unvalidated_run_record",
+            "invalid run record: schema_version is not the integer 1",
+            id="unvalidated_run_record",
+        ),
+        pytest.param(
+            "subject_in_run_record",
+            "invalid run record: a string holds a secret or a subject value",
+            id="subject_in_run_record",
+        ),
+        pytest.param(
+            "other_revision",
+            "HEAD differs from the run record's tested revision",
+            id="other_revision",
+        ),
+        pytest.param("no_tested_sha", _NO_TESTED_REVISION, id="no_tested_sha"),
+    ],
+)
+def test_report_writer_refuses_unmet_preconditions_before_it_opens_anything(
+    case: str,
+    message: str,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    write_paths: RepoPaths,
+    repo_paths: RepoPaths,
+    result_07_02: ProgramResult,
+    file_state: Callable[[str | Path], Any],
+) -> None:
+    """``write_qualification_report`` holds every caller, not only the command line, to the
+    preconditions of ``--report``: a report file inside either store, a missing or unvalidated
+    run record, one holding a subject value of the admitted store, or one whose tested revision is
+    not ``HEAD`` is an ``OutputPathError`` naming the precondition, raised before the existing
+    sections are rendered, a private copy is made or the destination is vetted or opened, so an
+    earlier report and the write root's entries stay as they were (AAP 0.4.5, 0.6.4, 0.8.3)."""
+    reference.install_seam(monkeypatch)
+    checkout_report = file_state(repo_paths.report_file)
+    path = reference.run_record("capture")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if case == "subject_in_run_record":
+        data["gate"]["reason"] = f"synthetic run record naming {min(_subject_values(reference))}"
+        path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    result = _run(reference, run_record=path)
+    record: qualify.RunRecord | None = qualify.read_run_record(path)
+    references, external = str(reference.references), str(reference.external)
+    if case == "references_hold_report":
+        references = str(write_paths.write_root)
+    elif case == "external_store_is_report":
+        external = str(write_paths.report_file)
+    elif case == "no_run_record":
+        record = None
+    elif case == "unvalidated_run_record":
+        record = qualify.RunRecord(MappingProxyType({**data, "schema_version": 2}))
+    elif case in ("other_revision", "no_tested_sha"):
+        tested = "0" * 40 if case == "other_revision" else None
+        record = qualify.validate_run_record(
+            json.loads(_record_with(data, ("closeout", "tested_sha"), tested))
+        )
+    write_paths.report_file.parent.mkdir(parents=True)
+    write_paths.report_file.write_bytes(b"# An earlier report\n")
+    kept, entries = file_state(write_paths.report_file), _entries(write_paths.write_root)
+    for name in (
+        "_existing_sections",
+        "_private_copies",
+        "vet_fixed_destination",
+        "open_fixed_destination",
+    ):
+        monkeypatch.setattr(qualify, name, _refuse_call(f"qualify.{name}"))
+
+    with pytest.raises(qualify.OutputPathError) as refused:
+        qualify.write_qualification_report(
+            result,
+            record,
+            (reference.python_tables, result_07_02),
+            paths=write_paths,
+            references=references,
+            external_evidence=external,
+        )
+
+    assert refused.value.reason == message
+    assert file_state(write_paths.report_file) == kept
+    assert _entries(write_paths.write_root) == entries
+    assert file_state(repo_paths.report_file) == checkout_report
+
+
+@pytest.mark.parametrize("earlier_report", [False, True], ids=["no_earlier_report", "earlier"])
+@pytest.mark.parametrize("ran_with", ["no_run_record", "clean_run_record"])
+def test_report_writer_checks_the_run_record_it_writes_for_subject_values(
+    ran_with: str,
+    earlier_report: bool,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    write_paths: RepoPaths,
+    repo_paths: RepoPaths,
+    result_07_02: ProgramResult,
+    file_state: Callable[[str | Path], Any],
+) -> None:
+    """The run record ``write_qualification_report`` writes from is checked itself against the
+    subject values of the store the run admitted (``result.protected``), whatever record the run
+    was given: after a run with no record or with a clean one, a schema-valid record naming a
+    subject value is the ``OutputPathError`` the command line gives for it, raised before anything
+    is rendered, copied, vetted or opened, so no report file is created and an earlier one keeps
+    its bytes (AAP 0.4.5, 0.8.3)."""
+    reference.install_seam(monkeypatch)
+    checkout_report = file_state(repo_paths.report_file)
+    clean = reference.run_record("capture")
+    result = _run(reference, run_record=None if ran_with == "no_run_record" else clean)
+    _assert_outcome(result, _EXACT, _PASS, row="13")
+    assert result.run_record_problem is None
+    subject = min(_subject_values(reference))
+    data = json.loads(clean.read_text(encoding="utf-8"))
+    data["gate"]["reason"] = f"synthetic run record naming {subject}"
+    record = qualify.validate_run_record(data)
+    write_paths.report_file.parent.mkdir(parents=True)
+    if earlier_report:
+        write_paths.report_file.write_bytes(b"# An earlier report\n")
+        kept = file_state(write_paths.report_file)
+    entries = _entries(write_paths.write_root)
+    for name in (
+        "_existing_sections",
+        "_private_copies",
+        "vet_fixed_destination",
+        "open_fixed_destination",
+    ):
+        monkeypatch.setattr(qualify, name, _refuse_call(f"qualify.{name}"))
+
+    with pytest.raises(qualify.OutputPathError) as refused:
+        qualify.write_qualification_report(
+            result,
+            record,
+            (reference.python_tables, result_07_02),
+            paths=write_paths,
+            references=str(reference.references),
+            external_evidence=str(reference.external),
+        )
+
+    assert refused.value.reason == "invalid run record: a string holds a secret or a subject value"
+    assert subject not in str(refused.value)
+    if earlier_report:
+        assert file_state(write_paths.report_file) == kept
+    else:
+        assert not os.path.lexists(write_paths.report_file)
+    assert _entries(write_paths.write_root) == entries
+    assert file_state(repo_paths.report_file) == checkout_report
+
+
+def test_report_writer_writes_from_a_clean_run_record_the_run_was_not_given(
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    write_paths: RepoPaths,
+    repo_paths: RepoPaths,
+    result_07_02: ProgramResult,
+    file_state: Callable[[str | Path], Any],
+) -> None:
+    """A clean run record still stands behind a report when the run was given none: the writer's
+    own check of it against the admitted store's subject values passes, and the report carries
+    the verdict and no subject value (AAP 0.4.5, 0.8.3)."""
+    reference.install_seam(monkeypatch)
+    checkout_report = file_state(repo_paths.report_file)
+    result = _run(reference)
+    _assert_outcome(result, _EXACT, _PASS, row="13")
+
+    report = qualify.write_qualification_report(
+        result,
+        qualify.read_run_record(reference.run_record("capture")),
+        (reference.python_tables, result_07_02),
+        paths=write_paths,
+        references=str(reference.references),
+        external_evidence=str(reference.external),
+    )
+
+    assert report == write_paths.report_file.resolve()
+    assert f"- Verdict: **{_EXACT}**" in _section(write_paths.report_file)
+    text = write_paths.report_file.read_text(encoding="utf-8")
+    assert not [value for value in _subject_values(reference) if value in text]
+    assert file_state(repo_paths.report_file) == checkout_report
+
+
 # --- Output destinations in a sandbox checkout (AAP 0.4.3, 0.6.4) --------------------------------
 
 
@@ -13614,6 +16586,501 @@ def test_private_copies_are_never_placed_inside_a_protected_directory(
     assert _entries(outside) == [] and _entries(protected) == before
 
 
+def _without_memory_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make ``sealed_memory_file`` see a platform without ``os.memfd_create``."""
+    monkeypatch.delattr(qualify.os, "memfd_create")
+
+
+#: Why ``sealed_memory_file`` refuses a platform without ``os.memfd_create``.
+_NO_MEMORY_FILES = (
+    "this platform has no memfd_create, so verified bytes cannot be parsed without a named file"
+)
+
+
+def test_a_sealed_memory_file_holds_exactly_its_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``sealed_memory_file`` yields a ``/proc/self/fd`` path that reads exactly the bytes given,
+    sealed against every write, resize and further seal, and closes it when the context ends;
+    nothing is written to the temporary directory (AAP 0.6.4, 0.8.3)."""
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(qualify.tempfile, "tempdir", str(scratch))
+    data = b"verified \x00 bytes\n" * 4096
+    seals = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+
+    with qualify.sealed_memory_file(data, "wpct-native.sas7bdat") as path:
+        assert path.startswith("/proc/self/fd/")
+        descriptor = int(path.rsplit("/", 1)[1])
+        assert Path(path).read_bytes() == data
+        assert fcntl.fcntl(descriptor, fcntl.F_GET_SEALS) & seals == seals
+        with pytest.raises(PermissionError):
+            os.write(descriptor, b"x")
+        with pytest.raises(PermissionError):
+            os.ftruncate(descriptor, 0)
+
+    with pytest.raises(OSError):
+        os.fstat(descriptor)
+    assert _entries(scratch) == []
+
+
+def test_without_memory_files_no_verified_bytes_stand_in_a_named_file(
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    repo_paths: RepoPaths,
+) -> None:
+    """Where the platform has no ``memfd_create``, ``sealed_memory_file`` has no named-file
+    fallback: it refuses before anything is written, so the bridge refuses a listing and a run
+    that must parse a native file ends with one stderr line and exit 2. The temporary directory
+    stays empty and neither store changes, so verified evidence never stands in a named file
+    (AAP 0.4.5, 0.6.4, 0.8.3)."""
+    reference.install_seam(monkeypatch)
+    texts = {
+        role: reference.path(reference.row("final", role, "text")).read_bytes().decode("latin-1")
+        for role in ("program_log", "program_listing")
+    }
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(qualify.tempfile, "tempdir", str(scratch))
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    before = (_entries(reference.references), _entries(reference.external))
+    _without_memory_files(monkeypatch)
+
+    with (
+        pytest.raises(OSError, match=f"^{re.escape(_NO_MEMORY_FILES)}$"),
+        qualify.sealed_memory_file(b"verified bytes", "wpct-native.sas7bdat"),
+    ):
+        raise AssertionError("no path is given without memory files")
+    with pytest.raises(OSError, match=f"^{re.escape(_NO_MEMORY_FILES)}$"):
+        qualify.compute_bridge(texts["program_log"], texts["program_listing"], paths=repo_paths)
+    code, out, err = _cli(_reference_argv(reference), capsys)
+
+    assert code == _STOP and out == [], "\n".join(out + err)
+    assert _errors(err) == [
+        f"python -m wpct qualify: error: qualification stopped: OSError: {_NO_MEMORY_FILES}"
+    ], err
+    assert "Traceback" not in "\n".join(err)
+    assert _entries(scratch) == []
+    assert (_entries(reference.references), _entries(reference.external)) == before
+
+
+def test_native_and_bridge_reads_write_no_temporary_file(
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    repo_paths: RepoPaths,
+) -> None:
+    """Admission parses every native file, the subject-level ones included, and both bridge texts
+    from sealed memory files: with ``$TMPDIR`` and ``tempfile.tempdir`` at an empty directory, a
+    nominal run gives EXACT PASS, makes no temporary directory and leaves that directory empty,
+    and each of the three parsers reads every file but the shipped ones through
+    ``/proc/self/fd`` (AAP 0.6.4, 0.8.3)."""
+    reference.install_seam(monkeypatch)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(qualify.tempfile, "tempdir", str(scratch))
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    made: list[object] = []
+    real_mkdtemp = qualify.tempfile.mkdtemp
+
+    def mkdtemp(*args: Any, **kwargs: Any) -> str:
+        made.append(kwargs.get("dir"))
+        return real_mkdtemp(*args, **kwargs)
+
+    read: list[tuple[str, str]] = []
+
+    def recorded(name: str, reader: Callable[..., Any]) -> Callable[..., Any]:
+        def wrapper(path: str | os.PathLike[str], *args: Any, **kwargs: Any) -> Any:
+            read.append((name, os.fspath(path)))
+            return reader(path, *args, **kwargs)
+
+        return wrapper
+
+    monkeypatch.setattr(qualify.tempfile, "mkdtemp", mkdtemp)
+    monkeypatch.setattr(qualify, "_read_native", recorded("native", qualify._read_native))
+    for name in ("parse_log_checkpoints", "parse_glm_listing"):
+        reader = getattr(qualify.sas_reference, name)
+        monkeypatch.setattr(qualify.sas_reference, name, recorded(name, reader))
+
+    result = _run(reference)
+
+    _assert_outcome(result, _EXACT, _PASS, row="13")
+    assert made == [] and _entries(scratch) == []
+    unshipped = [
+        (name, path)
+        for name, path in read
+        if not Path(path).is_relative_to(repo_paths.repo_root)
+    ]
+    assert {name for name, _path in unshipped} == {
+        "native", "parse_log_checkpoints", "parse_glm_listing"
+    }, read
+    assert all(path.startswith("/proc/self/fd/") for _name, path in unshipped), unshipped
+
+
+@pytest.mark.parametrize(
+    ("data", "error"),
+    [
+        pytest.param(b"", "ReadstatError: Unable to read from file", id="empty"),
+        pytest.param(
+            b"not a SAS data set\n" * 64,
+            "ReadstatError: Invalid file, or file has unsupported features",
+            id="garbage",
+        ),
+        pytest.param(None, "PyreadstatError: File <path> does not exist!", id="missing"),
+    ],
+)
+def test_the_native_reader_reports_bytes_that_do_not_parse_as_input_data(
+    data: bytes | None, error: str, tmp_path: Path
+) -> None:
+    """The real ``_read_native`` turns pyreadstat's refusal of what it reads, bytes that are no
+    SAS data set or no file at all, into ``InputDataError`` naming the reader's error and never
+    the path, so callers report the file and never a tool failure (AAP 0.4.3, 0.6.3)."""
+    with contextlib.ExitStack() as stack:
+        if data is None:
+            path = str(tmp_path / "absent.sas7bdat")
+        else:
+            path = stack.enter_context(qualify.sealed_memory_file(data, "wpct-native.sas7bdat"))
+        with pytest.raises(qualify.InputDataError) as caught:
+            qualify._read_native(path)
+    assert str(caught.value) == f"the native file does not parse: {error}"
+    assert path not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [ImportError("No module named 'pyreadstat'"), RuntimeError("the reader broke")],
+    ids=["import_error", "runtime_error"],
+)
+def test_a_native_reader_failure_is_a_tool_failure_never_an_unreadable_file(
+    failure: Exception,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A native reader that fails otherwise than by ``InputDataError``, such as a pyreadstat that
+    cannot be imported, is qualify's own failure, never an unreadable file: admission raises it,
+    naming the file and the failure, instead of giving a reason, and the command ends with one
+    stderr line and exit 2, never a traceback (AAP 0.6.4)."""
+
+    def broken(path: str | os.PathLike[str]) -> qualify.NativeTable:
+        raise failure
+
+    monkeypatch.setattr(qualify, "_read_native", broken)
+    stated = f"cannot be read: {type(failure).__name__}: {failure}"
+
+    with pytest.raises(RuntimeError, match="^the committed native file ") as caught:
+        qualify.admit_references(reference.references, external_evidence=reference.external)
+    assert stated in str(caught.value) and caught.value.__cause__ is failure
+
+    code, out, err = _cli(_reference_argv(reference), capsys)
+
+    assert code == _STOP and out == [], "\n".join(out + err)
+    errors = _errors(err)
+    assert len(errors) == 1 and errors[0].startswith(
+        "python -m wpct qualify: error: qualification stopped: RuntimeError: the committed native "
+        "file "
+    ), errors
+    assert stated in errors[0] and "Traceback" not in "\n".join(err)
+
+
+@pytest.mark.parametrize(
+    ("store", "table"), [("committed", "css_stats"), ("external", "css_anadata")]
+)
+def test_a_native_reader_failure_names_the_file_by_its_binding_never_its_listed_name(
+    store: str,
+    table: str,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A native file whose listed name holds a subject value of the external store, read by a
+    reader that cannot be imported, stops the run with one stderr line and exit 2 that names the
+    file by the label of the index row binding it, never by that name: the name is unvalidated
+    manifest or index text, met before the store's subject values are known. A committed file is
+    first read while the committed files are counted, before the index is read, so its failure
+    waits for the index; an external one is read once the index is (AAP 0.6.4, 0.8.3)."""
+    subject = min(_subject_values(reference))
+    row = reference.row("final", table, "sas7bdat")
+    listed = row["path"]
+    renamed = f"{subject}_{listed}"
+    reference.path(row).rename(reference.path(row).with_name(renamed))
+    if store == "committed":
+        reference.file_meta[renamed] = reference.file_meta.pop(listed)
+        for meta in reference.file_meta.values():
+            if meta["native"] == listed:
+                meta["native"] = renamed
+    row["path"] = renamed
+    reference.reseal()
+    failing = _sha256(reference.path(row).read_bytes())
+    failure = ImportError("No module named 'pyreadstat'")
+    registry = reference.native_registry
+
+    def read_native(path: str | os.PathLike[str]) -> qualify.NativeTable:
+        digest = _sha256(Path(path).read_bytes())
+        if digest == failing:
+            raise failure
+        entry = registry.get(digest)
+        if entry is None:
+            raise qualify.InputDataError("the synthetic seam holds no native frame for these bytes")
+        return entry.table()
+
+    monkeypatch.setattr(qualify, "_read_native", read_native)
+    message = (
+        f"the {store} native file (final {table} sas7bdat) cannot be read: ImportError: {failure}"
+    )
+
+    with pytest.raises(RuntimeError) as caught:
+        qualify.admit_references(reference.references, external_evidence=reference.external)
+    assert str(caught.value) == message and caught.value.__cause__ is failure
+
+    code, out, err = _cli(_reference_argv(reference), capsys)
+
+    assert code == _STOP and out == [], "\n".join(out + err)
+    assert _errors(err) == [
+        f"python -m wpct qualify: error: qualification stopped: RuntimeError: {message}"
+    ], err
+    assert not [line for line in err for value in _subject_values(reference) if value in line]
+
+
+@pytest.mark.parametrize(
+    ("area", "bound", "subjects_known", "listed", "cause", "stated"),
+    [
+        pytest.param(
+            "golden", True, False, "{subject}_css_stats.sas7bdat", "No module named 'pyreadstat'",
+            "the committed native file (final css_stats sas7bdat) cannot be read: ImportError: "
+            "No module named 'pyreadstat'",
+            id="bound",
+        ),
+        pytest.param(
+            "golden", False, True, "css_stats.sas7bdat", "No module named 'pyreadstat'",
+            "the committed native file css_stats.sas7bdat cannot be read: ImportError: No module "
+            "named 'pyreadstat'",
+            id="plain_path_once_subjects_are_known",
+        ),
+        pytest.param(
+            "golden", False, False, "css_stats.sas7bdat", "No module named 'pyreadstat'",
+            "a committed native file cannot be read: ImportError: No module named 'pyreadstat'",
+            id="plain_path_before_subjects_are_known",
+        ),
+        pytest.param(
+            "external",
+            False,
+            True,
+            "{subject}_css_anadata.sas7bdat",
+            "No module named 'pyreadstat'",
+            "an external native file cannot be read: ImportError: No module named 'pyreadstat'",
+            id="path_holding_a_subject_value",
+        ),
+        pytest.param(
+            "external", False, True, "raw/../css_anadata.sas7bdat", "No module named 'pyreadstat'",
+            "an external native file cannot be read: ImportError: No module named 'pyreadstat'",
+            id="path_that_is_not_plain",
+        ),
+        pytest.param(
+            "external", True, True, "css_anadata.sas7bdat", "the reader met {subject}",
+            "the external native file (final css_anadata sas7bdat) cannot be read: ImportError",
+            id="failure_text_holding_a_subject_value",
+        ),
+    ],
+)
+def test_a_native_reader_failure_names_its_file_only_by_trusted_text(
+    area: str,
+    bound: bool,
+    subjects_known: bool,
+    listed: str,
+    cause: str,
+    stated: str,
+    reference: ReferenceFixture,
+    repo_paths: RepoPaths,
+) -> None:
+    """A native reader's tool failure names its file by the label of the validated index row that
+    binds it; else by its path, only once the store's subject values are known and when the path
+    is plain and holds none of them; else as a committed or external native file. It keeps the
+    failure's class, and its text unless that holds a protected value (AAP 0.6.4, 0.8.3)."""
+    subject = min(_subject_values(reference))
+    path = listed.format(subject=subject)
+    admitter = qualify._Admitter(
+        reference.references,
+        reference.external,
+        scope="full",
+        evidence_path=None,
+        run_record=None,
+        paths=repo_paths,
+    )
+    admitter.protected = qualify.ProtectedValues.of((), _subject_values(reference))
+    admitter.subjects_known = subjects_known
+    if bound:
+        table = "css_stats" if area == "golden" else "css_anadata"
+        row = qualify._IndexRow(
+            role=table,
+            run="final",
+            attempt_id="capture-01",
+            table=table,
+            format="sas7bdat",
+            stratum="",
+            path=path,
+            bytes=1,
+            sha256="0" * 64,
+            raw_sha256="",
+            rows=1,
+            committed=area == "golden",
+        )
+        admitter.index_rows[row.identity] = row
+
+    error = admitter._reader_failure_error(area, path, ImportError(cause.format(subject=subject)))
+
+    assert type(error) is RuntimeError and str(error) == stated
+
+
+
+#: Runs the ODA driver's ``_parse_native`` (the driver's path is argv[1]) in a fresh interpreter,
+#: so the test process never imports the driver. ``parse`` holds, per case, what it gives for the
+#: same bytes with the real reader (``garbage``) and with seams that raise ``InputDataError``,
+#: ``ImportError`` or ``RuntimeError``. ``boundary`` runs ``main`` for a probe whose attempt
+#: setup is stubbed and whose execution counts a native file's rows under the ``ImportError``
+#: seam, so the driver's own exit boundary decides the code.
+_PARSE_NATIVE_SCRIPT = r"""
+import contextlib, importlib.util, io, json, sys
+from types import SimpleNamespace
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+qualify = driver.qualify
+real = qualify._read_native
+failures = {
+    "refused": qualify.InputDataError("the native file does not parse"),
+    "import_error": ImportError("No module named 'pyreadstat'"),
+    "runtime_error": RuntimeError("the reader broke"),
+}
+
+
+def seam(case):
+    def read_native(path):
+        with open(path, "rb") as handle:
+            if handle.read() != b"native bytes":
+                raise AssertionError("the seam read other bytes than those hashed")
+        raise failures[case]
+
+    return read_native
+
+
+parse = {}
+for case in ("garbage", *failures):
+    qualify._read_native = real if case == "garbage" else seam(case)
+    try:
+        value = driver._parse_native("css_anadata.sas7bdat", b"native bytes")
+        parse[case] = {"outcome": "none" if value is None else "table"}
+    except Exception as exc:
+        parse[case] = {
+            "outcome": "raised",
+            "class": type(exc).__name__,
+            "message": str(exc),
+            "cause": type(exc.__cause__).__name__,
+        }
+
+qualify._read_native = seam("import_error")
+record = {
+    "status": "running", "reasons": [], "exit_code": None, "finished_utc": None,
+    "role": "probe", "attempt_id": "probe-01", "conditions": [], "stage": None,
+}
+closed = SimpleNamespace(close=lambda: None)
+run = SimpleNamespace(
+    record=record, redactor=driver._Redactor("", "", "/home/synthetic"), write=lambda: None,
+    control=None, baseline=None, attempt=closed, root=closed,
+)
+driver._start = lambda args, argv, repo: run
+driver._create_layout = lambda attempt: None
+driver._execute = lambda run: driver._table_rows("css_anadata.sas7bdat", b"native bytes")
+out, err = io.StringIO(), io.StringIO()
+with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    code = driver.main(["--mode", "probe", "--work-dir", sys.argv[2], "--attempt-id", "probe-01"])
+boundary = {
+    "code": code,
+    "status": record["status"],
+    "recorded": record["exit_code"],
+    "stdout": out.getvalue().splitlines(),
+    "stderr": err.getvalue().splitlines(),
+}
+print(json.dumps({"parse": parse, "boundary": boundary}))
+"""
+_DRIVER_IMPORT_FAILURE = (
+    "RuntimeError: the native file css_anadata.sas7bdat cannot be read: ImportError: No module "
+    "named 'pyreadstat'"
+)
+
+
+@pytest.fixture(scope="module")
+def parsed_natives(repo_paths: RepoPaths, tmp_path_factory: pytest.TempPathFactory) -> Any:
+    """Every case of ``_PARSE_NATIVE_SCRIPT``, run once in one fresh interpreter."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    work_root = tmp_path_factory.mktemp("parse-native") / "work"
+    completed = subprocess.run(
+        [sys.executable, "-c", _PARSE_NATIVE_SCRIPT, str(driver), str(work_root)],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        pytest.param("garbage", {"outcome": "none"}, id="garbage"),
+        pytest.param("refused", {"outcome": "none"}, id="refused"),
+        pytest.param(
+            "import_error",
+            {
+                "outcome": "raised",
+                "class": "RuntimeError",
+                "message": _DRIVER_IMPORT_FAILURE.removeprefix("RuntimeError: "),
+                "cause": "ImportError",
+            },
+            id="import_error",
+        ),
+        pytest.param(
+            "runtime_error",
+            {
+                "outcome": "raised",
+                "class": "RuntimeError",
+                "message": (
+                    "the native file css_anadata.sas7bdat cannot be read: RuntimeError: the "
+                    "reader broke"
+                ),
+                "cause": "RuntimeError",
+            },
+            id="runtime_error",
+        ),
+    ],
+)
+def test_oda_driver_parse_native_refuses_only_bytes_that_do_not_parse(
+    case: str, expected: dict[str, str], parsed_natives: Any
+) -> None:
+    """The driver's ``_parse_native`` gives ``None``, a capture condition, only for bytes the
+    reader refuses with ``InputDataError``, the real reader's garbage included; every other
+    reader failure is raised as a tool failure naming the file and its class (AAP 0.5.5)."""
+    assert parsed_natives["parse"][case] == expected
+
+
+def test_oda_driver_native_reader_failure_exits_2_never_1(parsed_natives: Any) -> None:
+    """A native reader failure while an attempt is decided is the driver's own failure: the
+    attempt is refused with exit 2, never rejected with exit 1, and stderr holds one redacted line
+    naming the file and the failure (AAP 0.5.5)."""
+    boundary = parsed_natives["boundary"]
+    assert (boundary["code"], boundary["recorded"], boundary["status"]) == (2, 2, "refused")
+    assert boundary["stdout"] == [f"{PROGRAM_07_02} probe attempt probe-01: refused (exit 2)"]
+    assert boundary["stderr"] == [f"oda_driver: error: {_DRIVER_IMPORT_FAILURE}"]
+
+
 @pytest.mark.parametrize("writer", ["private_copy", "exclusive_create"])
 def test_a_new_files_descriptor_is_closed_when_it_cannot_be_wrapped(
     writer: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -13641,16 +17108,12 @@ def test_a_new_files_descriptor_is_closed_when_it_cannot_be_wrapped(
         os.fstat(taken[0])
 
 
-def test_a_failed_removal_of_the_private_copies_is_one_error_line(
-    reference: ReferenceFixture,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
+def test_a_failed_removal_of_the_private_copies_names_the_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Private copies of verified bytes, subject-level natives among them, that cannot be removed
-    stop the run with one redacted stderr line naming the directory to remove and exit 2, never
-    silently (AAP 0.6.4, 0.8.3)."""
-    reference.install_seam(monkeypatch)
+    """Private copies of the hash-verified loader CSVs, the only copies qualify makes, that cannot
+    be removed when their context ends raise ``OSError`` naming the directory to remove, never a
+    copy's contents (AAP 0.4.5, 0.8.3)."""
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     monkeypatch.setattr(qualify.tempfile, "tempdir", str(scratch))
@@ -13661,33 +17124,45 @@ def test_a_failed_removal_of_the_private_copies_is_one_error_line(
 
     with monkeypatch.context() as patch:
         patch.setattr(qualify.shutil, "rmtree", refuse)
-        code, out, err = _cli(_reference_argv(reference), capsys)
+        with (
+            pytest.raises(OSError) as caught,
+            qualify._private_copies((tmp_path / "store",)) as copies,
+        ):
+            copies.write("loader", f"{PROGRAM_07_02}_css_stats.csv", b"private loader bytes")
     left = sorted(scratch.iterdir())
     for directory in left:
         real_rmtree(directory)
 
-    assert code == 2 and out == [], "\n".join(out + err)
-    errors = _errors(err)
-    assert len(errors) == 1 and errors[0].startswith("python -m wpct qualify: error:"), errors
-    assert "cannot be removed (Permission denied); remove that directory" in errors[0]
-    assert [directory for directory in left if str(directory) in errors[0]], (left, errors)
-    assert "Traceback" not in "\n".join(err)
+    assert len(left) == 1, left
+    assert str(caught.value) == (
+        f"the private copies in {left[0]} cannot be removed (Permission denied); remove that "
+        "directory"
+    )
 
 
+@pytest.mark.parametrize("memory_files", ["sealed", "unavailable"])
 @pytest.mark.parametrize("folder", ["admitted", "absent"])
 def test_no_usable_temporary_directory_stops_only_a_run_that_needs_copies(
     folder: str,
+    memory_files: str,
     reference: ReferenceFixture,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    """The private copies are made when a native file is first read: a folder refused before
-    that keeps its verdict, and a run that needs them, when no temporary directory can hold
-    them, stops with one redacted stderr line and exit 2, never a traceback (AAP 0.6.4)."""
+    """Native files and the bridge texts are parsed from sealed memory files and never copied, so
+    a run without ``--json`` or ``--report`` asks for no temporary directory: an admitted folder
+    keeps its EXACT PASS when none can be made. Where the platform has no sealed memory files, a
+    folder refused before any native file is read keeps its verdict, and a run that must parse
+    one stops with one redacted stderr line and exit 2, never a traceback, still asking for no
+    temporary directory (AAP 0.6.4, 0.8.3)."""
     reference.install_seam(monkeypatch)
+    if memory_files == "unavailable":
+        _without_memory_files(monkeypatch)
+    asked: list[object] = []
 
     def full(*args: Any, **kwargs: Any) -> str:
+        asked.append(kwargs.get("dir"))
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(qualify.tempfile, "mkdtemp", full)
@@ -13698,32 +17173,39 @@ def test_no_usable_temporary_directory_stops_only_a_run_that_needs_copies(
 
     code, out, err = _cli(argv, capsys)
 
-    assert code == 2, "\n".join(out + err)
-    assert "Traceback" not in "\n".join(err)
-    if folder == "admitted":
-        assert out == []
-        assert _errors(err) == [
-            (
-                "python -m wpct qualify: error: qualification stopped: OSError: no temporary "
-                "directory can hold qualify's private copies (No space left on device)"
-            )
-        ]
-    else:
+    assert "Traceback" not in "\n".join(err) and asked == []
+    if folder == "absent":
+        assert code == 2, "\n".join(out + err)
         assert "verdict: BLOCKED" in out and _errors(err) == []
+    elif memory_files == "sealed":
+        assert code == 0, "\n".join(out + err)
+        assert f"verdict: {_EXACT} [SAS {_SYSVLONG}; SAS/STAT {_SAS_STAT}]" in out
+        assert _errors(err) == []
+    else:
+        assert code == 2 and out == [], "\n".join(out + err)
+        assert _errors(err) == [
+            f"python -m wpct qualify: error: qualification stopped: OSError: {_NO_MEMORY_FILES}"
+        ]
 
 
+@pytest.mark.parametrize("memory_files", ["sealed", "unavailable"])
 @pytest.mark.parametrize("store", ["references", "external_evidence", "checkout"])
 def test_a_temporary_directory_inside_a_store_is_refused_before_any_copy(
     store: str,
+    memory_files: str,
     reference: ReferenceFixture,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     repo_paths: RepoPaths,
 ) -> None:
-    """``$TMPDIR`` inside ``--references``, ``--external-evidence`` or the checkout is refused
-    with one stderr line and exit 2 before any private copy is made, so neither store changes
-    (AAP 0.6.4, 0.8.3)."""
+    """``$TMPDIR`` inside ``--references``, ``--external-evidence`` or the checkout never holds a
+    copy, so neither store changes (AAP 0.6.4, 0.8.3). Native files and the bridge texts are
+    parsed from sealed memory files, so the run never uses it and gives EXACT PASS. Where the
+    platform has no sealed memory files, the run stops with one stderr line and exit 2 at the
+    first native file, before anything is written anywhere."""
     reference.install_seam(monkeypatch)
+    if memory_files == "unavailable":
+        _without_memory_files(monkeypatch)
     temporary = {
         "references": reference.references,
         "external_evidence": reference.external,
@@ -13735,12 +17217,15 @@ def test_a_temporary_directory_inside_a_store_is_refused_before_any_copy(
 
     code, out, err = _cli(_reference_argv(reference), capsys)
 
-    assert code == 2 and out == [], "\n".join(out + err)
     errors = _errors(err)
-    assert len(errors) == 1 and errors[0].startswith(
-        "python -m wpct qualify: error: qualification stopped: OutputPathError:"
-    ), errors
-    assert _COPIES_INSIDE in errors[0]
+    if memory_files == "sealed":
+        assert code == 0 and errors == [], "\n".join(out + err)
+        assert f"verdict: {_EXACT} [SAS {_SYSVLONG}; SAS/STAT {_SAS_STAT}]" in out
+    else:
+        assert code == 2 and out == [], "\n".join(out + err)
+        assert errors == [
+            f"python -m wpct qualify: error: qualification stopped: OSError: {_NO_MEMORY_FILES}"
+        ], errors
     assert (_entries(reference.references), _entries(reference.external)) == before
 
 
@@ -13802,15 +17287,17 @@ def test_loader_csv_copies_are_never_placed_inside_a_store(
     assert (_entries(reference.references), _entries(reference.external)) == before
 
 
-def test_bridge_private_copies_never_raise_an_uncontrolled_error(
+def test_bridge_reads_never_raise_an_uncontrolled_error(
     reference: ReferenceFixture,
     reference_template: ReferenceFixture,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     repo_paths: RepoPaths,
+    tmp_path: Path,
 ) -> None:
-    """A bridge text outside Latin-1 is a bridge problem, and a private copy that cannot
-    be read back is qualify's own I/O failure: one stderr line and exit 2 (AAP 0.6.4, 0.6.6)."""
+    """A bridge text outside Latin-1 is a bridge problem, and a capture log that cannot be read
+    back from its sealed memory file is qualify's own I/O failure: one stderr line and exit 2
+    (AAP 0.6.4, 0.6.6)."""
     row = reference_template.row("final", "program_listing", "text")
     listing = reference_template.path(row).read_bytes().decode("latin-1")
     log_row = reference_template.row("final", "program_log", "text")
@@ -13821,15 +17308,15 @@ def test_bridge_private_copies_never_raise_an_uncontrolled_error(
     )
 
     reference.install_seam(monkeypatch)
-    write = qualify._PrivateCopies.write
+    parse = qualify.sas_reference.parse_log_checkpoints
 
-    def unreadable(copies: Any, area: str, relative: str, data: bytes) -> Path:
-        target = write(copies, area, relative, data)
-        if area == "bridge":
-            target.unlink()
-        return target
+    def unreadable(path: str | os.PathLike[str], *args: Any, **kwargs: Any) -> Any:
+        # The shipped 2016 log of the self-check is read as it is; the capture's log is gone.
+        if not Path(path).is_relative_to(repo_paths.repo_root):
+            path = tmp_path / "gone" / "program.log"
+        return parse(path, *args, **kwargs)
 
-    monkeypatch.setattr(qualify._PrivateCopies, "write", unreadable)
+    monkeypatch.setattr(qualify.sas_reference, "parse_log_checkpoints", unreadable)
     code, out, err = _cli(_reference_argv(reference), capsys)
 
     assert code == 2 and out == [], "\n".join(out + err)
@@ -13989,6 +17476,24 @@ def test_sas_boundary_in_a_fresh_interpreter(
         else:
             hits = [entry for entry in loaded if name in entry.split(".")]
         assert hits == [], f"importing {module} loads {hits}"
+
+
+def test_oda_driver_reaches_qualify_only_through_its_declared_api(repo_paths: RepoPaths) -> None:
+    """The ODA driver, read as text and never imported, names no qualify attribute outside
+    ``qualify.__all__`` but the native seam ``_read_native``, the one seam tests replace, which the
+    driver therefore looks up at each call (AAP 0.4.3, 0.6.3, 0.8.4). Code and docstrings alike,
+    every check, parser, git helper and value it shares with qualify is a declared one, reached
+    as ``qualify.<name>`` after ``from wpct import qualify``."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    source = driver.read_text(encoding="utf-8")
+    used = set(re.findall(r"\bqualify\.([A-Za-z_][A-Za-z0-9_]*)", source))
+
+    bypasses = r"from wpct\.qualify import|import wpct\.qualify|getattr\(\s*qualify\b"
+    assert re.findall(bypasses, source) == []
+    assert sorted(name for name in used if name.startswith("_")) == ["_read_native"]
+    assert sorted(
+        name for name in used if not name.startswith("_") and name not in qualify.__all__
+    ) == []
 
 
 # --- The ODA driver's worker teardown (AAP 0.5.5) ------------------------------------------------
@@ -14826,10 +18331,11 @@ def test_a_path_holding_a_secret_value_is_not_shown(
     target = tmp_path / "result.json"
 
     code, out, err = _cli([*_reference_argv(reference), "--json", str(target)], capsys)
-    result = _run(reference)
+    record = reference.run_record("capture")
+    result = _run(reference, run_record=record)
     qualify.write_qualification_report(
         result,
-        None,
+        qualify.read_run_record(record),
         (reference.python_tables, result_07_02),
         paths=write_paths,
         references=str(reference.references),
@@ -14927,10 +18433,11 @@ def test_the_manifest_and_the_index_are_subject_scanned(
     target = tmp_path / "result.json"
 
     code, out, err = _cli([*_reference_argv(reference), "--json", str(target)], capsys)
-    result = _run(reference)
+    record = reference.run_record("capture")
+    result = _run(reference, run_record=record)
     qualify.write_qualification_report(
         result,
-        None,
+        qualify.read_run_record(record),
         (reference.python_tables, result_07_02),
         paths=write_paths,
         references=str(reference.references),
@@ -15066,6 +18573,339 @@ def test_oda_driver_quotes_no_record_holding_a_protected_value(
     no ``SODA_USER`` or ``SODA_PASSWORD`` value and no subject value in any byte form; a withheld
     record keeps its line number and its count (AAP 0.5.5, 0.5.8)."""
     assert offending_records[case] == expected
+
+
+#: Runs the ODA driver's ``_instrumented_conditions`` (the driver's path is argv[1]) for a baseline
+#: attempt in a fresh interpreter, so the test process never imports the driver. The JSON file at
+#: argv[2] gives each case's baseline tables: each native file's columns, frame and markers, read
+#: as ``qualify._read_native`` returns them, and its HEX16 text. The stand-in attempt holds those
+#: and empty logs beside a capability probe record of two agreeing byte readers, so every condition
+#: is judged; it prints each case's conditions with their problems.
+_BASELINE_CONDITIONS_SCRIPT = r"""
+import importlib.util, json, math, sys
+
+import pandas as pd
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+qualify = driver.qualify
+
+
+class Attempt:
+    hex_table = driver._Attempt.hex_table
+
+    def __init__(self, role, attempt_id, texts, raw, natives):
+        self.role, self.attempt_id, self.record = role, attempt_id, {}
+        self.texts, self.raw, self.natives = texts, raw, natives
+
+    def text(self, name):
+        return self.texts.get(name)
+
+    def native(self, table):
+        return self.natives.get(table)
+
+    def upload(self, name):
+        return None
+
+
+def native(entry):
+    columns = tuple(qualify.NativeColumn(*column) for column in entry["columns"])
+    data = {}
+    for column in columns:
+        values = entry["frame"][column.name]
+        if column.type == "num":
+            data[column.name] = [math.nan if value is None else float(value) for value in values]
+        else:
+            data[column.name] = [str(value) for value in values]
+    markers = {name: tuple(values) for name, values in entry["markers"].items()}
+    return qualify.NativeTable(pd.DataFrame(data), markers, columns)
+
+
+names = (
+    driver._SESSION_LOG,
+    driver._CAPTURE_LOG,
+    driver._CAPTURE_LST,
+    driver._HEX16_LOG,
+    driver._STAGED_DIFF,
+    driver._SETTINGS_DIFF,
+)
+texts = {name: "" for name in names}
+texts[driver._SETUP_LOG] = "NOTE: (WPCT ODA) PEEKCLONG=3ff0000000000000 RB8=3ff0000000000000\n"
+control = Attempt("control", "control-01", {}, {}, {})
+with open(sys.argv[2], encoding="utf-8") as handle:
+    cases = json.load(handle)
+outcomes = {}
+for case, tables in cases.items():
+    raw = {driver._hex16_name(table): entry["hex16"].encode("ascii") for table, entry in tables.items()}
+    natives = {table: native(entry) for table, entry in tables.items()}
+    baseline = Attempt("baseline", "baseline-01", texts, raw, natives)
+    conditions = driver._instrumented_conditions(baseline, control, None)
+    outcomes[case] = {condition.name: list(condition.problems) for condition in conditions}
+print(json.dumps(outcomes))
+"""
+#: The baseline tables of a baseline attempt's HEX16 job (AAP 0.5.4).
+_BASELINE_TABLES = ("css_stats", "parameter_estimates", "css_anadata")
+_BaselinePair = tuple[_Native, list[str], list[list[str]]]
+
+
+def _baseline_extra_column(pairs: dict[str, _BaselinePair]) -> None:
+    """An undeclared numeric ``css_stats`` column, in the native file and the HEX16 file alike."""
+    native, header, records = pairs["css_stats"]
+    numbers = [float(position + 1) for position in range(len(native.frame))]
+    native.frame["WPCT_EXTRA"] = numbers
+    native.markers["WPCT_EXTRA"] = [None] * len(numbers)
+    native.columns.append(qualify.NativeColumn("WPCT_EXTRA", "num", 8))
+    header.append("WPCT_EXTRA")
+    for record, number in zip(records, numbers, strict=True):
+        record.append(_hex16(_bits(number)))
+
+
+def _baseline_wrong_type(pairs: dict[str, _BaselinePair]) -> None:
+    """The ``parameter_estimates`` ``Parameter`` text stored as numbers in both files alike."""
+    native, header, records = pairs["parameter_estimates"]
+    _numbers_in_native("Parameter")(native)
+    _numbers_in_hex16("Parameter")(header, records)
+
+
+def _baseline_key_as_text(pairs: dict[str, _BaselinePair]) -> None:
+    """The ``css_stats`` numeric key ``ATPTN`` stored as text that is no number in both files."""
+    native, header, records = pairs["css_stats"]
+    _text_in_native("ATPTN")(native)
+    _text_in_hex16("ATPTN")(header, records)
+
+
+def _baseline_other_stratum(pairs: dict[str, _BaselinePair]) -> None:
+    """One ``css_stats`` row of the first stratum moved, under a fresh visit, into the second, in
+    both files alike: the total rows hold, the rows per stratum do not."""
+    native, header, records = pairs["css_stats"]
+    (paramcd, atptn), visit = qualify.STRATA[1], 9999.0
+    position = int(np.flatnonzero(_stratum_mask(native.frame, *qualify.STRATA[0]))[0])
+    for column, value in (("PARAMCD", paramcd), ("ATPTN", atptn), ("AVISITN", visit)):
+        native.frame.loc[position, column] = value
+        if isinstance(value, str):
+            records[position][header.index(column)] = value
+            continue
+        records[position][header.index(column)] = _int_text(value)
+        records[position][header.index(f"{column}_hex16")] = _hex16(_bits(value))
+
+
+def _baseline_entry(native: _Native, header: list[str], records: list[list[str]]) -> dict[str, Any]:
+    frame = {
+        str(name): [
+            None if isinstance(value, float) and math.isnan(value) else value
+            for value in native.frame[name].tolist()
+        ]
+        for name in native.frame.columns
+    }
+    return {
+        "columns": [[column.name, column.type, column.length] for column in native.columns],
+        "frame": frame,
+        "markers": {name: list(values) for name, values in native.markers.items()},
+        "hex16": _csv_bytes(header, records).decode("ascii"),
+    }
+
+
+@pytest.fixture
+def baseline_conditions(
+    reference: ReferenceFixture, repo_paths: RepoPaths, tmp_path: Path
+) -> dict[str, dict[str, list[str]]]:
+    """The driver's conditions of a nominal baseline, built from the fixture's final native files
+    and baseline HEX16 files, and of each of its mutations, run once in one fresh interpreter."""
+    mutations = {
+        "nominal": None,
+        "extra_column": _baseline_extra_column,
+        "wrong_type": _baseline_wrong_type,
+        "key_as_text": _baseline_key_as_text,
+        "other_stratum": _baseline_other_stratum,
+    }
+    cases = {}
+    for case, mutate in mutations.items():
+        pairs: dict[str, _BaselinePair] = {}
+        for table in _BASELINE_TABLES:
+            native = reference.native(reference.row("final", table, "sas7bdat")).copy()
+            header, records = _read_csv(reference.path(reference.row("baseline", table, "hex16")))
+            pairs[table] = (native, header, records)
+        if mutate is not None:
+            mutate(pairs)
+        cases[case] = {table: _baseline_entry(*pair) for table, pair in pairs.items()}
+    payload = tmp_path / "baseline_cases.json"
+    payload.write_text(json.dumps(cases), encoding="utf-8")
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    completed = subprocess.run(
+        [sys.executable, "-c", _BASELINE_CONDITIONS_SCRIPT, str(driver), str(payload)],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+def test_oda_driver_baseline_conditions_hold_its_tables_to_the_reference_shapes(
+    baseline_conditions: dict[str, dict[str, list[str]]],
+) -> None:
+    """A baseline's native and HEX16 files that agree with each other but depart from
+    ``REFERENCE_TABLES`` (an undeclared column, a wrongly typed column, rows in the wrong stratum)
+    are not accepted: the driver's ``shapes`` condition, qualify's one Shapes rule (AAP 0.5.6),
+    names the table and the departure, counting a column the table does not declare rather than
+    naming it, while every other condition judges them as it judges the nominal baseline, whose
+    ``shapes`` condition holds. The native cross-check refuses a wrongly typed pair before it
+    reads a key by its declared type, with the same problem, and never raises, even for a numeric
+    key stored as text that is no number."""
+    nominal = baseline_conditions["nominal"]
+    assert nominal["shapes"] == []
+    typed = "parameter_estimates: column Parameter is stored as num, not as the declared char"
+    text = "css_stats: column ATPTN is stored as char, not as the declared num"
+    expected = {
+        "extra_column": ("css_stats: 1 stored column is not a declared column", {}),
+        "wrong_type": (typed, {"native cross-check": [typed]}),
+        "key_as_text": (text, {"native cross-check": [text]}),
+        "other_stratum": ("css_stats: its rows per stratum differ from the pinned strata", {}),
+    }
+    for case, (problem, refused) in expected.items():
+        conditions = baseline_conditions[case]
+        assert conditions["shapes"] == [problem], (case, conditions["shapes"])
+        assert {name: found for name, found in conditions.items() if name != "shapes"} == {
+            name: refused.get(name, found) for name, found in nominal.items() if name != "shapes"
+        }, case
+
+
+#: Runs the ODA driver's staging description (the driver's path is argv[1]) in a fresh
+#: interpreter, so the test process never imports the driver: ``_stage_entries`` over one stand-in
+#: attempt serving as the final, control and baseline runs, whose every download is one line of
+#: text and whose external native tables hold their reference columns, with the triage outputs of
+#: argv[2] and a stand-in for each table file; then ``_manifest`` of those entries and of the
+#: evidence index they give, with the log, listing and bridge readings stood in. It prints, for
+#: each committed CSV that is no SAS table, its staged text and the ``columns`` its manifest entry
+#: declares.
+_METADATA_SCRIPT = r"""
+import collections, importlib.util, json, sys, types
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+qualify = driver.qualify
+
+
+class Downloads:
+    @staticmethod
+    def get(name, default=None):
+        return b"synthetic text\n"
+
+
+class Attempt:
+    attempt_id = "20250101T000000Z"
+    raw = Downloads()
+    redactor = types.SimpleNamespace(data=lambda raw: raw)
+    record = {
+        "started_utc": "2025-01-01T00:00:00Z",
+        "finished_utc": "2025-01-01T00:10:00Z",
+        "git_sha_tested": "0" * 40,
+        "inputs": {"launcher_sha256": "0" * 64},
+    }
+
+    def native(self, table):
+        spec = qualify.REFERENCE_TABLES["glm_input" if table.startswith("glm_input_") else table]
+        return types.SimpleNamespace(
+            columns=[
+                qualify.NativeColumn(column.name, column.type, 8 if column.type == "num" else 200)
+                for column in spec.columns
+            ]
+        )
+
+    def text(self, name):
+        return ""
+
+
+def table_entry(binding, attempt, final):
+    path = f"{binding.run}/{binding.table}{binding.stratum}.{binding.format}"
+    return driver._Entry(binding, attempt.attempt_id, path, b"")
+
+
+driver._table_entry = table_entry
+driver._verified_settings_copy = lambda final: b"synthetic settings copy\n"
+driver._environment = lambda text: collections.defaultdict(str)
+driver._warnings = lambda capture, control: types.SimpleNamespace(expected=())
+driver._performed_commands = lambda final, current: []
+driver._hostname = lambda text: "synthetic-host"
+qualify.compute_bridge = lambda program, listing, paths: (types.SimpleNamespace(as_manifest=dict), ())
+qualify.completion_record = lambda text: types.SimpleNamespace(syscc=0)
+qualify.validate_manifest = lambda manifest: ()
+
+final = Attempt()
+triage = {name: text.encode("ascii") for name, text in json.loads(sys.argv[2]).items()}
+entries = driver._stage_entries(final, final, final, triage)
+for entry in entries:
+    entry.staged = (len(entry.data), driver._sha256(entry.data))
+    if entry.raw is not None:
+        entry.raw_staged = (len(entry.raw), driver._sha256(entry.raw))
+index = driver._csv_bytes(qualify.EVIDENCE_INDEX_COLUMNS, [entry.index_row() for entry in entries])
+manifest, reasons = driver._manifest(final, final, entries, index, [])
+if manifest is None:
+    raise SystemExit("; ".join(reason.text for reason in reasons))
+staged = {entry.path: entry.data for entry in entries}
+staged[driver._EVIDENCE_INDEX] = index
+metadata = (driver._EVIDENCE_INDEX, driver._EXTERNAL_COLUMNS, driver._FINDINGS_CSV)
+print(json.dumps({
+    entry["path"]: {"data": staged[entry["path"]].decode("ascii"), "columns": entry["columns"]}
+    for entry in manifest["files"]
+    if entry["committed"] and entry["path"] in metadata
+}))
+"""
+
+
+def test_oda_driver_declares_the_manifest_columns_of_metadata_csvs_as_admission_checks_them(
+    repo_paths: RepoPaths,
+) -> None:
+    """The driver declares ``evidence_index.csv``, ``external_columns.csv`` and
+    ``triage_findings.csv`` in its manifest with :func:`qualify.metadata_csv_columns` of the bytes
+    it stages, the declaration admission holds each file to: char, as long as the longest value,
+    the header row not counted, so a column whose values are all shorter than its name is declared
+    as wide as its values (AAP 0.5.8, 0.6.3)."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    finding = dict.fromkeys(qualify.TRIAGE_FINDINGS_COLUMNS, "")
+    finding.update(
+        quantity_id="css_stats.mean",
+        paramcd="DIABP",
+        atptn="815",
+        stage="4",
+        outcome="numeric",
+        cause="a synthetic cause",
+        revision="0" * 40,
+        attempts="0",
+        cells="1",
+        detail="1 cell",
+    )
+    columns = qualify.TRIAGE_FINDINGS_COLUMNS
+    triage = {
+        _EVIDENCE_NAME: "[]\n",
+        _FINDINGS_NAME: _csv_bytes(columns, [[finding[c] for c in columns]]).decode("ascii"),
+    }
+    completed = subprocess.run(
+        [sys.executable, "-c", _METADATA_SCRIPT, str(driver), json.dumps(triage)],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    declared = json.loads(completed.stdout)
+
+    assert sorted(declared) == sorted((_INDEX_NAME, _CATALOG_NAME, _FINDINGS_NAME))
+    assert declared[_FINDINGS_NAME]["data"] == triage[_FINDINGS_NAME]
+    for path, staged in declared.items():
+        assert staged["columns"] == qualify.metadata_csv_columns(staged["data"].encode("ascii")), path
+        assert any(column["length"] < len(column["name"]) for column in staged["columns"]), path
 
 
 # --- Committed references (AAP 0.7.2) ------------------------------------------------------------

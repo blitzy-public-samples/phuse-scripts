@@ -22,8 +22,10 @@ Boundary (AAP 0.4.2, 0.8.3)
   file is opened.
 * Every file under ``--references`` and ``--external-evidence`` is opened read-only through
   :func:`read_contained`, hashed from the bytes then parsed, and never opened again after its
-  check. Parsers that need a path receive private copies of verified bytes. Nothing is ever
-  written into either store.
+  check. Parsers that need a path read verified bytes from a sealed memory file
+  (:func:`sealed_memory_file`), never from a named file: where the platform has none, the run
+  stops with exit 2. Only the loader CSVs are copied to a private temporary directory (AAP
+  0.4.5). Nothing is ever written into either store.
 * No output carries a record key or a subject value of ``css_anadata`` or ``glm_input``: reasons
   about such cells name the quantity, the stratum, the field and the number of cells.
 * ``RESIDUE_THRESHOLD_ULPS`` is fixed at 4 by the request. It is not a tolerance and is never read
@@ -54,6 +56,7 @@ import dataclasses
 import datetime
 import difflib
 import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -91,6 +94,7 @@ from wpct.sas_semantics import is_char_missing, sas_sort
 __all__ = [
     "BLOCKED",
     "COVERAGE_MAP",
+    "CSV_FILE_KEYS",
     "DECODER_LABELS",
     "EVIDENCE_INDEX_COLUMNS",
     "EVIDENCE_RECORD_KEYS",
@@ -102,6 +106,7 @@ __all__ = [
     "FAIL_LOGIC",
     "FAIL_NUMERIC",
     "FINITE_PATTERNS",
+    "INDEX_KEYS",
     "LAUNCHER_CSV_COLUMNS",
     "LAUNCHER_MACROS",
     "LOADER_CSV_NAMES",
@@ -116,6 +121,7 @@ __all__ = [
     "STAGES",
     "STAGE_MODULES",
     "STRATA",
+    "TABLE_FORMATS",
     "TRIAGE_FINDINGS_COLUMNS",
     "Admission",
     "AdmittedEvidence",
@@ -139,15 +145,20 @@ __all__ = [
     "QuantityResult",
     "Reason",
     "ReferenceTable",
+    "RequirementPin",
     "RunRecord",
+    "TableShape",
     "Totals",
     "TriageFinding",
+    "UsageParser",
     "WarningClasses",
     "admit_references",
     "baseline_agreement",
     "bind_instrumentation_diff",
     "blob_sha256",
+    "bound_environment_fields",
     "build_decoder_table",
+    "catalog_column",
     "check_csv_bytes",
     "check_staged_diff",
     "check_table_csv",
@@ -160,6 +171,7 @@ __all__ = [
     "control_accepted",
     "control_agreement",
     "control_completion",
+    "count_phrase",
     "create_exclusive",
     "differing_cells",
     "environment_agreement",
@@ -167,32 +179,50 @@ __all__ = [
     "float_bits",
     "glm_input_consistency",
     "holds_protected_value",
+    "host_records",
     "is_ancestor",
+    "is_sas_name",
     "is_tracked",
     "launcher_settings_diff",
     "list_contained",
     "listing_agreement",
     "main",
+    "metadata_csv_columns",
+    "native_cross_check",
     "ordered_key",
+    "parse_csv",
     "parse_hex16",
     "parse_hex16_file",
     "pinned_cardinality",
+    "pinned_glm_statement",
     "program_records",
     "program_region",
     "protected_value_forms",
     "raw_copy_path",
     "read_contained",
+    "read_contained_at",
     "read_run_record",
     "recompute_6a",
     "redact",
+    "requirement_pins",
     "resolve_head",
+    "revision_ancestry",
+    "revision_blob",
     "revision_diff",
     "row_count_warnings",
+    "row_reason",
     "run_python",
     "run_qualification",
+    "sas_environment",
     "scan_glm_tables",
     "scan_log_checkpoints",
+    "scratch_candidates",
+    "sealed_memory_file",
+    "settings_copy_problems",
     "show_head_report",
+    "syscc_value",
+    "table_shape",
+    "text_lines",
     "tolerance_result",
     "ulp_distance",
     "unified_diff",
@@ -268,7 +298,7 @@ class Reason:
             raise TypeError("Reason.text must be a non-empty string")
 
 
-def _reason(row: str, text: str) -> Reason:
+def row_reason(row: str, text: str) -> Reason:
     """The reason of failure-table row ``row``, its kind taken from the row."""
     return Reason(_ROW_VERDICTS[row][2], text, row)
 
@@ -277,13 +307,14 @@ def _warning(text: str) -> Reason:
     return Reason("warning", text, None)
 
 
-def _count(number: int, singular: str, plural: str | None = None) -> str:
+def count_phrase(number: int, singular: str, plural: str | None = None) -> str:
     """``number`` followed by the phrase that agrees with it: ``1 cell``, ``0 cells``, ``2 cells``.
 
     ``singular`` is the phrase after a count of one, a following verb included where it agrees
-    with the count (``_count(n, "cell differs", "cells differ")``); ``plural``, the phrase after
-    any other count, defaults to ``singular`` with ``s`` appended. Every count phrase of a reason,
-    a warning, a printed line or the report, and of the capture driver's text, is built here.
+    with the count (``count_phrase(n, "cell differs", "cells differ")``); ``plural``, the phrase
+    after any other count, defaults to ``singular`` with ``s`` appended. Every count phrase of a
+    reason, a warning, a printed line or the report, and of the capture driver's text, is built
+    here.
     """
     if number == 1:
         return f"{number} {singular}"
@@ -292,6 +323,32 @@ def _count(number: int, singular: str, plural: str | None = None) -> str:
 
 def _rows_of(reasons: Iterable[Reason]) -> set[str]:
     return {reason.row for reason in reasons if reason.row is not None}
+
+
+def _admitted_apart_from_aliasing(
+    reasons: Iterable[Reason],
+    unestablished: Iterable[tuple[str, Reason]],
+    aliasing_evidence: Iterable[Reason] = (),
+) -> bool:
+    """Whether no reason of failure-table rows 0-5 stands beyond the unestablished-aliasing
+    reasons of ``unestablished`` (AAP 0.6.1) and the reasons of ``aliasing_evidence``, which
+    concern only the evidence the SAS aliasing alone reads (:data:`_ALIASING_ONLY_EVIDENCE`).
+    Both are told apart by object, never by text."""
+    tagged = {id(reason) for _label, reason in unestablished}
+    tagged.update(id(reason) for reason in aliasing_evidence)
+    return all(id(reason) in tagged for reason in reasons if reason.row in _ADMISSION_ROWS)
+
+
+#: The final run's tables only the SAS aliasing reads (AAP 0.5.4, 0.6.1): the replica fit's
+#: estimates and its InvXPX. No comparison of rows 7-13 and no other acceptance check reads them,
+#: and triage names them as a gap when the aliasing they give is unestablished, so an admission
+#: finding about any of their files, index rows, manifest entries, shapes or matrix bindings
+#: withholds only the ``ALIASED`` comparison of the strata it concerns (AAP 0.6.4).
+_ALIASING_ONLY_TABLES = ("glm_replica_estimates", "glm_invxpx")
+#: The ``(run, table)`` of each table of :data:`_ALIASING_ONLY_TABLES`.
+_ALIASING_ONLY_EVIDENCE: frozenset[tuple[str, str]] = frozenset(
+    ("final", table) for table in _ALIASING_ONLY_TABLES
+)
 
 
 # --- Strata and the pinned cardinality ------------------------------------------------------------
@@ -648,11 +705,28 @@ class QualificationResult:
     #: The secret values and the admitted store's subject values, in every byte form, that no
     #: path or label an output shows may hold (:meth:`ProtectedValues.held_by`).
     protected: ProtectedValues | None = field(default=None, repr=False, compare=False, hash=False)
+    #: When the comparisons ran (:attr:`Admission.comparable`), each stratum whose SAS aliasing is
+    #: unestablished with its row-5 reason among ``reasons``: the comparisons ran on the admitted
+    #: evidence without those strata's ``ALIASED`` comparison (AAP 0.6.1). Empty otherwise.
+    unestablished_aliasing: tuple[tuple[str, Reason], ...] = ()
+    #: When the comparisons ran (:attr:`Admission.comparable`), the admission reasons among
+    #: ``reasons`` that concern only evidence the SAS aliasing alone reads
+    #: (:data:`_ALIASING_ONLY_EVIDENCE`): that evidence was not admitted, and the strata it leaves
+    #: unestablished are those of :attr:`unestablished_aliasing`. Empty otherwise.
+    aliasing_evidence_reasons: tuple[Reason, ...] = ()
 
     @property
     def admitted(self) -> bool:
         """Whether the references were admitted: no reason of failure-table rows 0-5."""
         return not (_rows_of(self.reasons) & _ADMISSION_ROWS)
+
+    @property
+    def references_admitted(self) -> bool:
+        """Whether the comparisons ran on admitted references: no reason of failure-table rows 0-5
+        beyond those of :attr:`unestablished_aliasing` and :attr:`aliasing_evidence_reasons`."""
+        return _admitted_apart_from_aliasing(
+            self.reasons, self.unestablished_aliasing, self.aliasing_evidence_reasons
+        )
 
 
 # --- Coverage map (AAP 0.2.2) ---------------------------------------------------------------------
@@ -1157,7 +1231,9 @@ REFERENCE_TABLES: Mapping[str, ReferenceTable] = _reference_tables()
 #: The 12 aggregate tables committed in native, CSV and HEX16 form: the committed
 #: :data:`REFERENCE_TABLES`, in their order.
 _COMMITTED_TABLES = tuple(name for name, table in REFERENCE_TABLES.items() if table.committed)
-_TABLE_FORMATS = ("sas7bdat", "csv", "hex16")
+#: The ``format`` of a table file (AAP 0.5.8): the formats a committed manifest ``files`` entry
+#: may name, and the evidence-index formats whose rows bind a table and count its rows.
+TABLE_FORMATS: tuple[str, ...] = ("sas7bdat", "csv", "hex16")
 _FORMATS = ("sas7bdat", "csv", "hex16", "text", "json")
 _RUNS = ("final", "control", "baseline")
 
@@ -1203,9 +1279,9 @@ def raw_copy_path(path: str) -> str:
 def _required_evidence() -> tuple[EvidenceBinding, ...]:
     bindings: list[EvidenceBinding] = []
     for table in _COMMITTED_TABLES:
-        for file_format in _TABLE_FORMATS:
+        for file_format in TABLE_FORMATS:
             bindings.append(EvidenceBinding("final", table, table, file_format, "", True, "always"))
-    for file_format in _TABLE_FORMATS:
+    for file_format in TABLE_FORMATS:
         bindings.append(
             EvidenceBinding("final", "css_anadata", "css_anadata", file_format, "", False, "always")
         )
@@ -1279,7 +1355,9 @@ EVIDENCE_INDEX_COLUMNS = (
     "committed",
     "subject_scan",
 )
-_INDEX_KEYS = ("role", "run", "table", "format", "stratum")
+#: The evidence index's key (AAP 0.5.8): one row per ``(role, run, table, format, stratum)``,
+#: and the ``keys`` its manifest entry, of format ``csv``, declares.
+INDEX_KEYS: tuple[str, ...] = ("role", "run", "table", "format", "stratum")
 EXTERNAL_COLUMNS_COLUMNS = ("role", "run", "table", "stratum", "column", "type", "length")
 TRIAGE_FINDINGS_COLUMNS = (
     "quantity_id",
@@ -1297,8 +1375,8 @@ TRIAGE_FINDINGS_COLUMNS = (
 )
 #: The manifest ``keys`` of each committed CSV that is no SAS table: ``role run table stratum
 #: column`` and ``quantity_id paramcd atptn stage outcome``. A table file's keys are its
-#: :data:`REFERENCE_TABLES` key, the evidence index's ``_INDEX_KEYS``.
-_CSV_FILE_KEYS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+#: :data:`REFERENCE_TABLES` key, the evidence index's :data:`INDEX_KEYS`.
+CSV_FILE_KEYS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
         "external_columns": EXTERNAL_COLUMNS_COLUMNS[:5],
         "triage_findings": TRIAGE_FINDINGS_COLUMNS[:5],
@@ -1310,7 +1388,7 @@ def _manifest_keys(role: str) -> tuple[str, ...] | None:
     """The ``keys`` a committed manifest entry bound to ``role`` must declare, exactly: its table's
     file key, or the key of a committed CSV that is no SAS table; ``None`` for any other role."""
     table = REFERENCE_TABLES.get(role)
-    return table.key if table is not None else _CSV_FILE_KEYS.get(role)
+    return table.key if table is not None else CSV_FILE_KEYS.get(role)
 
 
 _OUTCOMES = ("logic", "residue", "numeric", "gap", "none")
@@ -1854,7 +1932,7 @@ _SCRATCH_PREFIX = "wpct-qualify-"
 _SCRATCH_SYSTEM_DIRECTORIES = ("/tmp", "/var/tmp", "/usr/tmp")
 
 
-def _scratch_candidates() -> list[str]:
+def scratch_candidates() -> list[str]:
     """Where :mod:`tempfile` looks for a temporary directory, in its order and without its write
     probe: ``tempfile.tempdir`` alone when it is set, else ``$TMPDIR``, ``$TEMP``, ``$TMP``,
     ``/tmp``, ``/var/tmp``, ``/usr/tmp`` and the working directory."""
@@ -1870,9 +1948,10 @@ def _scratch_candidates() -> list[str]:
 
 
 class _PrivateCopies:
-    """One private directory (mode 0700) of verified bytes for parsers that take a path.
+    """One private directory (mode 0700) of the hash-verified loader CSVs, for the export loader
+    that reads a directory (:func:`_load_exports`, AAP 0.4.5); no other verified bytes are copied.
 
-    The directory is made in the first of :func:`_scratch_candidates` that exists and can hold
+    The directory is made in the first of :func:`scratch_candidates` that exists and can hold
     it, as :mod:`tempfile` would choose, but each existing candidate is first checked, links
     resolved, to lie outside every ``protected`` directory (the checkout and the reference
     stores), so no copy and no probe is ever written inside one (AAP 0.6.4, 0.8.3). Each copy is
@@ -1887,7 +1966,7 @@ class _PrivateCopies:
     def __init__(self, protected: Iterable[str | os.PathLike[str] | None]) -> None:
         roots = [Path(os.path.realpath(root)) for root in protected if root is not None]
         failure: OSError | None = None
-        for candidate in _scratch_candidates():
+        for candidate in scratch_candidates():
             if not os.path.isdir(candidate):
                 continue
             resolved = Path(os.path.realpath(candidate))
@@ -1948,6 +2027,55 @@ def _private_copies(
         yield copies
     finally:
         copies.close()
+
+
+@contextlib.contextmanager
+def sealed_memory_file(data: bytes, name: str) -> Iterator[str]:
+    """A path that reads exactly ``data``, for a parser that takes only a path (AAP 0.6.4).
+
+    The bytes go to an anonymous memory file (``os.memfd_create`` with ``MFD_CLOEXEC`` and
+    ``MFD_ALLOW_SEALING``), sealed with ``F_SEAL_SEAL``, ``F_SEAL_SHRINK``, ``F_SEAL_GROW`` and
+    ``F_SEAL_WRITE`` before the context yields its ``/proc/self/fd/<n>`` path, and closed when the
+    context ends. The parser therefore reads exactly the bytes that were hashed, no store file is
+    opened again by name, and nothing is written to any directory: verified evidence, subject-level
+    natives included, never stands in a named file (AAP 0.8.3). ``name`` labels the memory file
+    and is a plain file name.
+
+    There is no fallback. Where the platform has no ``os.memfd_create`` (outside Linux, beyond this
+    module's POSIX scope), the call is refused before anything is written: qualify's command
+    boundary turns that into one stderr line and exit 2, and the ODA driver refuses its attempt.
+
+    Raises:
+        OSError: The platform has no ``memfd_create``, or the memory file cannot be made, filled,
+            sealed or reached through ``/proc/self/fd``. Each is the caller's own failure, never a
+            fault of the bytes.
+    """
+    memfd_create = getattr(os, "memfd_create", None)
+    if memfd_create is None:
+        raise OSError(
+            "this platform has no memfd_create, so verified bytes cannot be parsed without a "
+            "named file"
+        )
+    descriptor = memfd_create(name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(descriptor, view) :]
+        fcntl.fcntl(
+            descriptor,
+            fcntl.F_ADD_SEALS,
+            fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE,
+        )
+        path = f"/proc/self/fd/{descriptor}"
+        # A parser reports a path it cannot open as a fault of the file, so a /proc that does not
+        # show this very descriptor is refused here as the caller's own failure.
+        if not os.path.samestat(os.stat(path), os.fstat(descriptor)):
+            raise OSError(
+                errno.ENOENT, "the sealed memory file is not reachable through /proc/self/fd"
+            )
+        yield path
+    finally:
+        os.close(descriptor)
 
 
 def _sha256(data: bytes) -> str:
@@ -2055,7 +2183,7 @@ def is_tracked(
     return completed is not None and completed.returncode == 0
 
 
-def _blob_run(
+def revision_blob(
     revision: str, path: str | os.PathLike[str], repo_root: str | os.PathLike[str] | None
 ) -> GitRun | None:
     """``git cat-file blob <revision>:<path>``; None, with no git started, for a ``revision``
@@ -2068,7 +2196,7 @@ def _blob_run(
 def _blob_bytes(
     revision: str, path: str | os.PathLike[str], repo_root: str | os.PathLike[str] | None
 ) -> bytes | None:
-    shown = _blob_run(revision, path, repo_root)
+    shown = revision_blob(revision, path, repo_root)
     return shown.stdout if shown is not None and shown.ok else None
 
 
@@ -2110,16 +2238,16 @@ def verify_tracked_at_head(
     for path in paths:
         shown = _git_path(path)
         if not is_tracked(shown, repo_root):
-            reasons.append(_reason("5", f"{shown} is not tracked by git"))
+            reasons.append(row_reason("5", f"{shown} is not tracked by git"))
             continue
         working = working_sha256(shown, repo_root)
         committed = blob_sha256(head, shown, repo_root)
         if working is None:
-            reasons.append(_reason("5", f"{shown} cannot be read from the working tree"))
+            reasons.append(row_reason("5", f"{shown} cannot be read from the working tree"))
         elif committed is None:
-            reasons.append(_reason("5", f"{shown} has no blob at HEAD"))
+            reasons.append(row_reason("5", f"{shown} has no blob at HEAD"))
         elif working != committed:
-            reasons.append(_reason("5", f"{shown} differs from its blob at HEAD"))
+            reasons.append(row_reason("5", f"{shown} differs from its blob at HEAD"))
     return tuple(reasons)
 
 
@@ -2127,11 +2255,11 @@ def is_ancestor(
     ancestor: str, descendant: str, repo_root: str | os.PathLike[str] | None = None
 ) -> bool:
     """Whether ``git merge-base --is-ancestor <ancestor> <descendant>`` succeeds."""
-    ancestry = _ancestry_run(ancestor, descendant, repo_root)
+    ancestry = revision_ancestry(ancestor, descendant, repo_root)
     return ancestry is not None and ancestry.ok
 
 
-def _ancestry_run(
+def revision_ancestry(
     ancestor: str, descendant: str, repo_root: str | os.PathLike[str] | None
 ) -> GitRun | None:
     """``git merge-base --is-ancestor <ancestor> <descendant>``; None, with no git started, when
@@ -2313,7 +2441,7 @@ def build_decoder_table(
         problems.append(
             f"decoder check failed: the HEX16 file holds {len(labels & set(DECODER_LABELS))} of "
             f"the {len(DECODER_LABELS)} labels and "
-            f"{_count(len(labels - set(DECODER_LABELS)), 'other')}"
+            f"{count_phrase(len(labels - set(DECODER_LABELS)), 'other')}"
         )
     for label, expected in FINITE_PATTERNS.items():
         if label in hex_rows and hex_rows[label] != expected:
@@ -2325,7 +2453,7 @@ def build_decoder_table(
         if not _non_finite(pattern) or pattern & _MANTISSA_MASK == 0
     ]
     if not_nan:
-        not_nan_codes = _count(
+        not_nan_codes = count_phrase(
             len(not_nan), "missing code is not a NaN pattern", "missing codes are not NaN patterns"
         )
         problems.append(f"decoder check failed: {not_nan_codes}")
@@ -2366,13 +2494,13 @@ def _native_decoder_problems(native: NativeTable) -> list[str]:
     if wrong_finite:
         problems.append(
             "decoder check failed: pyreadstat does not recover "
-            f"{_count(len(wrong_finite), 'finite value')} bit for bit"
+            f"{count_phrase(len(wrong_finite), 'finite value')} bit for bit"
         )
     wrong_codes = [label for label in _MISSING_CODES if markers[seen[label]] != label]
     if wrong_codes:
         problems.append(
             "decoder check failed: pyreadstat markers name "
-            f"{_count(len(wrong_codes), 'missing code')} otherwise"
+            f"{count_phrase(len(wrong_codes), 'missing code')} otherwise"
         )
     return problems
 
@@ -2386,7 +2514,7 @@ _CSV_MISSING = re.compile(r"^\.[A-Za-z_]?$")
 _MAX_SIGNIFICANT_DIGITS = 16
 
 
-def _parse_csv(data: bytes) -> tuple[list[str], list[list[str]]]:
+def parse_csv(data: bytes) -> tuple[list[str], list[list[str]]]:
     """Header and records of an ASCII CSV, every record as wide as the header.
 
     Raises:
@@ -2414,7 +2542,8 @@ def _parse_csv(data: bytes) -> tuple[list[str], list[list[str]]]:
     for number, record in enumerate(records, start=1):
         if len(record) != len(header):
             raise ValueError(
-                f"data row {number} has {_count(len(record), 'field')}, the header {len(header)}"
+                f"data row {number} has {count_phrase(len(record), 'field')}, "
+                f"the header {len(header)}"
             )
     return header, records
 
@@ -2428,7 +2557,54 @@ def _csv_text(header: Sequence[str], rows: Iterable[Sequence[str]]) -> bytes:
     return buffer.getvalue().encode("ascii")
 
 
-def check_csv_bytes(data: bytes, numeric_columns: Iterable[str] = ()) -> tuple[str, ...]:
+def metadata_csv_columns(data: bytes) -> list[dict[str, Any]]:
+    """The manifest ``columns`` of a committed CSV that is no SAS table, computed from its bytes.
+
+    These are ``evidence_index.csv``, ``external_columns.csv`` and ``triage_findings.csv``
+    (AAP 0.5.8): one ``{"name", "type", "length"}`` entry per header column, in header order, each
+    of type ``char``. ``length`` is the storage width a SAS character column holding the values
+    would need: the longest value, in bytes (the file is ASCII, so in characters), and at least
+    1, SAS's shortest character width and the least length the manifest schema accepts. The header
+    name is not counted: it names the column and is no stored value, so the declared width, like
+    a native or ``external_columns.csv`` width, is the width of the data alone. The driver
+    declares these files with this function, admission verifies each declaration against the
+    file's own bytes with it, and the test fixture builds its declarations with it.
+
+    Raises:
+        ValueError: The bytes are not a CSV :func:`parse_csv` accepts: ASCII, one header row of
+            distinct names, and every record as wide as the header.
+    """
+    header, records = parse_csv(data)
+    return [
+        {
+            "name": name,
+            "type": "char",
+            "length": max([1, *(len(record[position]) for record in records)]),
+        }
+        for position, name in enumerate(header)
+    ]
+
+
+def _csv_fault_text(fault: str, cells: int) -> str:
+    """The text of one numeric CSV fault held by ``cells`` cells: ``digits``, more than 16
+    significant digits; ``number``, no number; ``range``, outside double precision."""
+    if fault == "digits":
+        return count_phrase(
+            cells,
+            "cell has more than 16 significant digits",
+            "cells have more than 16 significant digits",
+        )
+    if fault == "number":
+        return count_phrase(cells, "cell is not a number", "cells are not numbers")
+    return f"cells outside double precision: {cells}"
+
+
+def check_csv_bytes(
+    data: bytes,
+    numeric_columns: Iterable[str] = (),
+    *,
+    declared_columns: Iterable[str] | None = None,
+) -> tuple[str, ...]:
     """Check one committed CSV: ASCII only, and every numeric cell a number of at most 16
     significant digits within double precision.
 
@@ -2438,17 +2614,25 @@ def check_csv_bytes(data: bytes, numeric_columns: Iterable[str] = ()) -> tuple[s
     the exponent. A number the loader refuses, one that overflows double precision or a nonzero
     one that underflows to zero, is out of range. Each problem names the column and the number of
     cells, never a value; an empty result means the file passes.
+
+    ``declared_columns``, when given, are the columns a problem may name, matched ignoring case.
+    The faults of every other numeric column, whose header name is the file's own and may hold a
+    subject value, are counted together, fault by fault, as undeclared columns and their cells,
+    never named. Without it every numeric column is named.
     """
     problems = []
     outside = sum(1 for byte in data if byte >= 0x80)
     if outside:
-        problems.append(_count(outside, "byte lies outside ASCII", "bytes lie outside ASCII"))
+        problems.append(count_phrase(outside, "byte lies outside ASCII", "bytes lie outside ASCII"))
         return tuple(problems)
     try:
-        header, records = _parse_csv(data)
+        header, records = parse_csv(data)
     except ValueError as exc:
         return (str(exc),)
     wanted = {name.upper() for name in numeric_columns}
+    declared = None if declared_columns is None else {name.upper() for name in declared_columns}
+    # Each fault of the undeclared numeric columns: the columns that hold it and their cells.
+    undeclared: dict[str, list[int]] = {}
     for position, name in enumerate(header):
         if name.upper() not in wanted:
             continue
@@ -2467,18 +2651,18 @@ def check_csv_bytes(data: bytes, numeric_columns: Iterable[str] = ()) -> tuple[s
             number = float(token)
             if not math.isfinite(number) or (number == 0.0 and digits.strip("0")):
                 out_of_range += 1
-        if too_long:
-            digits_text = _count(
-                too_long,
-                "cell has more than 16 significant digits",
-                "cells have more than 16 significant digits",
-            )
-            problems.append(f"column {name}: {digits_text}")
-        if invalid:
-            invalid_text = _count(invalid, "cell is not a number", "cells are not numbers")
-            problems.append(f"column {name}: {invalid_text}")
-        if out_of_range:
-            problems.append(f"column {name}: cells outside double precision: {out_of_range}")
+        for fault, cells in (("digits", too_long), ("number", invalid), ("range", out_of_range)):
+            if not cells:
+                continue
+            if declared is None or name.upper() in declared:
+                problems.append(f"column {name}: {_csv_fault_text(fault, cells)}")
+                continue
+            columns_cells = undeclared.setdefault(fault, [0, 0])
+            columns_cells[0] += 1
+            columns_cells[1] += cells
+    for fault, (columns, cells) in undeclared.items():
+        columns_text = count_phrase(columns, "undeclared column")
+        problems.append(f"{columns_text}: {_csv_fault_text(fault, cells)}")
     return tuple(problems)
 
 
@@ -2504,14 +2688,16 @@ def check_table_csv(
     each key occurs once, every ParameterEstimates label splits into an effect and a level, and
     the file holds ``rows`` data rows when that is given. These are the rules under which the
     loader reads the CSV for the tolerance result; a CSV never supplies a bit (AAP 0.6.3). The
-    driver at acceptance and ``qualify`` on admission apply this one check. Problems name columns
-    and counts, never a value; an empty result means the file passes.
+    driver at acceptance and ``qualify`` on admission apply this one check. Problems name only the
+    columns the reference table declares, and count every other header column, an XPX or InvXPX
+    matrix column included, since its name is the file's own; they never give a value. An empty
+    result means the file passes.
     """
     outside = sum(1 for byte in data if byte >= 0x80)
     if outside:
-        return (_count(outside, "byte lies outside ASCII", "bytes lie outside ASCII"),)
+        return (count_phrase(outside, "byte lies outside ASCII", "bytes lie outside ASCII"),)
     try:
-        header, records = _parse_csv(data)
+        header, records = parse_csv(data)
     except ValueError as exc:
         return (str(exc),)
     spec = REFERENCE_TABLES[role]
@@ -2522,7 +2708,11 @@ def check_table_csv(
         if spec.column_type(name) == "num"
         or (spec.extra_numeric and spec.column_type(name) is None)
     ]
-    problems.extend(check_csv_bytes(data, numeric))
+    problems.extend(
+        check_csv_bytes(
+            data, numeric, declared_columns=[column.name for column in spec.columns]
+        )
+    )
     problems.extend(_csv_key_problems(spec, header, records))
     if rows is not None and len(records) != rows:
         problems.append(f"data rows: {len(records)}, not the {rows} expected")
@@ -2639,15 +2829,21 @@ class HexTable:
 
 
 def parse_hex16_file(
-    data: bytes, key_columns: Sequence[str]
+    data: bytes, key_columns: Sequence[str], *, declared_columns: Iterable[str] = ()
 ) -> tuple[HexTable | None, tuple[str, ...]]:
     """Parse a HEX16 file whose leading text columns are ``key_columns`` (matched ignoring case).
 
     Every other column must hold exactly 16 lowercase hex digits in every row, and each key must
-    occur once. Problems name the column or count, never a value.
+    occur once. Problems name a column or count, never a value.
+
+    ``declared_columns`` are the columns the file's table declares, its reference table's
+    columns. A problem names a pattern column only when its name, ignoring case, is one of them or
+    ``<DECLARED>_hex16``, a numeric key's counterpart; every other header column is the file's own
+    and is counted, never named, since its name may hold a subject value. The default declares
+    none, so every pattern column is counted.
     """
     try:
-        header, records = _parse_csv(data)
+        header, records = parse_csv(data)
     except ValueError as exc:
         return None, (f"HEX16 file {exc}",)
     leading = [name.upper() for name in header[: len(key_columns)]]
@@ -2664,16 +2860,33 @@ def parse_hex16_file(
             except ValueError:
                 bad[name] += 1
                 patterns[name].append(0)
+    declared = {name.upper() for name in declared_columns}
+    nameable = declared | {f"{name}{_HEX_KEY_SUFFIX.upper()}" for name in declared}
+    undeclared_columns = undeclared_values = 0
     for name, count in bad.items():
-        values_text = _count(
+        if name.upper() not in nameable:
+            undeclared_columns += 1
+            undeclared_values += count
+            continue
+        values_text = count_phrase(
             count, "value is not 16 hex digits", "values are not 16 hex digits"
         )
         problems.append(f"HEX16 column {name}: {values_text}")
+    if undeclared_columns:
+        columns_text = count_phrase(
+            undeclared_columns, "undeclared HEX16 column holds", "undeclared HEX16 columns hold"
+        )
+        values_text = count_phrase(
+            undeclared_values,
+            "value that is not 16 hex digits",
+            "values that are not 16 hex digits",
+        )
+        problems.append(f"{columns_text} {values_text}")
     keys = tuple(tuple(cell.rstrip(" ") for cell in record[:width]) for record in records)
     duplicated = sum(count - 1 for count in Counter(keys).values() if count > 1)
     if duplicated:
         problems.append(
-            f"HEX16 file: {_count(duplicated, 'key is duplicated', 'keys are duplicated')}"
+            f"HEX16 file: {count_phrase(duplicated, 'key is duplicated', 'keys are duplicated')}"
         )
     table = HexTable(
         tuple(header),
@@ -2734,12 +2947,28 @@ def _read_native(path: str | os.PathLike[str]) -> NativeTable:
 
     This is the only reader of native files and the only seam tests replace: callers always look
     it up as the module global at call time. Dates stay SAS numbers.
+
+    Raises:
+        InputDataError: pyreadstat refuses the bytes (``ReadstatError`` or ``PyreadstatError``):
+            the file does not parse. The message names the reader's error class and text, with
+            the path left out. Every other failure, such as a missing or broken pyreadstat, is
+            the reader's own and propagates as it is.
     """
     import pyreadstat
 
-    frame, metadata = pyreadstat.read_sas7bdat(
-        os.fspath(path), user_missing=True, disable_datetime_conversion=True
-    )
+    target = os.fspath(path)
+    try:
+        frame, metadata = pyreadstat.read_sas7bdat(
+            target, user_missing=True, disable_datetime_conversion=True
+        )
+    except (pyreadstat.ReadstatError, pyreadstat.PyreadstatError) as exc:
+        # The reader's refusal of these bytes. Its text can name the path it was given, which
+        # says nothing about the bytes, so the path is left out of the message.
+        detail = " ".join(str(exc).replace(target, "<path>").split())
+        raise InputDataError(
+            f"the native file does not parse: {type(exc).__name__}"
+            + (f": {detail}" if detail else "")
+        ) from exc
     kinds = dict(getattr(metadata, "readstat_variable_types", {}) or {})
     widths = dict(getattr(metadata, "variable_storage_width", {}) or {})
     columns = []
@@ -3259,8 +3488,8 @@ def check_staged_diff(diff: str, mode: str) -> tuple[str, ...]:
             )
             problems.append(
                 f"the insertion after line {anchor} ({hunk.header}) is not the permitted {mode} "
-                f"insert: {_count(len(lines), 'line')} where "
-                f"{_count(len(expected), 'is permitted', 'are permitted')}, the first "
+                f"insert: {count_phrase(len(lines), 'line')} where "
+                f"{count_phrase(len(expected), 'is permitted', 'are permitted')}, the first "
                 f"difference at its line {first}"
             )
     for hunk in hunks:
@@ -3285,7 +3514,7 @@ _FILLED_SETTINGS = ("wpct_repo", "wpct_workdir", "wpct_numfmt")
 _SETTINGS_NUMFMT = "BEST16."
 
 
-def _settings_problems(
+def settings_copy_problems(
     committed: bytes,
     uploaded: bytes,
     raw_diff: bytes,
@@ -3663,6 +3892,14 @@ _EXTERNAL_FILE_KEYS = ("committed", "bytes", "sha256", "rows")
 _BRIDGE_KEYS = ("status", "log_counts_matched", "listing_cells_matched", "mismatches")
 _LOG_COUNTS = len(_LOG_MAP)
 _LISTING_CELLS = 46
+#: The pin files below ``RepoPaths.project_dir`` whose names ``python.dependencies`` records (AAP
+#: 0.3.1): the project's pins, then the SAS-side tooling pin, counted where the checkout has it.
+_PIN_FILES = ("requirements.txt", "reference/sas_capture/requirements-sas.txt")
+#: The one range a pin may give: the first-install line of requirements-sas.txt, which a probe that
+#: opened a session rewrites as the exact pin of the verified saspy (AAP 0.3.1, K11).
+_FIRST_INSTALL_RANGE = ">=5.0,<6"
+#: The package whose ``python.dependencies`` version ``sas.options.saspy_version`` restates.
+_SASPY = "saspy"
 
 
 class _Schema:
@@ -3683,8 +3920,22 @@ class _Schema:
         if missing:
             self.problems.append(f"{where} lacks {', '.join(missing)}")
         if unknown:
-            self.problems.append(f"{where} has {_count(unknown, 'unknown key')}")
+            self.problems.append(f"{where} has {count_phrase(unknown, 'unknown key')}")
         return not missing and not unknown
+
+    def members(
+        self, value: object, where: str, keys: Sequence[str], optional: Sequence[str] = ()
+    ) -> dict[str, Any]:
+        """The schema keys the object ``value`` holds, in schema order, once :meth:`object` has
+        recorded its key-set problems; nothing when ``value`` is not an object.
+
+        A missing or unknown key does not hide the values of the keys that are present: the caller
+        checks each one, so every fault of the document is reported together (AAP 0.6.4).
+        """
+        self.object(value, where, keys, optional)
+        if not isinstance(value, dict):
+            return {}
+        return {key: value[key] for key in (*keys, *optional) if key in value}
 
     def text(self, value: object, where: str, pattern: re.Pattern[str] | None = None) -> bool:
         if not isinstance(value, str) or (pattern is not None and not pattern.fullmatch(value)):
@@ -3755,149 +4006,357 @@ def _utc_instant(value: object) -> tuple[datetime.datetime, str] | None:
     return second, (match.group(7) or "").rstrip("0")
 
 
-def validate_manifest(manifest: object) -> tuple[Reason, ...]:
+class RequirementPin(NamedTuple):
+    """One pin of the checkout's pin files, as :func:`requirement_pins` reads it (AAP 0.3.1).
+
+    ``name`` is the package as its line writes it, ``source`` the repository-relative pin file,
+    and ``specifier`` the line's normalised version specifier: ``==<version>``, or the
+    first-install range ``>=5.0,<6``, which normalises to ``<6,>=5.0``.
+    """
+
+    name: str
+    source: str
+    specifier: str
+
+    def admits(self, version: str) -> bool:
+        """Whether ``version`` meets the pin: the pinned version character for character, or a
+        version inside the first-install range."""
+        if self.specifier.startswith("=="):
+            return self.specifier == f"=={version}"
+        from packaging.specifiers import SpecifierSet
+
+        return SpecifierSet(self.specifier).contains(version, prereleases=True)
+
+
+def requirement_pins(paths: RepoPaths | None = None) -> tuple[RequirementPin, ...]:
+    """Every pin of the checkout's pin files, in file and line order (AAP 0.3.1).
+
+    The files are ``python/wpct/requirements.txt`` and, where the checkout has it,
+    ``python/wpct/reference/sas_capture/requirements-sas.txt``, read below ``paths`` (the checkout
+    by default) through the no-follow descriptor walk. Text after ``#`` and blank lines are
+    skipped; every other line must be a PEP 508 requirement whose specifier is one exact version,
+    ``name==<version>``, or requirements-sas.txt's first-install line ``saspy>=5.0,<6``, and no
+    package may be pinned twice. Admission holds the manifest's ``python.dependencies`` to these pins
+    (:func:`validate_manifest`), and the ODA driver holds the installed versions to them.
+
+    Raises:
+        InputDataError: A pin file is not UTF-8 text, holds a line that is no such pin or pins a
+            package twice, or is a link, a special file or a file with more than one hard link.
+        FileNotFoundError: ``requirements.txt`` does not exist.
+        OSError: A pin file cannot be read.
+    """
+    from packaging.requirements import InvalidRequirement, Requirement
+    from packaging.specifiers import SpecifierSet
+    from packaging.utils import canonicalize_name
+
+    paths = RepoPaths.checkout() if paths is None else paths
+    first_install = str(SpecifierSet(_FIRST_INSTALL_RANGE))
+    pins: list[RequirementPin] = []
+    problems: list[str] = []
+    for position, name in enumerate(_PIN_FILES):
+        relative = (paths.project_dir / name).relative_to(paths.repo_root).as_posix()
+        try:
+            text = read_contained(paths.repo_root, relative).decode("utf-8")
+        except FileNotFoundError:
+            if position == 0:
+                raise
+            continue
+        except UnicodeDecodeError:
+            problems.append(f"{relative} is not UTF-8 text")
+            continue
+        for raw in text.splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            try:
+                requirement = Requirement(line)
+            except InvalidRequirement:
+                problems.append(f"{relative} holds a line that is not a requirement")
+                continue
+            specifiers = list(requirement.specifier)
+            exact = (
+                len(specifiers) == 1
+                and specifiers[0].operator == "=="
+                and not specifiers[0].version.endswith(".*")
+            )
+            specifier = str(requirement.specifier)
+            # The range is saspy's first-install line, so requirements-sas.txt alone may give it.
+            first = position == 1 and requirement.name == _SASPY and specifier == first_install
+            if not exact and not first:
+                problems.append(
+                    f"{relative} pins {requirement.name} to neither one exact version nor "
+                    f"{_SASPY}{_FIRST_INSTALL_RANGE} of requirements-sas.txt, the only range pin "
+                    "allowed"
+                )
+            elif any(
+                canonicalize_name(pin.name) == canonicalize_name(requirement.name) for pin in pins
+            ):
+                problems.append(f"{relative} pins {requirement.name} a second time")
+            else:
+                pins.append(RequirementPin(requirement.name, relative, specifier))
+    if problems:
+        raise InputDataError("; ".join(problems))
+    return tuple(pins)
+
+
+def _check_dependencies(
+    schema: _Schema, dependencies: object, saspy_version: object, paths: RepoPaths
+) -> None:
+    """Hold ``python.dependencies`` to the checkout's pin inventory (AAP 0.3.1).
+
+    It must name every package :func:`requirement_pins` reads from ``paths``, each with a version
+    its pin admits, and no package the pins do not name; an unpinned name is unvalidated manifest
+    text, so only their number is reported. A ``saspy`` version must equal
+    ``sas.options.saspy_version`` when that is a string (AAP 0.5.8).
+
+    A member that is not a non-empty name with a non-empty version string is counted, never
+    echoed, and hides nothing: the well-formed members are still held to the pins and to
+    ``saspy_version``, so every fault is reported together (AAP 0.6.4). A pin whose member is
+    malformed is not named correctly, which the malformed count already reports, so it is neither
+    called absent nor held to its version.
+    """
+    if not isinstance(dependencies, dict):
+        schema.problems.append("python.dependencies is not an object of non-empty strings")
+        return
+    named = {
+        name: version
+        for name, version in dependencies.items()
+        if isinstance(name, str) and name and isinstance(version, str) and version
+    }
+    malformed = len(dependencies) - len(named)
+    if malformed:
+        schema.problems.append(
+            "python.dependencies is not an object of non-empty strings: "
+            f"{count_phrase(malformed, 'malformed member')}"
+        )
+    try:
+        pins = requirement_pins(paths)
+    except (InputDataError, OSError) as exc:
+        cause = (
+            str(exc)
+            if isinstance(exc, InputDataError)
+            else f"{exc.filename or 'a pin file'}: {exc.strerror or type(exc).__name__}"
+        )
+        schema.problems.append(
+            f"python.dependencies cannot be held to the checkout's pins: {cause}"
+        )
+    else:
+        absent = [pin.name for pin in pins if pin.name not in dependencies]
+        if absent:
+            schema.problems.append(f"python.dependencies does not name {', '.join(absent)}")
+        for pin in pins:
+            if pin.name in named and not pin.admits(named[pin.name]):
+                schema.problems.append(
+                    f"python.dependencies.{pin.name} does not meet its pin {pin.specifier} in "
+                    f"{pin.source}"
+                )
+        pinned = {pin.name for pin in pins}
+        # An empty or non-string name is a fault of the name alone, counted as malformed above;
+        # a named member outside the pins is unpinned whatever its version holds.
+        unpinned = sum(
+            1 for name in dependencies if isinstance(name, str) and name and name not in pinned
+        )
+        if unpinned:
+            schema.problems.append(
+                f"python.dependencies has {count_phrase(unpinned, 'unpinned package')}"
+            )
+    if _SASPY in named and isinstance(saspy_version, str) and named[_SASPY] != saspy_version:
+        schema.problems.append(
+            f"sas.options.saspy_version differs from python.dependencies.{_SASPY}"
+        )
+
+
+def validate_manifest(manifest: object, *, paths: RepoPaths | None = None) -> tuple[Reason, ...]:
     """Check ``manifest.json`` against schema version 1 (failure-table row 2).
 
     Every key, type and enumeration of AAP 0.5.8 is checked; an unknown key, a wrong type, a
     missing required key, ``schema_version`` other than the integer 1 or a missing or malformed
     ``bridge`` each give a reason. ``run.started_utc`` and ``run.finished_utc`` must be real UTC
-    instants in that order, ``python.dependencies`` must name every package of
-    :data:`wpct.provenance.LIBRARIES`, and the bridge counts may not exceed the 15 log checkpoints
-    and 46 listing cells they are counted out of. Committed ``files`` entries have exactly ``path
-    bytes sha256 rows format keys columns committed``; external ones exactly ``committed bytes
-    sha256 rows``. Whether a listed path stays inside the golden folder is a committed-file check
-    (row 3), made when the file is opened.
+    instants in that order, and the bridge counts may not exceed the 15 log checkpoints and 46
+    listing cells they are counted out of. ``python.dependencies`` must name exactly the packages
+    pinned in the pin files of ``paths`` (the checkout by default), each with a version its pin
+    admits, and its ``saspy`` version must be ``sas.options.saspy_version``
+    (:func:`requirement_pins`, AAP 0.3.1). Committed ``files`` entries have exactly ``path bytes
+    sha256 rows format keys columns committed``; external ones exactly ``committed bytes sha256
+    rows``. Whether a listed path stays inside the golden folder is a committed-file check (row
+    3), made when the file is opened.
     """
     schema = _Schema()
-    if not schema.object(manifest, "the manifest", _MANIFEST_KEYS, ("evidence",)):
-        return tuple(_reason("2", f"manifest.json: {problem}") for problem in schema.problems)
+    # A missing or unknown key never hides a fault of a present one: each object's schema keys
+    # that are present are checked, so every reason of the manifest is reported (AAP 0.6.4).
+    top = schema.members(manifest, "the manifest", _MANIFEST_KEYS, ("evidence",))
     # 1.0 equals 1 and True equals 1 in Python, so the type must be exactly int.
-    if type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1:
+    if "schema_version" in top and (
+        type(top["schema_version"]) is not int or top["schema_version"] != 1
+    ):
         schema.problems.append("schema_version is not the integer 1")
-    if manifest["program"] != PROGRAM:
+    if "program" in top and top["program"] != PROGRAM:
         schema.problems.append(f"program is not {PROGRAM}")
-    run = manifest["run"]
-    if schema.object(run, "run", _RUN_KEYS):
+    run = schema.members(top["run"], "run", _RUN_KEYS) if "run" in top else {}
+    if "attempt" in run:
         schema.text(run["attempt"], "run.attempt", _ATTEMPT_ID)
+    if "git_sha_tested" in run:
         schema.text(run["git_sha_tested"], "run.git_sha_tested", _OBJECT_ID)
-        instants = {key: _utc_instant(run[key]) for key in ("started_utc", "finished_utc")}
-        for key, instant in instants.items():
-            if instant is None:
-                schema.problems.append(
-                    f"run.{key} is not a real ISO 8601 UTC instant (YYYY-MM-DDTHH:MM:SSZ)"
-                )
-        started, finished = instants["started_utc"], instants["finished_utc"]
-        if started is not None and finished is not None and started > finished:
-            schema.problems.append("run.started_utc is after run.finished_utc")
-        if run["run_id"] != f"{PROGRAM}-{run['started_utc']}":
-            schema.problems.append("run.run_id is not the program and run.started_utc")
-    sas = manifest["sas"]
-    if schema.object(sas, "sas", _SAS_KEYS):
-        for key in ("sysvlong", "sas_stat_release", "encoding", "host"):
-            schema.text(sas[key], f"sas.{key}")
-        if schema.object(sas["options"], "sas.options", _SAS_OPTION_KEYS):
-            for key in _SAS_OPTION_KEYS:
-                schema.text(sas["options"][key], f"sas.options.{key}")
-    python = manifest["python"]
-    if schema.object(python, "python", ("version", "dependencies")):
-        schema.text(python["version"], "python.version")
-        dependencies = python["dependencies"]
-        if not isinstance(dependencies, dict) or not all(
-            isinstance(name, str) and name and isinstance(version, str) and version
-            for name, version in dependencies.items()
-        ):
-            schema.problems.append("python.dependencies is not an object of non-empty strings")
-        else:
-            # Every direct pin the Python workflow runs on must be named with its version.
-            absent = [name for name in provenance.LIBRARIES if name not in dependencies]
-            if absent:
-                schema.problems.append(f"python.dependencies does not name {', '.join(absent)}")
-    inputs = manifest["inputs"]
-    if schema.object(
-        inputs, "inputs", ("advs_xpt_sha256", "program_sha256", "launcher_sha256", "macros")
-    ):
-        for key in ("advs_xpt_sha256", "program_sha256", "launcher_sha256"):
-            schema.text(inputs[key], f"inputs.{key}", _SHA256)
-        macros = inputs["macros"]
-        if schema.object(macros, "inputs.macros", LAUNCHER_MACROS):
-            for name in LAUNCHER_MACROS:
-                schema.text(macros[name], f"inputs.macros.{name}", _SHA256)
-    schema.strings(manifest["commands"], "commands")
-    log = manifest["log"]
-    if schema.object(log, "log", _LOG_KEYS):
-        schema.text(log["path"], "log.path")
-        schema.text(log["sha256"], "log.sha256", _SHA256)
-        schema.integer(log["syscc"], "log.syscc", None)
-        schema.integer(log["error_count"], "log.error_count")
-        schema.strings(log["warnings"], "log.warnings")
-    files = manifest["files"]
-    if not isinstance(files, list):
-        schema.problems.append("files is not a list")
-    else:
-        for number, entry in enumerate(files, start=1):
-            _check_file_entry(schema, entry, f"files[{number}]")
-    if "evidence" in manifest and schema.object(
-        manifest["evidence"], "evidence", ("path", "sha256")
-    ):
-        schema.text(manifest["evidence"]["path"], "evidence.path")
-        schema.text(manifest["evidence"]["sha256"], "evidence.sha256", _SHA256)
-    bridge = manifest["bridge"]
-    if schema.object(bridge, "bridge", _BRIDGE_KEYS):
-        if bridge["status"] not in ("match", "mismatch"):
-            schema.problems.append("bridge.status is neither match nor mismatch")
-        counted = schema.integer(bridge["log_counts_matched"], "bridge.log_counts_matched")
-        counted &= schema.integer(bridge["listing_cells_matched"], "bridge.listing_cells_matched")
-        schema.strings(bridge["mismatches"], "bridge.mismatches")
-        if counted:
-            for key, total, counted_items in (
-                ("log_counts_matched", _LOG_COUNTS, "pinned log checkpoints"),
-                ("listing_cells_matched", _LISTING_CELLS, "pinned listing cells"),
-            ):
-                if bridge[key] > total:
-                    schema.problems.append(f"bridge.{key} is more than the {total} {counted_items}")
-            complete = (
-                bridge["log_counts_matched"] == _LOG_COUNTS
-                and bridge["listing_cells_matched"] == _LISTING_CELLS
-                and not bridge["mismatches"]
+    instants = {
+        key: _utc_instant(run[key]) for key in ("started_utc", "finished_utc") if key in run
+    }
+    for key, instant in instants.items():
+        if instant is None:
+            schema.problems.append(
+                f"run.{key} is not a real ISO 8601 UTC instant (YYYY-MM-DDTHH:MM:SSZ)"
             )
-            if (bridge["status"] == "match") != complete:
-                schema.problems.append("bridge.status disagrees with its matched counts")
-    return tuple(_reason("2", f"manifest.json: {problem}") for problem in schema.problems)
+    started, finished = instants.get("started_utc"), instants.get("finished_utc")
+    if started is not None and finished is not None and started > finished:
+        schema.problems.append("run.started_utc is after run.finished_utc")
+    # The run_id's type, and its form of the program and a UTC instant, are its own rules; whether
+    # it names run.started_utc is judged only when that is a real instant, so a missing or invalid
+    # start hides no fault of the run_id, and neither is reported twice.
+    if "run_id" in run and schema.text(run["run_id"], "run.run_id"):
+        run_id, prefix = run["run_id"], f"{PROGRAM}-"
+        if started is not None:
+            if run_id != f"{prefix}{run['started_utc']}":
+                schema.problems.append("run.run_id is not the program and run.started_utc")
+        elif not run_id.startswith(prefix) or _utc_instant(run_id[len(prefix) :]) is None:
+            schema.problems.append("run.run_id is not the program and a UTC instant")
+    sas = schema.members(top["sas"], "sas", _SAS_KEYS) if "sas" in top else {}
+    for key in ("sysvlong", "sas_stat_release", "encoding", "host"):
+        if key in sas:
+            schema.text(sas[key], f"sas.{key}")
+    options = (
+        schema.members(sas["options"], "sas.options", _SAS_OPTION_KEYS) if "options" in sas else {}
+    )
+    for key, value in options.items():
+        schema.text(value, f"sas.options.{key}")
+    python = (
+        schema.members(top["python"], "python", ("version", "dependencies"))
+        if "python" in top
+        else {}
+    )
+    if "version" in python:
+        schema.text(python["version"], "python.version")
+    if "dependencies" in python:
+        _check_dependencies(
+            schema,
+            python["dependencies"],
+            options.get("saspy_version"),
+            RepoPaths.checkout() if paths is None else paths,
+        )
+    digests = ("advs_xpt_sha256", "program_sha256", "launcher_sha256")
+    inputs = (
+        schema.members(top["inputs"], "inputs", (*digests, "macros")) if "inputs" in top else {}
+    )
+    for key in digests:
+        if key in inputs:
+            schema.text(inputs[key], f"inputs.{key}", _SHA256)
+    macros = (
+        schema.members(inputs["macros"], "inputs.macros", LAUNCHER_MACROS)
+        if "macros" in inputs
+        else {}
+    )
+    for name, digest in macros.items():
+        schema.text(digest, f"inputs.macros.{name}", _SHA256)
+    if "commands" in top:
+        schema.strings(top["commands"], "commands")
+    log = schema.members(top["log"], "log", _LOG_KEYS) if "log" in top else {}
+    if "path" in log:
+        schema.text(log["path"], "log.path")
+    if "sha256" in log:
+        schema.text(log["sha256"], "log.sha256", _SHA256)
+    if "syscc" in log:
+        schema.integer(log["syscc"], "log.syscc", None)
+    if "error_count" in log:
+        schema.integer(log["error_count"], "log.error_count")
+    if "warnings" in log:
+        schema.strings(log["warnings"], "log.warnings")
+    if "files" in top:
+        if not isinstance(top["files"], list):
+            schema.problems.append("files is not a list")
+        else:
+            for number, entry in enumerate(top["files"], start=1):
+                _check_file_entry(schema, entry, f"files[{number}]")
+    evidence = (
+        schema.members(top["evidence"], "evidence", ("path", "sha256")) if "evidence" in top else {}
+    )
+    if "path" in evidence:
+        schema.text(evidence["path"], "evidence.path")
+    if "sha256" in evidence:
+        schema.text(evidence["sha256"], "evidence.sha256", _SHA256)
+    bridge = schema.members(top["bridge"], "bridge", _BRIDGE_KEYS) if "bridge" in top else {}
+    if "status" in bridge and bridge["status"] not in ("match", "mismatch"):
+        schema.problems.append("bridge.status is neither match nor mismatch")
+    counted: dict[str, int] = {}
+    for key in ("log_counts_matched", "listing_cells_matched"):
+        if key in bridge and schema.integer(bridge[key], f"bridge.{key}"):
+            counted[key] = bridge[key]
+    if "mismatches" in bridge:
+        schema.strings(bridge["mismatches"], "bridge.mismatches")
+    for key, total, counted_items in (
+        ("log_counts_matched", _LOG_COUNTS, "pinned log checkpoints"),
+        ("listing_cells_matched", _LISTING_CELLS, "pinned listing cells"),
+    ):
+        if key in counted and counted[key] > total:
+            schema.problems.append(f"bridge.{key} is more than the {total} {counted_items}")
+    if len(counted) == 2 and "status" in bridge and "mismatches" in bridge:
+        complete = (
+            counted["log_counts_matched"] == _LOG_COUNTS
+            and counted["listing_cells_matched"] == _LISTING_CELLS
+            and not bridge["mismatches"]
+        )
+        if (bridge["status"] == "match") != complete:
+            schema.problems.append("bridge.status disagrees with its matched counts")
+    return tuple(row_reason("2", f"manifest.json: {problem}") for problem in schema.problems)
 
 
 def _check_file_entry(schema: _Schema, entry: object, where: str) -> None:
-    if not isinstance(entry, dict) or "committed" not in entry:
+    """Check one ``files`` entry as its ``committed`` flag makes it committed or external.
+
+    As in :func:`validate_manifest`, a missing or unknown key leaves the present keys checked, and
+    a missing or non-boolean ``committed`` leaves checked every field whose rule is the same for
+    both kinds, so it hides no other fault of the entry (AAP 0.6.4).
+    """
+    if not isinstance(entry, dict):
         schema.problems.append(f"{where} is not a file entry")
         return
-    if entry["committed"] is True:
-        if not schema.object(entry, where, _COMMITTED_FILE_KEYS):
-            return
+    committed = entry.get("committed")
+    if committed is True:
+        fields = schema.members(entry, where, _COMMITTED_FILE_KEYS)
         # Only the type is a schema matter: a typed path that escapes the golden folder is a
         # committed-file failure (row 3), checked where the file is opened.
-        schema.text(entry["path"], f"{where}.path")
-        if entry["format"] not in _TABLE_FORMATS:
+        if "path" in fields:
+            schema.text(fields["path"], f"{where}.path")
+        if "format" in fields and fields["format"] not in TABLE_FORMATS:
             schema.problems.append(f"{where}.format is not sas7bdat, csv or hex16")
-        schema.strings(entry["keys"], f"{where}.keys")
-        columns = entry["columns"]
-        if not isinstance(columns, list):
+        if "keys" in fields:
+            schema.strings(fields["keys"], f"{where}.keys")
+        if "columns" in fields and not isinstance(fields["columns"], list):
             schema.problems.append(f"{where}.columns is not a list")
-        else:
-            for position, column in enumerate(columns, start=1):
+        elif "columns" in fields:
+            for position, column in enumerate(fields["columns"], start=1):
                 label = f"{where}.columns[{position}]"
-                if schema.object(column, label, ("name", "type", "length")):
-                    schema.text(column["name"], f"{label}.name")
-                    if column["type"] not in ("num", "char"):
-                        schema.problems.append(f"{label}.type is neither num nor char")
-                    schema.integer(column["length"], f"{label}.length", 1)
-    elif entry["committed"] is False:
-        if not schema.object(entry, where, _EXTERNAL_FILE_KEYS):
-            return
+                declared = schema.members(column, label, ("name", "type", "length"))
+                if "name" in declared:
+                    schema.text(declared["name"], f"{label}.name")
+                if "type" in declared and declared["type"] not in ("num", "char"):
+                    schema.problems.append(f"{label}.type is neither num nor char")
+                if "length" in declared:
+                    schema.integer(declared["length"], f"{label}.length", 1)
+    elif committed is False:
+        fields = schema.members(entry, where, _EXTERNAL_FILE_KEYS)
     else:
-        schema.problems.append(f"{where}.committed is not a boolean")
-        return
-    schema.integer(entry["bytes"], f"{where}.bytes")
-    schema.text(entry["sha256"], f"{where}.sha256", _SHA256)
-    schema.integer(entry["rows"], f"{where}.rows")
+        # The kind is unknown. An external entry's keys are the ones both kinds require, so a
+        # missing one (committed included) and a key of neither kind are faults whatever the kind.
+        # path, format, keys and columns are required of a committed entry and unknown in an
+        # external one: their presence and values depend on the kind, so they are not judged here.
+        kind_only = tuple(key for key in _COMMITTED_FILE_KEYS if key not in _EXTERNAL_FILE_KEYS)
+        fields = schema.members(entry, where, _EXTERNAL_FILE_KEYS, kind_only)
+        if "committed" in fields:
+            schema.problems.append(f"{where}.committed is not a boolean")
+    if "bytes" in fields:
+        schema.integer(fields["bytes"], f"{where}.bytes")
+    if "sha256" in fields:
+        schema.text(fields["sha256"], f"{where}.sha256", _SHA256)
+    if "rows" in fields:
+        schema.integer(fields["rows"], f"{where}.rows")
 
 
 # --- Decoded SAS tables: HEX16 bits with their native pair (AAP 0.5.7, 0.6.3) --------------------
@@ -3986,12 +4445,20 @@ def _build_sas_table(
     native: NativeTable | None,
     decoder: DecoderTable | None,
     reasons: list[Reason],
+    *,
+    native_refused: bool = False,
 ) -> _SasTable | None:
     """Pair one HEX16 file with its native file and cross-check them cell by cell (row 5).
 
     Key sets must be equal in both directions, each key once on each side; a finite native value
     must carry the HEX16 bits; a missing cell's marker must name the code the decoder gives; every
     native numeric column must have a HEX16 counterpart under its own name or as ``<KEY>_hex16``.
+    Without a ``native`` table the reason says the native file was refused when
+    ``native_refused`` (it was present and rejected), and unavailable otherwise.
+
+    It reads each key column by its declared type, so its callers, :func:`native_cross_check` and
+    admission, pass only a native file that stores each declared column once with its declared
+    type (:func:`_column_problems`) and refuse any other before pairing it.
     """
     label = f"{name}{f' ({stratum})' if stratum else ''}"
     before = len(reasons)
@@ -4030,17 +4497,17 @@ def _build_sas_table(
             normalized.append(pattern)
         keys.append(tuple(normalized))
     if bad_numeric_keys:
-        cells = _count(
+        cells = count_phrase(
             bad_numeric_keys,
             "numeric key cell lacks an integer-valued HEX16 counterpart equal to its key text",
             "numeric key cells lack an integer-valued HEX16 counterpart equal to their key text",
         )
-        reasons.append(_reason("5", f"{label}: {cells}"))
+        reasons.append(row_reason("5", f"{label}: {cells}"))
     for key in [
         key.upper() for key, kind in zip(spec.key, key_types, strict=True) if kind == "num"
     ]:
         if _numeric_key_column(key).upper() not in hex_columns:
-            reasons.append(_reason("5", f"{label}: numeric key {key} has no {key}_hex16 column"))
+            reasons.append(row_reason("5", f"{label}: numeric key {key} has no {key}_hex16 column"))
     if decoder is not None:
         unverified = sum(
             1
@@ -4049,21 +4516,24 @@ def _build_sas_table(
             if classify(pattern, decoder) is None
         )
         if unverified:
-            cells = _count(unverified, "cell holds", "cells hold")
-            reasons.append(_reason("5", f"{label}: {cells} an unverified missing pattern"))
+            cells = count_phrase(unverified, "cell holds", "cells hold")
+            reasons.append(row_reason("5", f"{label}: {cells} an unverified missing pattern"))
     if native is None:
-        reasons.append(_reason("5", f"{label}: the native file is unavailable"))
+        state = "was refused" if native_refused else "is unavailable"
+        reasons.append(row_reason("5", f"{label}: the native file {state}"))
         return None
     names = {column.name.upper(): column.name for column in native.columns}
     native_numeric = {column.name.upper() for column in native.columns if column.type == "num"}
     missing_counterparts = sorted(native_numeric - set(num))
     if missing_counterparts:
-        columns = _count(len(missing_counterparts), "numeric column has", "numeric columns have")
-        reasons.append(_reason("5", f"{label}: {columns} no HEX16 counterpart"))
+        columns = count_phrase(
+            len(missing_counterparts), "numeric column has", "numeric columns have"
+        )
+        reasons.append(row_reason("5", f"{label}: {columns} no HEX16 counterpart"))
     extra_hex = sorted(set(num) - native_numeric)
     if extra_hex:
-        columns = _count(len(extra_hex), "HEX16 column has", "HEX16 columns have")
-        reasons.append(_reason("5", f"{label}: {columns} no numeric native column"))
+        columns = count_phrase(len(extra_hex), "HEX16 column has", "HEX16 columns have")
+        reasons.append(row_reason("5", f"{label}: {columns} no numeric native column"))
     native_keys = []
     frame = native.frame
     for position in range(len(frame)):
@@ -4089,15 +4559,16 @@ def _build_sas_table(
             duplicated += 1
         native_index[key] = position
     if duplicated or len(hex_index) != len(keys):
-        reasons.append(_reason("5", f"{label}: a key is duplicated in the reference file"))
+        reasons.append(row_reason("5", f"{label}: a key is duplicated in the reference file"))
     only_hex = len(set(hex_index) - set(native_index))
     only_native = len(set(native_index) - set(hex_index))
     if only_hex or only_native:
         reasons.append(
-            _reason(
+            row_reason(
                 "5",
                 f"{label}: the HEX16 and native key sets differ "
-                f"({_count(only_hex, 'key')} only in HEX16, {only_native} only in the native file)",
+                f"({count_phrase(only_hex, 'key')} only in HEX16, "
+                f"{only_native} only in the native file)",
             )
         )
     if len(reasons) > before:
@@ -4120,21 +4591,36 @@ def _build_sas_table(
                 disagreements += 1
     if disagreements:
         reasons.append(
-            _reason(
+            row_reason(
                 "5",
                 f"{label}: the HEX16 and sas7bdat values disagree on "
-                f"{_count(disagreements, 'cell')}",
+                f"{count_phrase(disagreements, 'cell')}",
             )
         )
         return None
-    for column in native.columns:
-        if column.type == "num" and column.length < 8:
+    # A declared column is named by its reference name; any other stored column is the file's own
+    # and is counted, so no warning echoes a stored name, which may hold a subject value.
+    declared = {column.name.upper(): column.name for column in spec.columns}
+    short = [column for column in native.columns if column.type == "num" and column.length < 8]
+    for column in short:
+        if column.name.upper() in declared:
             reasons.append(
                 _warning(
-                    f"{label}: column {column.name} is stored in {column.length} bytes and is "
-                    "compared as its 8-byte in-memory pattern"
+                    f"{label}: column {declared[column.name.upper()]} is stored in "
+                    f"{column.length} bytes and is compared as its 8-byte in-memory pattern"
                 )
             )
+    undeclared_short = sum(1 for column in short if column.name.upper() not in declared)
+    if undeclared_short:
+        kind = "matrix column" if spec.extra_numeric else "undeclared column"
+        columns = count_phrase(
+            undeclared_short,
+            f"{kind} is stored in fewer than 8 bytes and is compared as its 8-byte in-memory "
+            "pattern",
+            f"{kind}s are stored in fewer than 8 bytes and are compared as their 8-byte "
+            "in-memory patterns",
+        )
+        reasons.append(_warning(f"{label}: {columns}"))
     char = {
         upper: tuple(_trim(frame[original].iloc[aligned[row]]) for row in range(len(keys)))
         for upper, original in names.items()
@@ -4152,7 +4638,7 @@ def _build_sas_table(
     )
 
 
-def _native_cross_check(
+def native_cross_check(
     name: str,
     spec: ReferenceTable,
     stratum: str,
@@ -4168,11 +4654,19 @@ def _native_cross_check(
     pattern for each marker and one marker for each pattern across the pair, and the pair is
     cross-checked through that table of its own: keys in both directions, the bits of every finite
     cell and every marker. A side that is unavailable is a problem, never a pass.
+
+    The cross-check reads the declared columns by their declared types, so a native file whose
+    metadata departs from them (a declared column absent, repeated or stored with another type, or
+    a matrix column that is not a number) is refused before any pairing or conversion: its
+    problems, each naming the table and the declared column, are returned and nothing is paired.
     """
     label = f"{name}{f' ({stratum})' if stratum else ''}"
     if hex_table is None or native is None:
         side = "HEX16" if hex_table is None else "native"
         return (f"{label}: the {side} file is unavailable, so the pair cannot be cross-checked",)
+    untyped = _column_problems(label, spec, native)[0]
+    if untyped:
+        return untyped
     problems: tuple[str, ...] = ()
     if decoder is None:
         decoder, problems = _pair_decoder(label, spec, hex_table, native)
@@ -4247,6 +4741,226 @@ def _pair_decoder(
     return decoder, tuple(problems)
 
 
+# --- The declared shape and cardinality of one captured table (AAP 0.5.4, 0.5.6 Shapes) ----------
+
+
+class TableShape(NamedTuple):
+    """What :func:`table_shape` found for one captured table.
+
+    ``typed`` is true when the native file stores every column the reference table declares once,
+    with its declared SAS type, and every matrix column of an XPX or InvXPX table as a number: only
+    then may a check read a column's values by its type. ``problems`` lists every departure from
+    the declared shape and cardinality; each names the table and, for a declared column, the
+    column. Columns the reference table does not declare are counted, never named, and no problem
+    names a record key or a value.
+    """
+
+    typed: bool
+    problems: tuple[str, ...]
+
+
+def _native_numbers(native: NativeTable, column: str) -> list[float | None]:
+    """The values of the numeric native ``column``, ``None`` for a missing or non-finite cell; a
+    cell is missing when its marker names a code, as the native cross-check reads it."""
+    values = native.frame[column].tolist()
+    markers = native.markers.get(column)
+    numbers: list[float | None] = []
+    for position, value in enumerate(values):
+        marked = markers is not None and position < len(markers) and markers[position] is not None
+        try:
+            number = None if marked else float(value)
+        except (TypeError, ValueError):
+            number = None
+        numbers.append(number if number is not None and math.isfinite(number) else None)
+    return numbers
+
+
+def _column_problems(
+    name: str, spec: ReferenceTable, native: NativeTable
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """How the native file's own column metadata departs from ``spec`` (AAP 0.5.6 Shapes), as
+    ``(untyped, other)`` problems, each naming the table ``name``.
+
+    ``untyped`` holds each departure under which a check cannot read the declared columns by
+    their declared types: a declared column that is absent, stored more than once or stored with
+    another SAS type than ``spec`` declares, a repeated undeclared column, and, for an XPX or
+    InvXPX table, a matrix column that is not a number. ``other`` holds the rest: the undeclared
+    columns of a table, or the matrix column count of an XPX or InvXPX table.
+
+    A problem names a column only when ``spec`` declares it. Every other stored column is the
+    file's own and is counted, never named, so no reason echoes a stored name, which may hold a
+    subject value.
+    """
+    declared = {column.name.upper(): column for column in spec.columns}
+    stored_count = Counter(column.name.upper() for column in native.columns)
+    stored: dict[str, NativeColumn] = {}
+    for column in native.columns:
+        stored.setdefault(column.name.upper(), column)
+    untyped: list[str] = []
+    other: list[str] = []
+    kind = "matrix column" if spec.extra_numeric else "undeclared column"
+    for upper, column in declared.items():
+        found = stored.get(upper)
+        if found is None:
+            untyped.append(f"{name}: the declared column {column.name} is absent")
+        elif stored_count[upper] > 1:
+            untyped.append(f"{name}: column {column.name} is stored more than once")
+        elif found.type != column.type:
+            untyped.append(
+                f"{name}: column {column.name} is stored as {found.type}, not as the declared "
+                f"{column.type}"
+            )
+    others = [column for upper, column in stored.items() if upper not in declared]
+    repeated = sum(1 for column in others if stored_count[column.name.upper()] > 1)
+    if repeated:
+        untyped.append(
+            f"{name}: {count_phrase(repeated, f'{kind} is', f'{kind}s are')} stored more than once"
+        )
+    if spec.extra_numeric:
+        not_numeric = sum(1 for column in others if column.type != "num")
+        if not_numeric:
+            untyped.append(
+                f"{name}: {count_phrase(not_numeric, f'{kind} is', f'{kind}s are')} not numeric"
+            )
+        if len(others) != spec.rows_per_stratum:
+            other.append(
+                f"{name}: it holds {count_phrase(len(others), kind)}, not the "
+                f"{spec.rows_per_stratum} of its rows per stratum"
+            )
+    elif others:
+        other.append(
+            f"{name}: "
+            + count_phrase(
+                len(others),
+                "stored column is not a declared column",
+                "stored columns are not declared columns",
+            )
+        )
+    return tuple(untyped), tuple(other)
+
+
+def _declared_names(uppers: Sequence[str], spec: ReferenceTable) -> str:
+    """The upper-cased column names ``uppers`` as a reason lists them: each column ``spec``
+    declares by its name, every other one counted, never named, since its name is the file's own
+    and may hold a subject value."""
+    declared = {column.name.upper() for column in spec.columns}
+    named = [name for name in uppers if name in declared]
+    undeclared = len(uppers) - len(named)
+    if undeclared:
+        named.append(count_phrase(undeclared, "undeclared column"))
+    return ", ".join(named)
+
+
+def table_shape(
+    name: str,
+    spec: ReferenceTable,
+    native: NativeTable,
+    cardinality: Cardinality,
+    *,
+    hex_table: HexTable | None = None,
+    stratum: str = "",
+) -> TableShape:
+    """The declared shape and cardinality of one captured table ``name`` (AAP 0.5.4, 0.5.6).
+
+    This is the one Shapes rule: the capture driver applies it to every table of a baseline or
+    final attempt before acceptance, and admission applies it again to every admitted table. It
+    holds the native file, by its own column metadata, to ``spec``, the :data:`REFERENCE_TABLES`
+    entry whose export-spec tables take their columns from ``wpct.schemas``:
+
+    * columns: each declared column stored once, with its declared SAS type, and no other column;
+      an XPX or InvXPX table adds exactly ``rows_per_stratum`` numeric matrix columns instead;
+    * rows: the native file, and ``hex_table`` when given, hold the pinned rows
+      (:meth:`ReferenceTable.expected_rows`); the checks below need those rows;
+    * keys: each file key occurs once in the native file;
+    * strata: a table with stratum columns, and ``css_anadata`` through its key, holds each
+      stratum's pinned rows; a ``glm_input`` file holds only the rows of its bound ``stratum``,
+      which ``_WPCT_SEQ`` numbers 1 to that count, each once, so it gives the SAS record order.
+
+    The key and stratum checks read a column only when it is stored with its declared type, so a
+    wrongly typed column is a column problem and never an error. A problem names a column only
+    when ``spec`` declares it (:func:`_column_problems`).
+    """
+    untyped, other = _column_problems(name, spec, native)
+    typed = not untyped
+    problems = [*untyped, *other]
+    declared = {column.name.upper(): column for column in spec.columns}
+    stored_count = Counter(column.name.upper() for column in native.columns)
+    stored: dict[str, NativeColumn] = {}
+    for column in native.columns:
+        stored.setdefault(column.name.upper(), column)
+
+    expected = spec.expected_rows(cardinality, stratum or None)
+    sides = [
+        side
+        for side, rows in (
+            ("native", len(native.frame)),
+            ("HEX16", None if hex_table is None else hex_table.rows),
+        )
+        if rows is not None and rows != expected
+    ]
+    if sides:
+        problems.append(f"{name}: {' and '.join(sides)} rows differ from the {expected} expected")
+        return TableShape(typed, tuple(problems))
+
+    def readable(column: str) -> str | None:
+        """The frame column of declared ``column`` when it is stored once with its type."""
+        upper = column.upper()
+        found, want = stored.get(upper), declared.get(upper)
+        if found is None or want is None or stored_count[upper] != 1 or found.type != want.type:
+            return None
+        return _find_column(native.frame.columns, found.name)
+
+    key_columns = [found for found in map(readable, spec.key) if found is not None]
+    if len(key_columns) == len(spec.key):
+        cells: list[list[object]] = []
+        for column, found in zip(spec.key, key_columns, strict=True):
+            if declared[column.upper()].type == "char":
+                cells.append([_trim(value) for value in native.frame[found].tolist()])
+            else:
+                cells.append(
+                    [None if n is None else float_bits(n) for n in _native_numbers(native, found)]
+                )
+        duplicated = sum(count - 1 for count in Counter(zip(*cells)).values() if count > 1)
+        if duplicated:
+            keys = count_phrase(duplicated, "key is", "keys are")
+            problems.append(f"{name}: {keys} duplicated in the native file")
+
+    paramcd, atptn = readable("PARAMCD"), readable("ATPTN")
+    if paramcd is None or atptn is None:
+        return TableShape(typed, tuple(problems))
+    strata = [
+        "" if number is None else _stratum_label(_trim(code), number)
+        for code, number in zip(
+            native.frame[paramcd].tolist(), _native_numbers(native, atptn), strict=True
+        )
+    ]
+    if spec.stratum_columns or spec.name == "css_anadata":
+        expected_strata = {
+            label: spec.rows_in_stratum(cardinality, label) for label in _STRATUM_LABELS
+        }
+        if dict(Counter(strata)) != expected_strata:
+            problems.append(f"{name}: its rows per stratum differ from the pinned strata")
+    elif spec.name == "glm_input":
+        outside = sum(1 for label in strata if label != stratum)
+        if outside:
+            problems.append(
+                f"{name}: rows lie outside its bound stratum {stratum} ({outside} of "
+                f"{len(strata)})"
+            )
+        sequence = readable("_WPCT_SEQ")
+        numbers = (
+            sorted(number for number in _native_numbers(native, sequence) if number is not None)
+            if sequence is not None
+            else []
+        )
+        if sequence is not None and numbers != [float(n) for n in range(1, expected + 1)]:
+            problems.append(
+                f"{name}: its _WPCT_SEQ is not a permutation of 1 to {expected}, so it does not "
+                "give the SAS record order"
+            )
+    return TableShape(typed, tuple(problems))
+
+
 # --- Admission of the reference evidence (AAP 0.5.6-0.5.8, 0.6.4 rows 1-5) -----------------------
 
 
@@ -4287,10 +5001,15 @@ class Admission:
 
     ``reasons`` lists every admission finding (rows 1-5) and warnings. ``evidence`` is ``None``
     when the folder could not be read far enough to decode its tables; comparisons run only when
-    :attr:`admitted` is true. ``release`` is the manifest's ``(sysvlong, sas_stat_release)`` once
+    :attr:`comparable` is true. ``release`` is the manifest's ``(sysvlong, sas_stat_release)`` once
     full admission corroborated both with the bound program log, otherwise ``None``.
     ``store_reason`` is the admission reason that kept the external store from being read, which
     the subject-level entries #1 and #2 carry; ``None`` when the store was read or not reached.
+    ``unestablished_aliasing`` pairs each stratum whose SAS aliasing is unestablished with the
+    row-5 reason, among ``reasons``, that names it and the missing evidence (AAP 0.6.1).
+    ``aliasing_evidence`` holds the admission reasons, among ``reasons``, that concern only
+    evidence the SAS aliasing alone reads (:data:`_ALIASING_ONLY_EVIDENCE`), as each reason's
+    site records it; the strata that evidence would establish are then unestablished.
     ``warnings`` holds each classified warning as the outputs may show it: a line of a log that
     failed the subject scan, or one that holds a secret or a subject value in any byte form, is
     replaced by a note saying so (:meth:`_Admitter._shown_warning`). Nothing read from a
@@ -4312,13 +5031,30 @@ class Admission:
     subject_evidence: SubjectEvidence | None
     capture_revision: str | None
     store_reason: str | None = None
+    unestablished_aliasing: tuple[tuple[str, Reason], ...] = ()
+    aliasing_evidence: tuple[Reason, ...] = ()
 
     @property
     def admitted(self) -> bool:
         return not (_rows_of(self.reasons) & _ADMISSION_ROWS)
 
+    @property
+    def comparable(self) -> bool:
+        """Whether the comparisons of rows 7-13 run on the admitted evidence (AAP 0.6.4).
 
-def _text_lines(text: str) -> list[str]:
+        True when the references were admitted, and also when each of their admission findings is
+        a reason of :attr:`unestablished_aliasing` or of :attr:`aliasing_evidence`: evidence the
+        SAS aliasing alone reads, unestablished or not admitted, leaves out just the affected
+        strata's ``ALIASED`` comparison, the one comparison that depends on it, while those
+        reasons keep the verdict BLOCKED (AAP 0.6.1). Any other admission finding stops every
+        comparison.
+        """
+        return self.evidence is not None and _admitted_apart_from_aliasing(
+            self.reasons, self.unestablished_aliasing, self.aliasing_evidence
+        )
+
+
+def text_lines(text: str) -> list[str]:
     """Lines as ``sas_reference`` numbers them: split on LF, CR and trailing blanks dropped."""
     lines = text.split("\n")
     if lines and lines[-1] == "":
@@ -4366,6 +5102,7 @@ class _Admitter:
         self.tables: dict[tuple[str, str], _SasTable] = {}
         self.hex_tables: dict[tuple[str, str], HexTable] = {}
         self.native_tables: dict[tuple[str, str], NativeTable] = {}
+        self.shapes: dict[tuple[str, str], TableShape] = {}
         self.texts: dict[tuple[str, str], str] = {}
         self.bridge: BridgeResult | None = None
         self.warnings: WarningClasses | None = None
@@ -4387,44 +5124,159 @@ class _Admitter:
         self.index_scan_failed = False
         self.release: tuple[str, str] | None = None
         self.store_reason: str | None = None
-        # The private copies are made on first use, outside the checkout and both stores as the
-        # caller gave them (AAP 0.8.3), so a folder refused before any native read needs none.
-        self.scratch_outside = (paths.repo_root, self.root, self.external)
-        self.copies: _PrivateCopies | None = None
+        # Each stratum whose aliasing is unestablished, with the reason _aliasing added for it.
+        self.unestablished_aliasing: list[tuple[str, Reason]] = []
+        # The evidence each admission reason concerns, recorded where the reason is made
+        # (_concern): by id, the reason itself and the (run, table, stratum) of each table, file or
+        # binding it is about, stratum "" for the whole table. A reason with none recorded concerns
+        # the admission as a whole.
+        self.concerns: dict[int, tuple[Reason, frozenset[tuple[str, str, str]]]] = {}
+        # Each reason about a committed manifest entry, with the entry's ordinal and listed path,
+        # which _name_listed labels once the index binds the path (_add_listed).
+        self.listed: list[tuple[Reason, int, str]] = []
+        # The (area, path) of every file that was present but refused: by the no-follow walk, its
+        # size, digest or row count, or its CSV format (_native_refused).
+        self.refused: set[tuple[str, str]] = set()
+        # The reason that counts the golden folder's unlisted files, and those files, which
+        # _name_unlisted names once every protected value is known.
+        self.unlisted: tuple[Reason, tuple[str, ...]] | None = None
+        # The native reader's tool failure, with the file's (area, path): held while the committed
+        # files are counted, before the index binds a path, then raised (_native).
+        self.reader_failure: tuple[str, str, Exception] | None = None
+        # Whether the index was read, so a reader failure is raised at once, and whether the store's
+        # subject values are known, so held_by covers them (_reader_failure_error).
+        self.index_read = False
+        self.subjects_known = False
 
-    def add(self, row: str, text: str) -> None:
-        self.reasons.append(_reason(row, text))
+    def add(self, row: str, text: str, *, concerns: Iterable[tuple[str, str, str]] = ()) -> None:
+        """Add the reason ``text`` of failure-table row ``row``; ``concerns`` holds the
+        ``(run, table, stratum)`` of each table, file or binding it is about (:meth:`_concern`)."""
+        self.reasons.append(row_reason(row, text))
+        self._concern(len(self.reasons) - 1, *concerns)
+
+    def _concern(self, start: int, *evidence: tuple[str, str, str]) -> None:
+        """Record that each admission reason added since position ``start`` of the reasons
+        concerns ``evidence``, beside what it is already recorded to concern: each item the
+        ``(run, table, stratum)`` of a table, file or binding, stratum ``""`` for the whole table.
+        """
+        for reason in self.reasons[start:]:
+            self._concern_reason(reason, evidence)
+
+    def _concern_reason(self, reason: Reason, evidence: Iterable[tuple[str, str, str]]) -> None:
+        """Record that the admission reason ``reason`` concerns ``evidence`` (:meth:`_concern`)."""
+        about = frozenset(evidence)
+        if reason.row not in _ADMISSION_ROWS or not about:
+            return
+        held = self.concerns.get(id(reason))
+        known = held[1] if held is not None else frozenset()
+        self.concerns[id(reason)] = (reason, known | about)
+
+    def _aliasing_evidence(self) -> tuple[Reason, ...]:
+        """The admission reasons that concern only evidence the SAS aliasing alone reads
+        (:data:`_ALIASING_ONLY_EVIDENCE`), as their sites recorded it (:meth:`_concern`).
+
+        Empty until :meth:`_aliasing` has decided every stratum, withholding the aliasing of each
+        stratum such evidence would establish: before then no such reason is apart from the
+        comparisons."""
+        decided = {*self.aliasing, *(label for label, _reason in self.unestablished_aliasing)}
+        if decided != set(_STRATUM_LABELS):
+            return ()
+        return tuple(
+            reason
+            for reason in self.reasons
+            if reason.row in _ADMISSION_ROWS
+            and (held := self.concerns.get(id(reason))) is not None
+            and held[0] is reason
+            and all((run, table) in _ALIASING_ONLY_EVIDENCE for run, table, _stratum in held[1])
+        )
+
+    def _withdrawn(self, label: str) -> list[str]:
+        """The tables of :data:`_ALIASING_ONLY_EVIDENCE` that an admission reason concerns, as a
+        whole or for the stratum ``label``: their evidence was not admitted there, so it
+        establishes no aliasing (AAP 0.6.1, 0.6.4)."""
+        concerned = {
+            table
+            for reason, evidence in self.concerns.values()
+            if reason.row in _ADMISSION_ROWS
+            for run, table, stratum in evidence
+            if (run, table) in _ALIASING_ONLY_EVIDENCE and stratum in ("", label)
+        }
+        return [table for table in _ALIASING_ONLY_TABLES if table in concerned]
 
     # --- reading ------------------------------------------------------------------------------
 
-    def _copy(self, area: str, relative: str, data: bytes) -> Path:
-        """A private copy of verified bytes for a reader that takes a path.
+    def _native(self, area: str, relative: str, data: bytes) -> NativeTable | None:
+        """The native file of verified ``data``, parsed once from a sealed memory file; ``None``
+        when the bytes do not parse (the reader's ``InputDataError``), which the caller reports
+        with the file's role.
+
+        A reader that fails otherwise, for example a pyreadstat that cannot be imported, is a tool
+        failure, never a fault of the file. ``relative`` is unvalidated manifest or index text, so
+        the failure names the file only by trusted text (:meth:`_reader_failure_error`), and the
+        index alone binds a path to a label. A failure met before the index is read, while the
+        committed files are counted, is therefore held: ``None`` is returned and no other native
+        file is read until :meth:`_admit` raises it, once the index is read.
 
         Raises:
-            OutputPathError: The temporary directory lies inside the checkout or a store.
-            OSError: The copy cannot be made. Either is qualify's own I/O failure, never a fault
-                of the file, so it is not a reason.
+            OSError: The memory file cannot be made, the platform having none included: qualify's
+                own I/O failure, never a fault of the file, so it is not a reason.
+            RuntimeError: The reader's tool failure, once the index is read; the failure is the
+                cause.
         """
-        if self.copies is None:
-            self.copies = _PrivateCopies(self.scratch_outside)
-        return self.copies.write(area, relative, data)
-
-    def _native(self, area: str, relative: str, data: bytes) -> NativeTable | None:
+        if self.reader_failure is not None:
+            return None
         cache = (area, relative)
         if cache not in self.natives:
-            copy = self._copy(area, relative, data)
-            try:
-                self.natives[cache] = _read_native(copy)
-            except Exception:  # noqa: BLE001 - any reader failure leaves the file unreadable
-                self.natives[cache] = None
+            with sealed_memory_file(data, "wpct-native.sas7bdat") as path:
+                try:
+                    self.natives[cache] = _read_native(path)
+                except InputDataError:
+                    self.natives[cache] = None
+                except Exception as exc:
+                    self.reader_failure = (area, relative, exc)
+                    if self.index_read:
+                        raise self._reader_failure_error(area, relative, exc) from exc
+                    return None
         return self.natives[cache]
+
+    def _reader_failure_error(self, area: str, relative: str, exc: Exception) -> RuntimeError:
+        """The native reader's failure ``exc`` on the file ``relative`` of ``area`` as the
+        ``RuntimeError`` to raise from it: qualify's tool failure, which its command boundary
+        turns into one stderr line and exit 2 (AAP 0.6.4).
+
+        The message names the file only by trusted text: by the label of the validated index row
+        that binds its path (:func:`_identity_label`); else, once the store's subject values are
+        known, by its path when that is a plain path (:data:`_SHOWN_PATH`) holding no protected
+        value (:meth:`ProtectedValues.held_by`); else as a committed or external native file. It
+        gives the failure's class and, unless it holds a protected value, its text.
+        """
+        committed = area == "golden"
+        store = "committed" if committed else "external"
+        bound = [
+            identity
+            for identity, row in self.index_rows.items()
+            if row.committed == committed and row.path == relative
+        ]
+        if len(bound) == 1:
+            name = f"the {store} native file ({_identity_label(bound[0])})"
+        elif (
+            self.subjects_known
+            and _SHOWN_PATH.fullmatch(relative) is not None
+            and not self.protected.held_by(relative)
+        ):
+            name = f"the {store} native file {relative}"
+        else:
+            name = "a committed native file" if committed else "an external native file"
+        text = str(exc)
+        shown = "" if not text or self.protected.held_by(text) else f": {text}"
+        return RuntimeError(f"{name} cannot be read: {type(exc).__name__}{shown}")
 
     def _rows(self, area: str, relative: str, file_format: str, data: bytes) -> int | None:
         if file_format == "sas7bdat":
             native = self._native(area, relative, data)
             return None if native is None else len(native.frame)
         try:
-            return len(_parse_csv(data)[1])
+            return len(parse_csv(data)[1])
         except ValueError:
             return None
 
@@ -4439,19 +5291,17 @@ class _Admitter:
     # --- the stages ------------------------------------------------------------------------------
 
     def run(self) -> Admission:
-        """Admit the folder and remove the private copies.
+        """Admit the folder.
 
         Raises:
-            OutputPathError: The temporary directory for the private copies lies inside the
-                checkout or a store.
-            OSError: A private copy cannot be made or the copies cannot be removed.
+            OSError: A sealed memory file cannot be made (:func:`sealed_memory_file`), the
+                platform having none included.
+            RuntimeError: A native reader failed otherwise than by refusing the bytes
+                (:meth:`_native`).
         """
-        try:
-            self._admit()
-            self._folder_scan()
-        finally:
-            if self.copies is not None:
-                self.copies.close()
+        self._admit()
+        self._folder_scan()
+        self._name_unlisted()
         return self._result()
 
     def _admit(self) -> None:
@@ -4463,7 +5313,14 @@ class _Admitter:
             self.add("5", f"the pinned cardinality cannot be read from the shipped log: {exc}")
             return
         self._committed_files()
-        if not self._index():
+        indexed = self._index()
+        # The index now names a native file by its binding: a reader failure held while the
+        # committed files were counted is raised, and a later one at once (_native).
+        self.index_read = True
+        if self.reader_failure is not None:
+            area, relative, exc = self.reader_failure
+            raise self._reader_failure_error(area, relative, exc) from exc
+        if not indexed:
             return
         self._evidence_file()
         self._external()
@@ -4473,6 +5330,7 @@ class _Admitter:
         # every admitted table as full admission does (AAP 0.6.4 validate_references).
         self._shapes()
         self._subject_values()
+        self.subjects_known = True
         self._subject_scan()
         if self.scope == "full":
             self._bindings()
@@ -4504,7 +5362,7 @@ class _Admitter:
         except (UnicodeDecodeError, ValueError, RecursionError):
             self.add("2", "manifest.json is not valid JSON")
             return False
-        problems = validate_manifest(manifest)
+        problems = validate_manifest(manifest, paths=self.paths)
         if problems:
             self.reasons.extend(problems)
             return False
@@ -4517,7 +5375,13 @@ class _Admitter:
         """Open, hash and count every committed ``files`` entry (row 3).
 
         A listed path is unvalidated manifest text, so a reason names the entry by its ordinal,
-        ``files[N]`` as :func:`validate_manifest` counts them, and never repeats the path.
+        ``files[N]`` as :func:`validate_manifest` counts them, and never repeats the path; once the
+        evidence index binds the path, :meth:`_name_listed` adds the binding's label.
+
+        Row 3 is a listed file that is missing or refused by the no-follow walk, a size or SHA-256
+        that differs, or a counted row count that differs from the listed one. A hash-correct CSV
+        or HEX16 file that the strict CSV parser refuses has no row count to differ: it is a CSV
+        ASCII or format failure, row 5 (AAP 0.4.4, 0.6.4), and is not admitted.
         """
         seen: dict[str, int] = {}
         for number, entry in enumerate(self.manifest["files"], start=1):
@@ -4535,24 +5399,113 @@ class _Admitter:
                 )
                 continue
             if path in seen:
-                self.add("3", f"{where} lists the same path as files[{seen[path]}]")
+                self._add_listed(
+                    "3", number, path, f"{where} lists the same path as files[{seen[path]}]"
+                )
                 continue
             seen[path] = number
             data, problem = self._read(self.root, path)
             if data is None:
-                self.add("3", f"the committed file {where} lists {problem}")
+                if problem != "is missing":
+                    self.refused.add(("golden", path))
+                self._add_listed("3", number, path, f"the committed file {where} lists {problem}")
                 continue
+            # The file was read: until it is admitted below, it stands refused.
+            self.refused.add(("golden", path))
             if len(data) != entry["bytes"] or _sha256(data) != entry["sha256"]:
-                self.add("3", f"{where}: its SHA-256 or size differs from the manifest")
+                self._add_listed(
+                    "3", number, path, f"{where}: its SHA-256 or size differs from the manifest"
+                )
                 continue
             rows = self._rows("golden", path, entry["format"], data)
+            if rows is None and entry["format"] != "sas7bdat":
+                for problem in check_csv_bytes(data) or ("does not parse as CSV",):
+                    self._add_listed(
+                        "5", number, path, f"{where}: the CSV format check fails: {problem}"
+                    )
+                continue
             if rows is None:
-                self.add("3", f"{where}: its rows cannot be counted as {entry['format']}")
+                self._add_listed(
+                    "3", number, path, f"{where}: its rows cannot be counted as {entry['format']}"
+                )
                 continue
             if rows != entry["rows"]:
-                self.add("3", f"{where}: its row count differs from the manifest")
+                self._add_listed(
+                    "3", number, path, f"{where}: its row count differs from the manifest"
+                )
                 continue
+            self.refused.discard(("golden", path))
             self.committed_bytes[path] = data
+
+    def _add_listed(self, row: str, number: int, path: str, text: str) -> None:
+        """Add the reason ``text`` about the committed manifest entry ``files[number]``, listed at
+        ``path``, for :meth:`_name_listed` to label."""
+        self.add(row, text)
+        self.listed.append((self.reasons[-1], number, path))
+
+    def _name_listed(self) -> None:
+        """Label each reason about a committed manifest entry with the known binding the evidence
+        index binds its path to: ``manifest files[8] (final glm_fitstatistics hex16)``.
+
+        The label is :func:`_identity_label` of a validated index row, this module's own
+        vocabulary, so no manifest or index text is shown. An entry whose path no bound index row
+        names, or several do, keeps its ordinal alone. A labelled reason concerns the binding's
+        table (:meth:`_concern`); any other stands for the admission as a whole.
+        """
+        bindings = {row.path: identity for identity, row in self.index_rows.items() if row.committed}
+        for reason, number, path in self.listed:
+            identity = bindings.get(path)
+            position = next((i for i, r in enumerate(self.reasons) if r is reason), None)
+            if identity is None or position is None:
+                continue
+            where = f"manifest files[{number}]"
+            text = reason.text.replace(where, f"{where} ({_identity_label(identity)})", 1)
+            labelled = dataclasses.replace(reason, text=text)
+            self.reasons[position] = labelled
+            held = self.concerns.pop(id(reason), None)
+            self._concern_reason(
+                labelled, {*(held[1] if held is not None else ()), _binding_evidence(identity)}
+            )
+
+    def _name_unlisted(self) -> None:
+        """Name the golden folder's unlisted files in the reason that counts them (row 5).
+
+        A name is the folder's own, unvalidated text, so a file is named only when its path is a
+        plain path (:data:`_SHOWN_PATH`) that holds no protected value of this run in any byte form
+        (:meth:`ProtectedValues.held_by`); any other file is counted under the nearest folder that
+        may be named, or at the top level. It runs once admission is over, so the subject values of
+        a store that was read are protected as well.
+        """
+        if self.unlisted is None:
+            return
+        reason, paths = self.unlisted
+        position = next((i for i, r in enumerate(self.reasons) if r is reason), None)
+        if position is None:
+            return
+
+        def shown(path: str) -> bool:
+            return _SHOWN_PATH.fullmatch(path) is not None and not self.protected.held_by(path)
+
+        named = [path for path in paths if shown(path)]
+        hidden: Counter[str] = Counter()
+        for path in paths:
+            if shown(path):
+                continue
+            folder = path.rpartition("/")[0]
+            while folder and not shown(folder):
+                folder = folder.rpartition("/")[0]
+            hidden[folder] += 1
+        parts = [
+            *named,
+            *(
+                count_phrase(
+                    count, "file whose name is not shown", "files whose names are not shown"
+                )
+                + (f" in {folder}/" if folder else " at the top level")
+                for folder, count in sorted(hidden.items())
+            ),
+        ]
+        self.reasons[position] = dataclasses.replace(reason, text=f"{reason.text}: {', '.join(parts)}")
 
     def _evidence_file(self) -> None:
         """Bind the recomputation evidence to the indexed ``final recomputation_evidence json``
@@ -4562,7 +5515,9 @@ class _Admitter:
         verified against that row; no manifest path opens a file. The manifest's ``evidence``
         entry must name the row's path and SHA-256, and an explicit ``--evidence`` file, read
         through the same no-follow walk, must hold the same bytes; either disagreement is row 3.
-        Without an ``evidence`` entry a present evidence file is ignored with a warning.
+        Without an ``evidence`` entry a present evidence file is ignored with a warning, and so is
+        an explicit ``--evidence`` file that cannot be read, whose warning says why: the file the
+        caller named never vanishes without notice. An absent default file is not reported.
         """
         entry = self.manifest.get("evidence")
         identity = ("final", "recomputation_evidence", "", "json", "")
@@ -4576,6 +5531,13 @@ class _Admitter:
             default = None
             if self.evidence_path is None and bound is None:
                 default = self._read(self.root, _DEFAULT_EVIDENCE_NAME)[0]
+            if self.evidence_path is not None and explicit is None:
+                self.reasons.append(
+                    _warning(
+                        f"the --evidence file {problem} and the manifest has no evidence entry, "
+                        "so --evidence is ignored"
+                    )
+                )
             if bound is not None or explicit is not None or default is not None:
                 self.reasons.append(
                     _warning(
@@ -4633,12 +5595,13 @@ class _Admitter:
             )
             return False
         self.index_path, entry = next(iter(candidates.items()))
-        if entry["format"] != "csv" or entry["keys"] != list(_INDEX_KEYS):
+        if entry["format"] != "csv" or entry["keys"] != list(INDEX_KEYS):
             self.add(
                 "5",
                 "the evidence index's manifest entry is not of format csv with the keys "
-                f"{' '.join(_INDEX_KEYS)}",
+                f"{' '.join(INDEX_KEYS)}",
             )
+        self._metadata_columns("the evidence index", entry, self.committed_bytes[self.index_path])
         rows = self._parse_index(self.committed_bytes[self.index_path])
         if rows is None:
             return False
@@ -4650,21 +5613,31 @@ class _Admitter:
             shown = [_identity_label(i) for i in duplicated if i in _BINDING_BY_IDENTITY]
             self.add(
                 "5",
-                _count(
+                count_phrase(
                     len(duplicated),
                     "evidence-index binding is duplicated",
                     "evidence-index bindings are duplicated",
                 )
                 + (f": {', '.join(shown)}" if shown else ""),
+                # An unknown row's binding is supplier text: the reason then concerns the index.
+                concerns=[_binding_evidence(i) for i in duplicated]
+                if len(shown) == len(duplicated)
+                else (),
             )
         unknown = [row for row in rows if row.identity not in _BINDING_BY_IDENTITY]
         if unknown:
-            rows_text = _count(len(unknown), "evidence-index row binds", "evidence-index rows bind")
+            rows_text = count_phrase(
+                len(unknown), "evidence-index row binds", "evidence-index rows bind"
+            )
             self.add("5", f"{rows_text} no known evidence role")
         for row in rows:
             binding = _BINDING_BY_IDENTITY.get(row.identity)
             if binding is not None and binding.committed != row.committed:
-                self.add("5", f"the {row.run} {row.role} {row.format} binding has the wrong store")
+                self.add(
+                    "5",
+                    f"the {row.run} {row.role} {row.format} binding has the wrong store",
+                    concerns=[_binding_evidence(row.identity)],
+                )
             if counts[row.identity] == 1 and binding is not None:
                 self.index_rows[row.identity] = row
         evidence_required = "evidence" in self.manifest
@@ -4683,12 +5656,16 @@ class _Admitter:
         ]
         if missing:
             names = ", ".join(_identity_label(binding.identity) for binding in missing)
-            files = _count(
+            files = count_phrase(
                 len(missing),
                 "required evidence file is not bound",
                 "required evidence files are not bound",
             )
-            self.add("5", f"{files}: {names}")
+            self.add(
+                "5",
+                f"{files}: {names}",
+                concerns=[_binding_evidence(binding.identity) for binding in missing],
+            )
         attempts: dict[str, set[str]] = {}
         for row in rows:
             attempts.setdefault(row.run, set()).add(row.attempt_id)
@@ -4699,11 +5676,12 @@ class _Admitter:
         if self.attempts.get("final") != self.manifest["run"]["attempt"]:
             self.add("5", "the final run's attempt in the index is not the manifest's run.attempt")
         self._committed_rows(rows)
+        self._name_listed()
         return True
 
     def _parse_index(self, data: bytes) -> list[_IndexRow] | None:
         try:
-            header, records = _parse_csv(data)
+            header, records = parse_csv(data)
         except ValueError as exc:
             self.add("5", f"the evidence index {exc}")
             return None
@@ -4721,7 +5699,9 @@ class _Admitter:
         if bad:
             self.add(
                 "5",
-                _count(bad, "evidence-index row is malformed", "evidence-index rows are malformed"),
+                count_phrase(
+                    bad, "evidence-index row is malformed", "evidence-index rows are malformed"
+                ),
             )
         return rows
 
@@ -4736,7 +5716,7 @@ class _Admitter:
         if shared:
             self.add(
                 "5",
-                f"{_count(len(shared), 'file is', 'files are')} named by "
+                f"{count_phrase(len(shared), 'file is', 'files are')} named by "
                 "evidence-index rows of more than one binding, so none of those rows is bound",
             )
             for row in rows:
@@ -4754,23 +5734,28 @@ class _Admitter:
                 # Counted by _index already; its role is unvalidated text, never named here.
                 continue
             label = f"the {row.run} {row.role} {row.format} file"
+            about = [_binding_evidence(row.identity)]
             data = self.committed_bytes.get(row.path)
             if data is None and row.path not in manifest_paths:
                 data, problem = self._read(self.root, row.path)
                 if data is None:
-                    self.add("5", f"{label} the index binds {problem}")
+                    if problem != "is missing":
+                        self.refused.add(("golden", row.path))
+                    self.add("5", f"{label} the index binds {problem}", concerns=about)
                     continue
             if data is None:
                 continue
             if not self._row_matches(row, data, "golden"):
                 continue
-            if row.format in _TABLE_FORMATS:
+            if row.format in TABLE_FORMATS:
                 entry = manifest_paths.get(row.path)
                 if entry is None or entry["sha256"] != row.sha256 or entry["format"] != row.format:
+                    self.refused.add(("golden", row.path))
                     self.add(
                         "5",
                         f"the index binds {label} to a path the manifest does not list with that "
                         "digest and format",
+                        concerns=about,
                     )
                     continue
                 declared = _manifest_keys(row.role)
@@ -4779,15 +5764,23 @@ class _Admitter:
                         "5",
                         f"{row.run} {row.table or row.role} {row.format}: the manifest's keys are "
                         f"not the key {' '.join(declared)}",
+                        concerns=about,
                     )
+                if row.role in CSV_FILE_KEYS:
+                    self._metadata_columns(_identity_label(row.identity), entry, data)
             if row.identity in self.index_rows:
                 self.bound[row.identity] = data
         unlisted_manifest = set(manifest_paths) - indexed - {self.index_path}
         if unlisted_manifest:
+            # Named by ordinal: a listed path is unvalidated manifest text.
+            ordinals: dict[str, int] = {}
+            for number, entry in enumerate(self.manifest["files"], start=1):
+                if entry["committed"] and entry["path"] in unlisted_manifest:
+                    ordinals.setdefault(entry["path"], number)
             self.add(
                 "5",
-                f"the manifest lists {_count(len(unlisted_manifest), 'file')} the index does not "
-                "bind",
+                f"the manifest lists {count_phrase(len(unlisted_manifest), 'file')} the index "
+                f"does not bind: {', '.join(f'files[{n}]' for n in sorted(ordinals.values()))}",
             )
         try:
             present = set(list_contained(self.root))
@@ -4796,12 +5789,13 @@ class _Admitter:
             return
         unlisted = present - indexed - {"manifest.json", self.index_path}
         if unlisted:
-            files = _count(
+            files = count_phrase(
                 len(unlisted),
                 "file in the golden folder is not listed",
                 "files in the golden folder are not listed",
             )
             self.add("5", f"{files} in the index")
+            self.unlisted = (self.reasons[-1], tuple(sorted(unlisted)))
         for table, name in zip(_LOADER_TABLES, LOADER_CSV_NAMES, strict=True):
             row = self.index_rows.get(("final", table, table, "csv", ""))
             if row is not None and row.path != name:
@@ -4810,20 +5804,53 @@ class _Admitter:
                 )
 
     def _row_matches(self, row: _IndexRow, data: bytes, area: str) -> bool:
+        """Whether the read ``data`` match ``row``'s size, digest and row count (row 5); a file
+        that does not is refused, and its reason names the binding, its stratum included."""
+        label = f"the {_identity_label(row.identity)} file"
+        about = [_binding_evidence(row.identity)]
         if len(data) != row.bytes or _sha256(data) != row.sha256:
-            self.add(
-                "5", f"the {row.run} {row.role} {row.format} file does not match its index row"
-            )
+            self.refused.add((area, row.path))
+            self.add("5", f"{label} does not match its index row", concerns=about)
             return False
-        if row.format in _TABLE_FORMATS:
+        if row.format in TABLE_FORMATS:
             rows = self._rows(area, row.path, row.format, data)
             if rows is None or rows != row.rows:
-                self.add(
-                    "5",
-                    f"the {row.run} {row.role} {row.format} file's rows differ from its index row",
-                )
+                self.refused.add((area, row.path))
+                if rows is not None:
+                    self.add("5", f"{label}'s rows differ from its index row", concerns=about)
+                elif row.format == "sas7bdat":
+                    self.add(
+                        "5",
+                        f"{label} cannot be read, so its rows cannot be counted",
+                        concerns=about,
+                    )
+                else:
+                    for problem in check_csv_bytes(data) or ("does not parse as CSV",):
+                        self.add(
+                            "5",
+                            f"{label}: the CSV format check fails: {problem}",
+                            concerns=about,
+                        )
                 return False
         return True
+
+    def _metadata_columns(self, label: str, entry: Mapping[str, Any], data: bytes) -> None:
+        """The manifest ``columns`` of a committed CSV that is no SAS table, the evidence index
+        included, must be those :func:`metadata_csv_columns` computes from the file's verified
+        bytes; any disagreement in a name, its order, a type or a length is a column-catalog
+        mismatch (row 5, AAP 0.5.8, 0.6.3). ``label`` names the file by its role."""
+        try:
+            described = metadata_csv_columns(data)
+        except ValueError:
+            # A file that does not parse as CSV has no header to describe; that failure is
+            # reported where the file is parsed.
+            return
+        if entry["columns"] != described:
+            self.add(
+                "5",
+                f"{label}: the manifest's columns are not the file's header, each column char "
+                "and as long as its longest value",
+            )
 
     def _external(self) -> None:
         if self.scope != "full":
@@ -4866,19 +5893,21 @@ class _Admitter:
                     self._raw_copy(row)
                 continue
             data, problem = self._read(self.external, row.path)
+            # The binding's label names its table and stratum, so each stratum's file has its own
+            # reason.
+            label = f"the external {_identity_label(row.identity)} file"
             if data is None:
-                self.add("5", f"the external {row.run} {row.role} {row.format} file {problem}")
+                if problem != "is missing":
+                    self.refused.add(("external", row.path))
+                self.add("5", f"{label} {problem}")
                 continue
             if not self._row_matches(row, data, "external"):
                 continue
-            if row.format in _TABLE_FORMATS:
+            if row.format in TABLE_FORMATS:
                 identity = (row.bytes, row.sha256, int(row.rows or 0))
                 if matched[identity] >= external_entries[identity]:
-                    self.add(
-                        "5",
-                        f"the external {row.run} {row.role} {row.format} file matches no "
-                        "remaining external manifest entry",
-                    )
+                    self.refused.add(("external", row.path))
+                    self.add("5", f"{label} matches no remaining external manifest entry")
                     continue
                 matched[identity] += 1
             self.bound[row.identity] = data
@@ -4886,7 +5915,8 @@ class _Admitter:
         if unmatched:
             self.add(
                 "5",
-                f"the manifest lists {_count(unmatched, 'external file')} the index does not bind",
+                f"the manifest lists {count_phrase(unmatched, 'external file')} the index does "
+                "not bind",
             )
 
     def _store_placement(self, external: Path) -> str | None:
@@ -4939,7 +5969,7 @@ class _Admitter:
         if data is None:
             return
         try:
-            header, records = _parse_csv(data)
+            header, records = parse_csv(data)
         except ValueError as exc:
             self.add("5", f"external_columns.csv {exc}")
             return
@@ -4955,7 +5985,7 @@ class _Admitter:
         for record in records:
             value = dict(zip(header, record, strict=True))
             key = (value["role"], value["run"], value["table"], value["stratum"])
-            column = _catalog_column(value)
+            column = catalog_column(value)
             if key not in external:
                 stray += 1
             elif column is None:
@@ -4963,11 +5993,12 @@ class _Admitter:
             else:
                 self.catalog.setdefault(key, []).append(column)
         if bad:
-            self.add("5", f"external_columns.csv has {_count(bad, 'malformed row')}")
+            self.add("5", f"external_columns.csv has {count_phrase(bad, 'malformed row')}")
         if stray:
             self.add(
                 "5",
-                f"external_columns.csv has {_count(stray, 'row')} on no external native table",
+                f"external_columns.csv has {count_phrase(stray, 'row')} on no external native "
+                "table",
             )
         for key, binding in external.items():
             label = f"{binding.run} {binding.table}"
@@ -4981,7 +6012,7 @@ class _Admitter:
                 self.add(
                     "5",
                     f"external_columns.csv lists a column of the {label} more than once: "
-                    f"{', '.join(repeated)}",
+                    f"{_declared_names(repeated, spec)}",
                 )
             described = {column.name.upper(): column.type for column in columns}
             wanted = {column.name.upper(): column.type for column in spec.columns}
@@ -4994,7 +6025,7 @@ class _Admitter:
                 self.add(
                     "5",
                     f"external_columns.csv does not describe exactly the columns and types of the "
-                    f"{label}: {', '.join(differing)}",
+                    f"{label}: {_declared_names(differing, spec)}",
                 )
 
     def _table_files(self) -> list[tuple[str, str, str, str]]:
@@ -5023,8 +6054,11 @@ class _Admitter:
             for problem in problems:
                 self.add("5", problem)
         for run, role, table, stratum in self._table_files():
+            # Every reason this table's files and their pairing give concerns the table.
+            start, about = len(self.reasons), (run, table, "")
             hex_table = self._hex(run, role, table, stratum)
             self._csv_check(run, role, table, stratum)
+            self._concern(start, about)
             if hex_table is None:
                 continue
             self.hex_tables[(run, table)] = hex_table
@@ -5034,6 +6068,21 @@ class _Admitter:
             if native is not None:
                 self.native_tables[(run, table)] = native
             spec = REFERENCE_TABLES["glm_input" if role == "glm_input" else role]
+            if native is not None:
+                # The one Shapes rule before the pair is read (AAP 0.5.6): a native file that does
+                # not store each declared column once with its declared type is neither paired nor
+                # admitted, so no check reads a column by a type it does not have. Its shape
+                # problems, naming the table and the declared column, stand for it; each check
+                # that depends on the table gives its reason that the table was not admitted.
+                shape = table_shape(
+                    table, spec, native, self.cardinality, hex_table=hex_table, stratum=stratum
+                )
+                if not shape.typed:
+                    for problem in shape.problems:
+                        self.add("4", problem)
+                    self._concern(start, about)
+                    continue
+                self.shapes[(run, table)] = shape
             decoder = self.decoder
             if decoder is None and native is not None:
                 # Without the verified decoder no missing cell can be decoded: the pair is
@@ -5043,7 +6092,17 @@ class _Admitter:
                 decoder, problems = _pair_decoder(label, spec, hex_table, native)
                 for problem in problems:
                     self.add("5", problem)
-            built = _build_sas_table(table, spec, stratum, hex_table, native, decoder, self.reasons)
+            built = _build_sas_table(
+                table,
+                spec,
+                stratum,
+                hex_table,
+                native,
+                decoder,
+                self.reasons,
+                native_refused=native is None and self._native_refused(run, role, table, stratum),
+            )
+            self._concern(start, about)
             if built is not None:
                 self.tables[(run, table)] = built
         if self.decoder is None:
@@ -5064,7 +6123,9 @@ class _Admitter:
         parsed = None
         if data is not None:
             spec = REFERENCE_TABLES["glm_input" if role == "glm_input" else role]
-            parsed, problems = parse_hex16_file(data, spec.key)
+            parsed, problems = parse_hex16_file(
+                data, spec.key, declared_columns=[column.name for column in spec.columns]
+            )
             for problem in problems:
                 self.add("5", f"{run} {table}: {problem}")
             if parsed is not None:
@@ -5096,7 +6157,7 @@ class _Admitter:
         for problem in problems:
             self.add("5", f"{run} {table} CSV: {problem}")
         try:
-            header = _parse_csv(data)[0]
+            header = parse_csv(data)[0]
         except ValueError:
             return
         self._declared_columns(identity, header, native)
@@ -5109,6 +6170,19 @@ class _Admitter:
         if data is None or row is None:
             return None
         return self._native("golden" if row.committed else "external", row.path, data)
+
+    def _native_refused(self, run: str, role: str, table: str, stratum: str) -> bool:
+        """Whether a table's native file was present and refused: bound but unreadable
+        (:meth:`_native_of`), or rejected by the no-follow walk, its size, digest or row count
+        before it could be bound. A file never bound because it is missing, or because no single
+        index row binds it, is unavailable instead."""
+        identity = (run, role, table, "sas7bdat", stratum)
+        row = self.index_rows.get(identity)
+        if row is None:
+            return False
+        if identity in self.bound:
+            return True
+        return ("golden" if row.committed else "external", row.path) in self.refused
 
     def _declared_columns(
         self,
@@ -5212,10 +6286,11 @@ class _Admitter:
         if differing:
             self.add(
                 "5",
-                f"inputs.macros differs from the repository for {_count(len(differing), 'macro')}",
+                "inputs.macros differs from the repository for "
+                f"{count_phrase(len(differing), 'macro')}",
             )
         tested = manifest["run"]["git_sha_tested"]
-        shown = _blob_run(tested, _LAUNCHER_RELATIVE, repo)
+        shown = revision_blob(tested, _LAUNCHER_RELATIVE, repo)
         launcher = shown.stdout if shown is not None and shown.ok else None
         # Once git gives no answer (not on PATH, not startable, timed out) nothing is known of
         # run.git_sha_tested: one reason names that cause rather than reasons blaming the manifest,
@@ -5233,7 +6308,7 @@ class _Admitter:
                 self.add(
                     "5", "inputs.launcher_sha256 is not the launcher's blob at run.git_sha_tested"
                 )
-            ancestry = _ancestry_run(tested, "HEAD", repo)
+            ancestry = revision_ancestry(tested, "HEAD", repo)
             if ancestry is None or ancestry.exit_status == 1:
                 self.add("5", "run.git_sha_tested is not an ancestor of HEAD")
             elif not ancestry.ok:
@@ -5248,7 +6323,7 @@ class _Admitter:
         raw_settings = self.bound.get(("raw", "launcher_settings_diff", "", "text", ""))
         if launcher is not None and uploaded is not None and raw_settings is not None:
             numfmt = manifest["sas"]["options"]["wpct_numfmt"]
-            for problem in _settings_problems(
+            for problem in settings_copy_problems(
                 launcher, uploaded, raw_settings, numfmt, attempt=manifest["run"]["attempt"]
             ):
                 self.add("5", problem)
@@ -5392,7 +6467,8 @@ class _Admitter:
             if lines:
                 self.add(
                     "4",
-                    f"the {name} log holds {_count(len(lines), 'launcher row-count warning')}",
+                    f"the {name} log holds "
+                    f"{count_phrase(len(lines), 'launcher row-count warning')}",
                 )
         for problem in check_staged_diff(self._text("final", "staged_diff") or "", "instrumented"):
             self.add("4", f"final staged copy: {problem}")
@@ -5416,7 +6492,9 @@ class _Admitter:
             (kind, log, self._shown_warning(log, text)) for kind, log, text in lines
         )
         if self.warnings.rejecting:
-            rejecting = _count(len(self.warnings.rejecting), "warning rejects", "warnings reject")
+            rejecting = count_phrase(
+                len(self.warnings.rejecting), "warning rejects", "warnings reject"
+            )
             self.add("4", f"{rejecting} the capture")
         for text in self.shown_warnings.unexpected:
             self.reasons.append(_warning(f"unexpected capture warning: {text}"))
@@ -5511,7 +6589,7 @@ class _Admitter:
                 self.add(
                     "4",
                     f"baseline: the {name} log holds "
-                    f"{_count(len(lines), 'launcher row-count warning')}",
+                    f"{count_phrase(len(lines), 'launcher row-count warning')}",
                 )
         control_program = self._text("control", "control_program_log")
         control_listing = self._text("control", "control_listing")
@@ -5548,43 +6626,22 @@ class _Admitter:
             self.add("4", f"baseline agreement: {problem}")
 
     def _shapes(self) -> None:
-        """Each table's columns, types, rows and rows per stratum, and each baseline HEX16 file's
-        rows, against the pinned cardinality (AAP 0.5.6 Shapes, Row counts), in both scopes."""
-        for (run, name), table in self.tables.items():
-            native = self.native_tables.get((run, name))
-            if native is None:
-                continue
-            spec = table.spec
-            fixed = {column.name.upper(): column.type for column in spec.columns}
-            present = {column.name.upper(): column.type for column in native.columns}
-            if spec.extra_numeric:
-                extra = {key: kind for key, kind in present.items() if key not in fixed}
-                shape_ok = (
-                    set(fixed) <= set(present)
-                    and all(kind == "num" for kind in extra.values())
-                    and len(extra) == spec.rows_per_stratum
-                )
-            else:
-                shape_ok = set(present) == set(fixed)
-            if not shape_ok or any(present.get(key, kind) != kind for key, kind in fixed.items()):
-                self.add("4", f"{name}: its columns or types differ from the reference table shape")
-            if spec.extra_numeric:
+        """Each admitted table's declared shape and cardinality (:func:`table_shape`), each XPX
+        and InvXPX table's binding to its run's ParameterEstimates, and each baseline HEX16 file's
+        rows, against the pinned cardinality (AAP 0.5.6 Shapes, Row counts), in both scopes.
+
+        :meth:`_tables` applied :func:`table_shape` to each native file before pairing it and
+        admitted none whose declared columns are not each stored once with their declared types,
+        so every admitted table here is typed; this reports the shape problems of each one.
+        """
+        for identity in self.tables:
+            shape = self.shapes.get(identity)
+            if shape is not None:
+                for problem in shape.problems:
+                    self.add("4", problem, concerns=[(*identity, "")])
+        for (run, _name), table in self.tables.items():
+            if table.spec.extra_numeric:
                 self._matrix_shape(run, table)
-            hex_rows = self.hex_tables[(run, name)].rows
-            expected = spec.expected_rows(self.cardinality, table.stratum or None)
-            if table.rows != expected or hex_rows != expected or len(native.frame) != expected:
-                self.add("4", f"{name}: native and HEX16 rows differ from the {expected} expected")
-                continue
-            if spec.stratum_columns or name == "css_anadata":
-                counts = Counter(_row_stratum(table, row) for row in range(table.rows))
-                expected_strata = {
-                    label: spec.rows_in_stratum(self.cardinality, label)
-                    for label in _STRATUM_LABELS
-                }
-                if dict(counts) != expected_strata:
-                    self.add("4", f"{name}: its rows per stratum differ from the pinned strata")
-            elif spec.name == "glm_input":
-                self._glm_input_shape(name, table, expected)
         for (run, name), hex_table in self.hex_tables.items():
             if run != "baseline":
                 continue
@@ -5599,26 +6656,6 @@ class _Admitter:
             self.add("5", "empty comparison: no captured table was admitted")
         elif not any(table is not None and table.rows for table in compared):
             self.add("5", "empty comparison: the compared SAS tables hold no rows")
-
-    def _glm_input_shape(self, name: str, table: _SasTable, expected: int) -> None:
-        """One ``glm_input`` file holds only its bound stratum's rows, its key-derived count being
-        that stratum's pinned count, and ``_WPCT_SEQ``, which keeps the SAS record order, numbers
-        them 1 to that count, each once (AAP 0.5.4)."""
-        outside = sum(1 for row in range(table.rows) if _row_stratum(table, row) != table.stratum)
-        if outside:
-            self.add(
-                "4",
-                f"{name}: rows lie outside its bound stratum {table.stratum} ({outside} of "
-                f"{table.rows})",
-            )
-        sequence = table.num.get("_WPCT_SEQ", ())
-        numbers = sorted(_bits_float(pattern) for pattern in sequence if not _non_finite(pattern))
-        if len(sequence) != expected or numbers != [float(n) for n in range(1, expected + 1)]:
-            self.add(
-                "4",
-                f"{name}: its _WPCT_SEQ is not a permutation of 1 to {expected}, so it does not "
-                "give the SAS record order",
-            )
 
     def _matrix_shape(self, run: str, matrix: _SasTable) -> None:
         """Bind each stratum's XPX or InvXPX rows and columns, by label, to the same run's
@@ -5636,12 +6673,15 @@ class _Admitter:
                     "label that is blank, unsplittable or repeated"
                 )
                 self.add(
-                    "5", f"{matrix.name} ({label}): its rows and columns cannot be bound: {cause}"
+                    "5",
+                    f"{matrix.name} ({label}): its rows and columns cannot be bound: {cause}",
+                    concerns=[(run, matrix.name, label), (run, "parameter_estimates", "")],
                 )
                 continue
             problem = _bind_matrix(matrix, label, parameters, dependent)[1]
             if problem:
-                self.add("4", problem)
+                # One stratum's binding: the other stratum's rows of the matrix stand.
+                self.add("4", problem, concerns=[(run, matrix.name, label)])
 
     def _glm_input_consistency(self) -> None:
         nobs = self.tables.get(("final", "glm_nobs"))
@@ -5689,9 +6729,7 @@ class _Admitter:
         listing = self.texts.get(("final", "program_listing"))
         if program is None or listing is None:
             return
-        self.bridge, problems = compute_bridge(
-            program, listing, paths=self.paths, scratch_outside=self.scratch_outside
-        )
+        self.bridge, problems = compute_bridge(program, listing, paths=self.paths)
         for problem in problems:
             self.add("5", f"historical bridge: {problem}")
         if self.bridge is not None and self.bridge.as_manifest() != self.manifest["bridge"]:
@@ -5702,6 +6740,14 @@ class _Admitter:
             )
 
     def _aliasing(self) -> None:
+        """Establish each stratum's SAS aliasing from the replica fit and InvXPX (AAP 0.6.1), or
+        add the row-5 reason naming the stratum and the missing evidence.
+
+        Evidence that an admission reason concerns, for the whole table or for the stratum
+        (:meth:`_withdrawn`), was not admitted, so it establishes nothing even where its tables
+        were built: the stratum's aliasing is then unestablished and its ``ALIASED`` comparison
+        is not made (AAP 0.6.4).
+        """
         if self.decoder is None:
             # The HEX16 bits aliasing reads are not established without the verified decoder
             # (AAP 0.5.7); _tables states that it is not evaluated.
@@ -5725,8 +6771,14 @@ class _Admitter:
                 established, problem = _established_aliasing(
                     label, estimates, replica, inverse, dependent
                 )
+            withdrawn = self._withdrawn(label)
+            if established is not None and withdrawn:
+                established, problem = None, (
+                    f"missing evidence: {', '.join(withdrawn)}, not admitted"
+                )
             if established is None:
                 self.add("5", f"aliasing unestablished for {label}: {problem}")
+                self.unestablished_aliasing.append((label, self.reasons[-1]))
             else:
                 self.aliasing[label] = established
 
@@ -5795,13 +6847,20 @@ class _Admitter:
     # --- the result ---------------------------------------------------------------------------
 
     def _subject_values(self) -> None:
+        """The subject values no output may show: every ``STUDYID`` and ``USUBJID`` value of each
+        ``css_anadata`` and ``glm_input`` native file read, a withdrawn table's included, taken
+        only from a column the file stores as character, so no column is read by a type it does
+        not have."""
         values: set[str] = set()
-        for (run, name), table in self.tables.items():
+        for (_run, name), native in self.native_tables.items():
             if name != "css_anadata" and not name.startswith("glm_input_"):
                 continue
-            for column in ("STUDYID", "USUBJID"):
-                if table.has(column):
-                    values.update(value for value in table.texts(column) if value)
+            for column in native.columns:
+                if column.name.upper() not in ("STUDYID", "USUBJID") or column.type != "char":
+                    continue
+                found = _find_column(native.frame.columns, column.name)
+                if found is not None:
+                    values.update(text for text in map(_trim, native.frame[found].tolist()) if text)
         self.subject_values = frozenset(values)
         self.protected = ProtectedValues.of(_secret_values(), self.subject_values)
 
@@ -5856,7 +6915,7 @@ class _Admitter:
         for a file that does not parse, which its own check reports."""
         if row.format in ("csv", "hex16"):
             try:
-                return {name.upper() for name in _parse_csv(data)[0]}
+                return {name.upper() for name in parse_csv(data)[0]}
             except ValueError:
                 return set()
         if row.format == "sas7bdat":
@@ -5944,6 +7003,8 @@ class _Admitter:
             subject_evidence=subject,
             capture_revision=manifest["run"]["git_sha_tested"] if shown_manifest else None,
             store_reason=self.store_reason,
+            unestablished_aliasing=tuple(self.unestablished_aliasing),
+            aliasing_evidence=self._aliasing_evidence(),
         )
 
 
@@ -5970,7 +7031,7 @@ def _index_row(value: Mapping[str, str]) -> _IndexRow:
             raise ValueError("a committed path must be a contained relative path") from None
     elif not path or "/" in path or path in (".", ".."):
         raise ValueError("an external path must be a bare file name")
-    if value["format"] in _TABLE_FORMATS and not value["rows"]:
+    if value["format"] in TABLE_FORMATS and not value["rows"]:
         raise ValueError("a table row needs its row count")
     return _IndexRow(
         role=value["role"],
@@ -5993,7 +7054,7 @@ def _is_evidence_index(data: bytes | None) -> bool:
     if data is None:
         return False
     try:
-        header = _parse_csv(data)[0]
+        header = parse_csv(data)[0]
     except ValueError:
         return False
     return tuple(header) == EVIDENCE_INDEX_COLUMNS
@@ -6007,6 +7068,21 @@ def _identity_label(identity: tuple[str, str, str, str, str]) -> str:
     return " ".join(part for part in parts if part)
 
 
+def _binding_evidence(identity: tuple[str, str, str, str, str]) -> tuple[str, str, str]:
+    """The ``(run, table, stratum)`` a reason about the binding ``identity`` concerns
+    (:meth:`_Admitter._concern`): the whole of its table, or of its role's artefact when it binds
+    no table."""
+    run, role, table, _format, _stratum = identity
+    return (run, table or role, "")
+
+
+#: A path below the golden folder that an admission reason may show: components of ASCII letters,
+#: digits, ``.``, ``_`` and ``-``, none leading with ``.`` or ``-``, 128 characters in all at most.
+_SHOWN_PATH = re.compile(
+    r"(?=.{1,128}\Z)[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)*"
+)
+
+
 #: A SAS column name (``VALIDVARNAME=V7``) and a storage width as ``external_columns.csv`` writes
 #: them; SAS stores a numeric in 3 to 8 bytes and a character value in 1 to 32,767.
 _SAS_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,31}")
@@ -6016,13 +7092,19 @@ _STORAGE_WIDTHS: Mapping[str, range] = MappingProxyType(
 )
 
 
-def _catalog_column(value: Mapping[str, str]) -> NativeColumn | None:
+def is_sas_name(text: str) -> bool:
+    """Whether ``text`` is a SAS name under ``VALIDVARNAME=V7``: a letter or underscore followed by
+    at most 31 letters, digits or underscores, as a column or member name of a catalog row."""
+    return _SAS_NAME.fullmatch(text) is not None
+
+
+def catalog_column(value: Mapping[str, str]) -> NativeColumn | None:
     """The column one ``external_columns.csv`` row describes, or ``None`` when its name is no SAS
     name, or its type or storage width is one SAS does not store."""
     kind, length = value["type"], value["length"]
     if (
         kind not in _STORAGE_WIDTHS
-        or not _SAS_NAME.fullmatch(value["column"])
+        or not is_sas_name(value["column"])
         or not _CATALOG_LENGTH.fullmatch(length)
         or int(length) not in _STORAGE_WIDTHS[kind]
     ):
@@ -6031,8 +7113,9 @@ def _catalog_column(value: Mapping[str, str]) -> NativeColumn | None:
 
 
 def _row_stratum(table: _SasTable, row: int) -> str:
-    """The stratum label of one row of a table carrying ``PARAMCD`` and ``ATPTN``."""
-    if not table.has("PARAMCD") or not table.has("ATPTN"):
+    """The stratum label of one row of a table carrying ``PARAMCD`` and ``ATPTN``; ``""`` unless
+    the table holds ``PARAMCD`` as text and ``ATPTN`` as patterns, their declared types."""
+    if "PARAMCD" not in table.char or "ATPTN" not in table.num:
         return ""
     pattern = table.patterns("ATPTN")[row]
     if _non_finite(pattern):
@@ -6189,7 +7272,7 @@ _PAGE_NUMBER_LINE = re.compile(r"^\f?.*\S +\d+ *$")
 _PAGE_DATE_LINE = re.compile(rf"^(?:.*\S +| *){_DATE_TIME} *$")
 
 
-def _syscc_value(text: str) -> int | None:
+def syscc_value(text: str) -> int | None:
     """The SYSCC a completion record prints, as SAS prints an integer; ``None`` for any other
     text, so a value no check reads as 0 is never recorded as 0."""
     return int(text) if re.fullmatch(r"0|[1-9][0-9]{0,17}", text) else None
@@ -6206,7 +7289,7 @@ def completion_record(session_log: str) -> CompletionRecord:
     The SYSCC is the last failure record's whenever one stands, so a success record beside it is
     never taken; else the success record's when it is the only status record; else ``None``.
     """
-    lines = _text_lines(session_log)
+    lines = text_lines(session_log)
     successes = [match for match in map(_CAPTURE_SUCCESS.match, lines) if match]
     failed = [match for match in map(_CAPTURE_FAILURE.match, lines) if match]
     failures = len(failed)
@@ -6222,9 +7305,9 @@ def completion_record(session_log: str) -> CompletionRecord:
     elif any(match[1] != "0" for match in successes):
         problems.append("the launcher's completion record does not read SYSCC=0")
     if failed:
-        syscc = _syscc_value(failed[-1][1])
+        syscc = syscc_value(failed[-1][1])
     elif len(successes) == 1:
-        syscc = _syscc_value(successes[0][1])
+        syscc = syscc_value(successes[0][1])
     else:
         syscc = None
     return CompletionRecord(syscc, tuple(problems))
@@ -6245,7 +7328,7 @@ def control_completion(session_log: str) -> CompletionRecord:
     it is a ``Control finished`` record; a halted control prints none, so it is ``None`` whenever a
     ``Control halted`` record stands, and when the log ends with no ``Control finished`` record.
     """
-    lines = _text_lines(session_log)
+    lines = text_lines(session_log)
     oda_records = [
         line for line in lines if line.startswith(("NOTE: (WPCT ODA)", "ERROR: (WPCT ODA)"))
     ]
@@ -6258,7 +7341,7 @@ def control_completion(session_log: str) -> CompletionRecord:
     if halted:
         problems.append("the control session log holds a 'Control halted' record")
     finished = _CONTROL_SUCCESS.match(oda_records[-1]) if oda_records else None
-    syscc = None if halted or finished is None else _syscc_value(finished[1])
+    syscc = None if halted or finished is None else syscc_value(finished[1])
     return CompletionRecord(syscc, tuple(problems))
 
 
@@ -6269,7 +7352,7 @@ def error_lines(text: str) -> tuple[int, ...]:
     any other, and are reported as the unmet condition.
     """
     return tuple(
-        number for number, line in enumerate(_text_lines(text), 1) if line.startswith("ERROR")
+        number for number, line in enumerate(text_lines(text), 1) if line.startswith("ERROR")
     )
 
 
@@ -6292,7 +7375,7 @@ def _error_line_problems(logs: Iterable[tuple[str, str | None]]) -> tuple[str, .
 def row_count_warnings(text: str) -> tuple[int, ...]:
     """The 1-based lines of the launcher's row-count warnings [WPCT-F.07.02_capture.sas:288,370]."""
     return tuple(
-        number for number, line in enumerate(_text_lines(text), 1) if _ROW_COUNT_WARNING.match(line)
+        number for number, line in enumerate(text_lines(text), 1) if _ROW_COUNT_WARNING.match(line)
     )
 
 
@@ -6333,7 +7416,7 @@ def environment_records(text: str) -> dict[str, tuple[str, ...]]:
     (:func:`sas_environment`), and admission requires every value to equal the manifest's.
     """
     found: dict[str, list[str]] = {key: [] for key in _ENVIRONMENT_FIELDS}
-    lines = _text_lines(text)
+    lines = text_lines(text)
     for number, line in enumerate(lines):
         for pattern in (_ENV_RELEASE, _ENV_OPTIONS, _ENV_SETTINGS):
             match = pattern.match(line)
@@ -6375,6 +7458,18 @@ _BOUND_ENVIRONMENT: Mapping[str, tuple[tuple[str, str], ...]] = MappingProxyType
 )
 
 
+def bound_environment_fields(bound: str) -> tuple[str, ...]:
+    """The :func:`sas_environment` fields a bound ``"control"`` or ``"baseline"`` run shares with
+    the run it is bound to, in record order (AAP 0.5.5): ``sysvlong``, ``sysencoding``,
+    ``encoding`` and ``locale``, and for a baseline also ``wpct_numfmt``. They are the fields
+    :func:`environment_agreement` compares for ``bound``.
+
+    Raises:
+        KeyError: ``bound`` is neither ``"control"`` nor ``"baseline"``.
+    """
+    return tuple(name for name, _record in _BOUND_ENVIRONMENT[bound])
+
+
 def environment_agreement(
     program_log: str, bound_log: str, *, run: str, bound: str
 ) -> tuple[str, ...]:
@@ -6410,7 +7505,7 @@ def environment_agreement(
 
 def host_records(text: str) -> tuple[str, ...]:
     """Every ``SYSHOSTNAME=`` value the driver's ``NOTE: (WPCT ODA)`` records state, in order."""
-    return tuple(match["host"] for line in _text_lines(text) if (match := _HOST_RECORD.match(line)))
+    return tuple(match["host"] for line in text_lines(text) if (match := _HOST_RECORD.match(line)))
 
 
 def _region_bounds(
@@ -6820,8 +7915,8 @@ def control_agreement(
     element, each run's attempt folder masked with the same token; a reduced intersection is never
     compared.
     """
-    capture_lines = _text_lines(capture_log)
-    control_lines = _text_lines(control_log)
+    capture_lines = text_lines(capture_log)
+    control_lines = text_lines(control_log)
     capture_region, capture_problem = _region_bounds(capture_lines, False)
     control_region, control_problem = _region_bounds(control_lines, True)
     if capture_region is None or control_region is None:
@@ -6840,17 +7935,20 @@ def control_agreement(
         records, unattributable = _attributed_records(lines, region)
         if unattributable:
             problems.append(
-                f"the {name} program log holds {_count(len(unattributable), 'program record')} "
-                f"that cannot be attributed to a step, the first at line {unattributable[0] + 1}"
+                f"the {name} program log holds "
+                f"{count_phrase(len(unattributable), 'program record')} that cannot be attributed "
+                f"to a step, the first at line {unattributable[0] + 1}"
             )
         sequences.append(tuple(_mask_attempts(text, attempts) for _, text in records))
     capture, control = sequences
     if len(capture) != len(control):
-        records_text = _count(len(capture), "program record")
+        records_text = count_phrase(len(capture), "program record")
         return (*problems, f"the capture has {records_text} and the control {len(control)}")
     differing = [position for position, (a, b) in enumerate(zip(capture, control), 1) if a != b]
     if differing:
-        records_text = _count(len(differing), "program record differs", "program records differ")
+        records_text = count_phrase(
+            len(differing), "program record differs", "program records differ"
+        )
         problems.append(
             f"{records_text} from the control's, the first at record {differing[0]}"
         )
@@ -6913,14 +8011,26 @@ def listing_agreement(capture_listing: str, control_listing: str) -> tuple[str, 
 
 
 def control_accepted(
-    session_log: str, program_log: str, listing: str, *, paths: RepoPaths | None = None
+    session_log: str,
+    program_log: str,
+    listing: str,
+    *,
+    paths: RepoPaths | None = None,
 ) -> tuple[str, ...]:
     """Check one control run (AAP 0.5.6 Control acceptance).
 
     The session log's last ``(WPCT ODA)`` record is ``Control finished with SYSCC=0.`` and no
     ``Control halted`` record stands anywhere; neither log has a line beginning ``ERROR``; the
-    listing holds both ParameterEstimates tables; the bridge scanner finds all 15 checkpoints in the
-    program log.
+    listing holds both ParameterEstimates tables, each structurally valid with its expected
+    parameter rows (:func:`_listing_tables`, the bridge's own rule); the bridge scanner finds all
+    15 checkpoints in the program log.
+
+    The listing is parsed from a sealed memory file, so its verified bytes never stand in a named
+    file; where the platform has none, the check is refused (:func:`sealed_memory_file`).
+
+    Raises:
+        OSError: The memory file cannot be made, the platform having none included.
+        InputDataError: The memory file cannot be read back.
     """
     problems = list(control_completion(session_log).problems)
     problems.extend(
@@ -6928,9 +8038,8 @@ def control_accepted(
             (("control session", session_log), ("control program", program_log))
         )
     )
-    if len(scan_glm_tables(_text_lines(listing))) != len(sas_reference.GLM_TABLE_MAP[PROGRAM]):
-        problems.append("the control listing does not hold both ParameterEstimates tables")
-    lines = _text_lines(program_log)
+    problems.extend(_listing_tables(listing, "control listing")[1])
+    lines = text_lines(program_log)
     region, region_problem = _region_bounds(lines, True)
     if region_problem is not None:
         problems.append(f"the control program log: {region_problem}")
@@ -6974,8 +8083,8 @@ def baseline_agreement(
         theirs_index = {key: row for row, key in enumerate(theirs.keys)}
         if set(mine_index) != set(theirs_index):
             problems.append(
-                f"{name}: {_count(len(set(mine_index) - set(theirs_index)), 'key')} only in the "
-                f"capture, {len(set(theirs_index) - set(mine_index))} only in the baseline"
+                f"{name}: {count_phrase(len(set(mine_index) - set(theirs_index)), 'key')} only in "
+                f"the capture, {len(set(theirs_index) - set(mine_index))} only in the baseline"
             )
             continue
         differing = 0
@@ -6985,7 +8094,7 @@ def baseline_agreement(
                 1 for key, row in mine_index.items() if patterns[row] != other[theirs_index[key]]
             )
         if differing:
-            cells = _count(differing, "cell differs", "cells differ")
+            cells = count_phrase(differing, "cell differs", "cells differ")
             problems.append(f"{name}: {cells} from the baseline's bits")
     return tuple(problems)
 
@@ -7044,11 +8153,11 @@ def _warning_lines(
     in (``session``, ``program`` or ``hex16``) and its text with attempt folders masked."""
     attempts = _run_attempts(capture_attempt, control_attempt)
     lines: list[tuple[str, str, str]] = []
-    program_lines = _text_lines(program_log)
+    program_lines = text_lines(program_log)
     region = program_region(program_lines)
     matched_positions: set[int] = set()
     if region is not None and control_program_log is not None:
-        control_lines = _text_lines(control_program_log)
+        control_lines = text_lines(control_program_log)
         control_region = program_region(control_lines, control=True)
         if control_region is not None:
             mine = _region_records(program_lines, region)
@@ -7062,7 +8171,7 @@ def _warning_lines(
                 ):
                     matched_positions.add(number)
     for name, text in (("session", session_log), ("program", program_log), ("hex16", hex16_log)):
-        for number, line in enumerate(_text_lines(text)):
+        for number, line in enumerate(text_lines(text)):
             if not line.startswith("WARNING"):
                 continue
             masked = _mask_attempts(line, attempts)
@@ -7108,6 +8217,20 @@ _GLM_TEXT_PATTERNS: Mapping[str, str] = MappingProxyType(
         ),
     }
 )
+
+
+def pinned_glm_statement(key: str) -> tuple[str, str]:
+    """The pinned fit's ``key`` statement, ``"where"``, ``"class"`` or ``"model"``, as ``(pattern,
+    statement)``: the regular expression a recorded text must match in full, ignoring case, to be
+    that statement, and the statement text a fit runs in its place, so the evidence never chooses
+    a column. Admission holds the recorded texts to the same patterns.
+
+    Raises:
+        KeyError: ``key`` names no statement of the pinned fit.
+    """
+    return _GLM_TEXT_PATTERNS[key], _GLM_STATEMENTS[key]
+
+
 #: The columns of the pinned fit, spelled as the ``glm_input`` tables store them:
 #: ``((WHERE variable, endpoint), CLASS variable, (response, *regressors))``.
 _GLM_FIT: tuple[tuple[str, float], str, tuple[str, ...]] = (
@@ -7152,7 +8275,11 @@ def glm_input_consistency(
     the pinned fit's statements (:data:`_GLM_TEXT_PATTERNS`), and the counts use its columns. NObs
     Read must equal the rows satisfying the WHERE (``AVISITN`` equal to the endpoint visit), NObs
     Used those among them with CHG, BASE and TRTPN all non-missing, and ClassLevels must list
-    exactly the TRTPN levels of the used rows. Python's NOBS plays no part.
+    exactly the TRTPN levels of the used rows. Each NObs count is checked in both of its
+    representations: ``N`` of the one row whose Label is exactly the release's text for it
+    (``Number of Observations Read`` or ``Number of Observations Used``), and ``NObsRead`` or
+    ``NObsUsed`` of every row of the stratum. A missing or repeated Label row, or a row with any
+    other Label, is a fault. Python's NOBS plays no part.
     """
     problems = []
     for label, frame in glm_input.items():
@@ -7190,22 +8317,53 @@ def glm_input_consistency(
         used = read.copy()
         for name in model_variables:
             used &= ~np.isnan(_column(frame, name).to_numpy(dtype="float64"))
-        counts = {}
         labels = _column(nobs, "Label")
         values = _column(nobs, "N")
         if labels is None or values is None:
             problems.append(f"{label}: glm_nobs lacks its Label or N column")
             continue
-        for text, number in zip(labels, values, strict=True):
-            for kind in ("read", "used"):
-                if kind in str(text).lower():
-                    counts[kind] = number
-        if counts.get("read") != int(read.sum()):
+        # PROC GLM labels each count's row with a fixed text (SAS 9.04.01M9P060525, SAS/STAT
+        # 15.4). A Label is that text whole, trailing blanks aside and case kept, as SAS compares
+        # character values; a word it merely contains never makes it one. The stratum's NObs
+        # shape is exactly these two rows (AAP 0.5.4), so a row with any other Label is a fault.
+        release = {kind: f"Number of Observations {kind}" for kind in ("Read", "Used")}
+        trimmed = [_trim(text) for text in labels]
+        other = sum(text not in release.values() for text in trimmed)
+        if other:
             problems.append(
-                f"{label}: NObs Read differs from the glm_input rows the WHERE text selects"
+                f"{label}: glm_nobs holds {other} {'row' if other == 1 else 'rows'} whose Label "
+                f'is neither "{release["Read"]}" nor "{release["Used"]}"'
             )
-        if counts.get("used") != int(used.sum()):
-            problems.append(f"{label}: NObs Used differs from the complete cases of glm_input")
+        for kind, selected, computed in (
+            ("Read", read, "the glm_input rows the WHERE text selects"),
+            ("Used", used, "the complete cases of glm_input"),
+        ):
+            # Each count is held in two representations: N on its own Label row, and the
+            # NObsRead and NObsUsed columns, which this release writes on every NObs row.
+            expected = int(selected.sum())
+            disagreeing = []
+            numbers = [
+                number
+                for text, number in zip(trimmed, values, strict=True)
+                if text == release[kind]
+            ]
+            if not numbers:
+                disagreeing.append(f'no row labelled "{release[kind]}"')
+            elif len(numbers) > 1:
+                disagreeing.append(f'{len(numbers)} rows labelled "{release[kind]}"')
+            elif numbers[0] != expected:
+                disagreeing.append(f"N of the {kind} row")
+            structured = _column(nobs, f"NObs{kind}")
+            if structured is None or not pd.api.types.is_numeric_dtype(structured):
+                disagreeing.append(f"no numeric NObs{kind} column")
+            else:
+                off = int(np.count_nonzero(structured.to_numpy(dtype="float64") != expected))
+                if off:
+                    disagreeing.append(f"NObs{kind} of {off} of the {len(structured)} rows")
+            if disagreeing:
+                problems.append(
+                    f"{label}: NObs {kind} differs from {computed} ({'; '.join(disagreeing)})"
+                )
         class_values = _column(frame, class_variable)
         classes = _column(levels, "Class")
         class_rows = (
@@ -7308,12 +8466,111 @@ def scan_glm_tables(lines: Sequence[str]) -> tuple[tuple[int, int], ...]:
     return tuple(tables)
 
 
+def _listing_tables(
+    listing: str, name: str
+) -> tuple[tuple[sas_reference.ListingTable, ...] | None, tuple[str, ...]]:
+    """The ParameterEstimates tables of a capture listing when it is structurally valid, else
+    ``None`` with every structural problem (AAP 0.5.6 Control acceptance, 0.6.6 Listing cells).
+
+    The tables are located by their column header lines (:func:`scan_glm_tables`) and parsed by
+    ``sas_reference.parse_glm_listing`` against the ``GLM_TABLE_MAP`` entries, in loop order
+    DIABP/815 then SYSBP/816, each with its scanned lines. The listing is valid only when it holds
+    exactly the mapped tables and the parser reports no problem for any of them: ``Dependent
+    Variable: CHG`` and no BY line precede each table, a blank line follows its column header,
+    every row parses, and its ``(EFFECT, LEVEL)`` rows are exactly the entry's parameters, in
+    order. A column header without its rows is therefore never one of the tables.
+
+    Each problem names the listing by ``name`` (``control listing``, ``program listing``), then
+    the table's position, stratum and header line and the fault, never a printed token, so no
+    text of a listing that fails the subject scan is shown. The parser reads the listing's Latin-1
+    bytes from a sealed memory file (:func:`sealed_memory_file`), so they never stand in a named
+    file.
+
+    Raises:
+        OSError: The memory file cannot be made, the platform having none included.
+        InputDataError: The memory file cannot be read back.
+    """
+    try:
+        data = listing.encode("latin-1")
+    except UnicodeEncodeError:
+        return None, (f"the {name} holds a character outside Latin-1",)
+    table_map = sas_reference.GLM_TABLE_MAP[PROGRAM]
+    lines = text_lines(listing)
+    found = scan_glm_tables(lines)
+    specs = [
+        dataclasses.replace(spec, lines=found[position]) if position < len(found) else spec
+        for position, spec in enumerate(table_map)
+    ]
+    with sealed_memory_file(data, "wpct-listing.lst") as path:
+        tables = sas_reference.parse_glm_listing(path, specs)
+    problems: list[str] = []
+    if len(found) < len(table_map):
+        problems.append(f"the {name} does not hold both ParameterEstimates tables")
+    extra = [table for table in tables if table.spec is None]
+    if extra:
+        problems.append(
+            f"the {name} holds {count_phrase(len(extra), 'ParameterEstimates table')} beyond the "
+            f"{len(table_map)} expected, the first at line {extra[0].first_line}"
+        )
+    for table in tables:
+        if table.spec is not None and table.first_line is not None:
+            problems.extend(_table_faults(table, table.spec, table.first_line, lines, name))
+    return (None, tuple(problems)) if problems else (tables, ())
+
+
+def _table_faults(
+    table: sas_reference.ListingTable,
+    spec: sas_reference.GlmTableSpec,
+    first: int,
+    lines: Sequence[str],
+    name: str,
+) -> list[str]:
+    """Each structural fault of one located table, whose column header is line ``first`` of
+    ``lines``, against its map entry ``spec``: every problem ``parse_glm_listing`` records for it,
+    worded from the parsed table without a printed token."""
+    faults = []
+    if table.dependent is None:
+        faults.append("no 'Dependent Variable:' line precedes it")
+    elif table.dependent.upper() != _GLM_CONFIG.c_var.upper():
+        faults.append(f"its dependent variable is not {_GLM_CONFIG.c_var}")
+    if table.by_line != spec.by_line:
+        faults.append(
+            "a BY line precedes it"
+            if spec.by_line is None
+            else "its BY line is not the expected one"
+        )
+    blank = first < len(lines) and lines[first] == ""
+    if not blank:
+        faults.append("no blank line follows its column header")
+    parsed = {row.line for row in table.rows}
+    unparsed = [
+        number
+        for number in range(first + (2 if blank else 1), (table.last_line or first) + 1)
+        if number not in parsed
+    ]
+    if unparsed:
+        rows = count_phrase(len(unparsed), "row does not parse", "rows do not parse")
+        faults.append(f"{rows}, the first at line {unparsed[0]}")
+    if not table.rows and not unparsed:
+        faults.append("it holds no parameter rows")
+    elif tuple((row.EFFECT, row.LEVEL) for row in table.rows) != spec.parameters:
+        expected = ", ".join(f"{effect} {level}".rstrip() for effect, level in spec.parameters)
+        faults.append(f"its parameter rows are not the expected {expected}")
+    if table.problems and not faults:
+        faults.append(f"the listing parser reports {count_phrase(len(table.problems), 'problem')}")
+    where = (
+        f"the {name}'s ParameterEstimates table {table.index} "
+        f"({spec.PARAMCD}/{_number_text(spec.ATPTN)}) at line {first}"
+    )
+    return [f"{where}: {fault}" for fault in faults]
+
+
 _ORDINALS_CACHE: dict[Path, tuple[tuple[sas_reference.LogCheckpointSpec, int], ...]] = {}
 
 
 def _reference_lines(paths: RepoPaths, path: Path) -> list[str]:
     relative = path.relative_to(paths.repo_root).as_posix()
-    return _text_lines(read_contained(paths.repo_root, relative).decode("latin-1"))
+    return text_lines(read_contained(paths.repo_root, relative).decode("latin-1"))
 
 
 def _checkpoint_ordinals(
@@ -7355,26 +8612,30 @@ def compute_bridge(
     listing: str,
     *,
     paths: RepoPaths | None = None,
-    scratch_outside: Iterable[str | os.PathLike[str] | None] = (),
 ) -> tuple[BridgeResult | None, tuple[str, ...]]:
     """The bridge of a capture's program log and listing to the 2016 references (AAP 0.6.6).
 
     The scanner's self-check runs first: on the 2016 log it must reproduce the 15 pinned lines,
-    and on the 2016 listing the two pinned tables. A checkpoint matches when its line is a NOTE
-    naming its dataset and every number it prints, its observation count and its variable count
-    (:data:`_BRIDGE_LOG_MAP`), equals the 2016 value as printed; a listing cell matches
-    when its displayed token equals the 2016 token, ``<.0001`` and blank versus ``.`` included.
-    ``B`` flags are not bridge cells. Returns ``None`` with the problem when the self-check fails,
-    or when the log or listing holds a character outside Latin-1, the encoding both are read in.
+    and on the 2016 listing the two pinned tables, which parse against their entries without a
+    problem. A checkpoint matches when its line is a NOTE naming its dataset and every number it
+    prints, its observation count and its variable count (:data:`_BRIDGE_LOG_MAP`), equals the
+    2016 value as printed; a listing cell matches when its displayed token equals the 2016 token,
+    ``<.0001`` and blank versus ``.`` included. ``B`` flags are not bridge cells.
 
-    The parsers read private copies of the two texts, made outside the checkout and every
-    directory of ``scratch_outside`` (the reference stores) and removed before returning.
+    Returns ``None`` with the problems when the self-check fails, when the log or listing holds a
+    character outside Latin-1, the encoding both are read in, or when the listing is not
+    structurally valid (:func:`_listing_tables`, the rule control acceptance applies): a listing
+    whose tables are missing, malformed or under another dependent variable is not verified
+    evidence, so it gives no bridge, never a match or a count of mismatched cells. A printed token
+    that differs in a valid table is a mismatch cell ``lst:<stratum>/<parameter>/<slot>``.
+
+    The parsers read the two texts' Latin-1 bytes from sealed memory files
+    (:func:`sealed_memory_file`), so nothing is written to any directory; where the platform has
+    none, the bridge is refused.
 
     Raises:
-        OutputPathError: The temporary directory for the private copies lies inside the checkout
-            or a directory of ``scratch_outside``.
-        OSError: The private copies cannot be made or removed.
-        InputDataError: A private copy cannot be read back.
+        OSError: A memory file cannot be made, the platform having none included.
+        InputDataError: A memory file cannot be read back.
     """
     paths = RepoPaths.checkout() if paths is None else paths
     table_map = sas_reference.GLM_TABLE_MAP[PROGRAM]
@@ -7385,57 +8646,54 @@ def compute_bridge(
             raise ValueError("the scanner does not reproduce the pinned listing tables")
         old_points = sas_reference.parse_log_checkpoints(paths.log_file(PROGRAM), _BRIDGE_LOG_MAP)
         old_tables = sas_reference.parse_glm_listing(paths.listing_file(PROGRAM), table_map)
+        if any(table.problems for table in old_tables):
+            raise ValueError("the pinned listing tables do not parse against their entries")
     except (InputDataError, OSError, ValueError) as exc:
         return None, (f"the scanner's self-check failed: {exc}",)
     mismatches: list[str] = []
-    lines = _text_lines(program_log)
+    lines = text_lines(program_log)
     region = program_region(lines)
     scanned = scan_log_checkpoints(lines, region) if region is not None else MappingProxyType({})
     try:
-        log_bytes, listing_bytes = program_log.encode("latin-1"), listing.encode("latin-1")
+        log_bytes = program_log.encode("latin-1")
+        listing.encode("latin-1")
     except UnicodeEncodeError:
         return None, ("the program log or listing holds a character outside Latin-1",)
-    with _private_copies((paths.repo_root, *scratch_outside)) as copies:
-        new_specs = []
-        for (spec, ordinal), bridge_spec in zip(ordinals, _BRIDGE_LOG_MAP, strict=True):
-            numbers = scanned.get((spec.kind, spec.SAS_DATASET), ())
-            new_specs.append(
-                dataclasses.replace(bridge_spec, line=numbers[ordinal])
-                if ordinal < len(numbers)
-                else None
-            )
-        present = [spec for spec in new_specs if spec is not None]
-        log_copy = copies.write("bridge", "program.log", log_bytes)
-        parsed = iter(sas_reference.parse_log_checkpoints(log_copy, present) if present else ())
-        matched_logs = 0
-        for spec, old in zip(new_specs, old_points, strict=True):
-            new = next(parsed) if spec is not None else None
-            same = (
-                new is not None
-                and new.ok
-                and new.NOBS == old.NOBS
-                and new.NVARS == old.NVARS
-            )
-            if same:
-                matched_logs += 1
-            else:
-                mismatches.append(f"log:{old.spec.SAS_DATASET}#{old.spec.OCCURRENCE}")
-        found = scan_glm_tables(_text_lines(listing))
-        specs = [
-            dataclasses.replace(spec, lines=found[position])
-            for position, spec in enumerate(table_map)
-            if position < len(found)
-        ]
-        listing_copy = copies.write("bridge", "listing.lst", listing_bytes)
-        new_tables = sas_reference.parse_glm_listing(listing_copy, specs) if specs else ()
+    new_tables, structure = _listing_tables(listing, "program listing")
+    if new_tables is None:
+        return None, structure
+    new_specs = []
+    for (spec, ordinal), bridge_spec in zip(ordinals, _BRIDGE_LOG_MAP, strict=True):
+        numbers = scanned.get((spec.kind, spec.SAS_DATASET), ())
+        new_specs.append(
+            dataclasses.replace(bridge_spec, line=numbers[ordinal])
+            if ordinal < len(numbers)
+            else None
+        )
+    present = [spec for spec in new_specs if spec is not None]
+    new_points: tuple[sas_reference.SasCheckpoint, ...] = ()
+    if present:
+        with sealed_memory_file(log_bytes, "wpct-bridge-program.log") as log_path:
+            new_points = sas_reference.parse_log_checkpoints(log_path, present)
+    parsed = iter(new_points)
+    matched_logs = 0
+    for spec, old in zip(new_specs, old_points, strict=True):
+        new = next(parsed) if spec is not None else None
+        same = (
+            new is not None
+            and new.ok
+            and new.NOBS == old.NOBS
+            and new.NVARS == old.NVARS
+        )
+        if same:
+            matched_logs += 1
+        else:
+            mismatches.append(f"log:{old.spec.SAS_DATASET}#{old.spec.OCCURRENCE}")
     matched_cells = 0
     for position, spec in enumerate(table_map):
+        # Both tables hold exactly the entry's (EFFECT, LEVEL) rows, once each and in order.
         old_rows = {(row.EFFECT, row.LEVEL): row for row in old_tables[position].rows}
-        new_rows: dict[tuple[str, str], sas_reference.ListingRow | None] = {}
-        if position < len(new_tables):
-            for row in new_tables[position].rows:
-                key = (row.EFFECT, row.LEVEL)
-                new_rows[key] = None if key in new_rows else row
+        new_rows = {(row.EFFECT, row.LEVEL): row for row in new_tables[position].rows}
         stratum = f"{spec.PARAMCD}/{_number_text(spec.ATPTN)}"
         for effect, level in spec.parameters:
             old = old_rows.get((effect, level))
@@ -7470,9 +8728,10 @@ def compute_bridge(
 
 
 def _parameter_rows(table: _SasTable, label: str) -> dict[tuple[str, str], int] | None:
-    """Each ``(EFFECT, LEVEL)`` of one stratum's ParameterEstimates-shaped rows, or None."""
+    """Each ``(EFFECT, LEVEL)`` of one stratum's ParameterEstimates-shaped rows, or None; None
+    too when the table holds no ``Parameter`` text, its declared type."""
     rows: dict[tuple[str, str], int] = {}
-    if not table.has("Parameter"):
+    if "PARAMETER" not in table.char:
         return None
     for row in range(table.rows):
         if _row_stratum(table, row) != label:
@@ -7521,8 +8780,8 @@ def _bind_matrix(
     the stratum but no label.
     """
     where = f"{matrix.name} ({label})"
-    if not matrix.has("Parameter"):
-        return None, f"{where}: there is no Parameter column"
+    if "PARAMETER" not in matrix.char:
+        return None, f"{where}: there is no character Parameter column"
     fixed = {column.name.upper() for column in matrix.spec.columns}
     matrix_columns = [upper for upper in matrix.names if upper not in fixed]
     if any(upper not in matrix.num for upper in matrix_columns):
@@ -7687,7 +8946,7 @@ def _parse_findings(
     applies the same rules before it writes.
     """
     try:
-        header, records = _parse_csv(data)
+        header, records = parse_csv(data)
     except ValueError as exc:
         return (), (str(exc),)
     if tuple(header) != TRIAGE_FINDINGS_COLUMNS:
@@ -7740,12 +8999,14 @@ def admit_references(
     the corroboration of the manifest's release, encodings, locale, settings and host with the
     bound logs, the bound control's and baseline's environment against the final run's, the bridge
     recomputation and the established aliasing. Every file is read through
-    :func:`read_contained` and nothing is written into either store.
+    :func:`read_contained` and nothing is written into either store. Native files and the bridge
+    texts are parsed from sealed memory files (:func:`sealed_memory_file`), so admission writes
+    nothing to any directory; where the platform has none, admission is refused.
 
     Raises:
-        OutputPathError: The temporary directory for the private copies of verified bytes lies
-            inside the checkout, ``references_dir`` or ``external_evidence``.
-        OSError: A private copy cannot be made, or the copies cannot be removed afterwards.
+        OSError: A memory file cannot be made, the platform having none included.
+        RuntimeError: A native reader failed otherwise than by refusing the bytes, a tool failure
+            named by the file's binding, never by unvalidated text.
     """
     return _Admitter(
         references_dir,
@@ -8008,6 +9269,100 @@ def _python_columns(entry: CoverageEntry) -> tuple[str, ...]:
     return (*schemas.export_spec(PROGRAM, entry.table).key, *entry.fields)
 
 
+def _exact_integer(value: object) -> bool:
+    """Whether a numeric cell is an integer that float64 holds exactly, as SAS stores a count."""
+    if pd.isna(value):
+        return False
+    if isinstance(value, (int, np.integer)):
+        return int(float(value)) == int(value)
+    number = float(value)
+    return math.isfinite(number) and number.is_integer()
+
+
+def _python_column_problem(series: pd.Series, declared: str) -> str | None:
+    """Why one Python column cannot stand as its declared ``schemas`` type, or None when it can.
+
+    A character column holds text or missing values only. A numeric column has an integer or
+    float dtype, never object, text, boolean or complex, and float64 holds each of its integer
+    cells exactly; a declared integer count holds an exact integer in every cell (a nullable one
+    may also hold a missing value). A boolean column's flag domain is the ``ALIASED``
+    comparison's own (row 8), so it is not checked here.
+    """
+    cells = series.to_numpy(dtype=object)
+    if declared == schemas.CHAR:
+        foreign = sum(1 for cell in cells if not isinstance(cell, str) and not is_char_missing(cell))
+        if foreign:
+            return "has " + count_phrase(
+                foreign,
+                "cell that is neither text nor missing",
+                "cells that are neither text nor missing",
+            )
+        return None
+    if declared not in _NUMERIC_CODES:
+        return None
+    dtype = series.dtype
+    if not (pd.api.types.is_float_dtype(dtype) or pd.api.types.is_integer_dtype(dtype)):
+        return f"is not numeric: {count_phrase(len(cells), 'cell')} of dtype {dtype}"
+    if declared in (schemas.INT, schemas.NULLABLE_INT):
+        missing_allowed = declared == schemas.NULLABLE_INT
+        uncounted = sum(
+            1
+            for cell in cells
+            if not _exact_integer(cell) and not (missing_allowed and pd.isna(cell))
+        )
+        if uncounted:
+            return "has " + count_phrase(
+                uncounted, "cell that is not an integer count", "cells that are not integer counts"
+            )
+        return None
+    if pd.api.types.is_integer_dtype(dtype):
+        inexact = sum(1 for cell in cells if not pd.isna(cell) and not _exact_integer(cell))
+        if inexact:
+            return f"has {count_phrase(inexact, 'integer')} that float64 cannot hold exactly"
+    return None
+
+
+def _python_refusals(name: str, frame: pd.DataFrame) -> dict[str, tuple[str, str]]:
+    """The columns of the Python table ``name`` that cannot stand as ``schemas.EXPORTS`` declares
+    them, each with its failure-table row and reason, checked before any pairing (AAP 0.4.3,
+    0.6.1); an absent column is the comparison's own row-7 reason.
+
+    A column is refused when its name repeats, or when its cells lie outside its declared type
+    (:func:`_python_column_problem`). A refused column is never read for comparison, so no cell is
+    converted into a value it does not hold, and no conversion failure passes for a missing value.
+    The row reuses the comparison's mapping: a repeated name, and any refusal of a key column or
+    of a value column compared by bit pattern, is coverage (row 7: the compared column does not
+    exist as declared); a refused count or code holds a count or code that differs from any SAS
+    value of its kind (row 8).
+    """
+    spec = schemas.export_spec(PROGRAM, name)
+    bits_compared = {
+        *spec.record_numeric,
+        *spec.summary_fields,
+        *spec.glm_fields,
+        *spec.p_value_fields,
+    }
+    occurrences = Counter(frame.columns)
+    refused: dict[str, tuple[str, str]] = {}
+    for column in spec.columns:
+        if column not in occurrences:
+            continue
+        if occurrences[column] > 1:
+            refused[column] = (
+                "7",
+                (
+                    f"the Python {name} has {count_phrase(occurrences[column], 'column')} "
+                    f"named {column}"
+                ),
+            )
+            continue
+        problem = _python_column_problem(frame[column], spec.column_types[column])
+        if problem is not None:
+            row = "7" if column in spec.key or column in bits_compared else "8"
+            refused[column] = (row, f"the Python {name} {column} {problem}")
+    return refused
+
+
 def _aliased_flag(value: object) -> bool | None:
     """A Python ``ALIASED`` value as a flag: a boolean, or the integer 0 or 1; otherwise None."""
     if isinstance(value, (bool, np.bool_)):
@@ -8057,8 +9412,12 @@ class _Comparator:
         self.logic_cells: list[_LogicCell] = []
         self.key_differences: set[tuple[str, tuple[str, ...], tuple[Any, ...]]] = set()
         self.columns: dict[tuple[str, str], np.ndarray] = {}
-        #: quantity ID -> why its values cannot be compared (a Python table or column is absent).
+        #: quantity ID -> why its values cannot be compared (a Python table or column is absent,
+        #: or a column it reads is refused at the boundary).
         self.unavailable: dict[str, str] = {}
+        #: Python table -> its columns refused at the boundary (:func:`_python_refusals`), which
+        #: are read no further, as absent ones.
+        self.refused: dict[str, frozenset[str]] = {}
         #: Python table -> each repeated occurrence of a key (row 7), kept for the 6b walk.
         self.duplicates: dict[str, list[tuple[Any, ...]]] = {}
 
@@ -8103,14 +9462,14 @@ class _Comparator:
         self._parameter_checks(python_rows, sas_rows)
         for (row, report_id, stratum, field_name, what, noun), count in sorted(self.counts.items()):
             where = ": ".join(part for part in (report_id, stratum, field_name) if part)
-            self.reasons.append(_reason(row, f"{where}: {_count(count, noun)}: {what}"))
+            self.reasons.append(row_reason(row, f"{where}: {count_phrase(count, noun)}: {what}"))
         quantities = tuple(item.result() for item in stats)
         paired = sum(quantity.matched for quantity in quantities)
         if not any(table is not None and table.rows for table, _index in sas_rows.values()):
             # Only an empty SAS side is an empty comparison (row 5); SAS rows that no Python key
             # pairs with are missing keys (row 7), and their quantities say not evaluated.
             self.reasons.append(
-                _reason("5", "empty comparison: the compared SAS tables hold no rows")
+                row_reason("5", "empty comparison: the compared SAS tables hold no rows")
             )
         return _ComparisonOutcome(
             quantities,
@@ -8127,7 +9486,10 @@ class _Comparator:
         """Each Python table's normalized key per row; rows 7 coverage problems are counted.
 
         A table that is absent or lacks a key column has no keys: it is left out, its row-7
-        reason stands, and no SAS key is counted missing for it.
+        reason stands, and no SAS key is counted missing for it. Before any key is formed, every
+        column is checked against its declared type (:func:`_python_refusals`): a refused column
+        stands as its row-7 or row-8 reason and is treated as absent, so a refused key column
+        leaves the table without keys.
         """
         keyed: dict[str, dict[tuple[Any, ...], int]] = {}
         for name in _PYTHON_TABLES:
@@ -8135,7 +9497,7 @@ class _Comparator:
             frame = self.frames.get(name)
             entries = [entry for entry in COVERAGE_MAP if entry.table == name]
             if not isinstance(frame, pd.DataFrame):
-                self.reasons.append(_reason("7", f"the Python output lacks the {name} table"))
+                self.reasons.append(row_reason("7", f"the Python output lacks the {name} table"))
                 for entry in entries:
                     self.unavailable[entry.quantity_id] = f"the Python output lacks the {name} table"
                 continue
@@ -8146,18 +9508,31 @@ class _Comparator:
             absent = sorted({column for column in needed if column not in frame.columns})
             if absent:
                 self.reasons.append(
-                    _reason("7", f"the Python {name} lacks the compared columns {' '.join(absent)}")
+                    row_reason(
+                        "7", f"the Python {name} lacks the compared columns {' '.join(absent)}"
+                    )
                 )
-            # A quantity whose own columns are absent is not evaluated; the others go on. A
-            # missing discrete field beside the values stands as the reason above, and its
-            # comparison is never made against a column that is not there.
+            refusals = _python_refusals(name, frame)
+            refused = self.refused[name] = frozenset(refusals)
+            for row, text in refusals.values():
+                self.reasons.append(row_reason(row, text))
+            # A quantity whose own columns are absent or refused is not evaluated; the others go
+            # on. A missing or refused discrete field beside the values stands as the reason
+            # above, and its comparison is never made against a column that is not there.
             for entry in entries:
                 lacking = sorted(set(_python_columns(entry)) - set(frame.columns))
+                withheld = [
+                    refusals[column][1]
+                    for column in dict.fromkeys(_python_columns(entry))
+                    if column in refused
+                ]
                 if lacking:
                     self.unavailable[entry.quantity_id] = (
                         f"the Python {name} lacks the compared columns {' '.join(lacking)}"
                     )
-            if any(column not in frame.columns for column in spec.key):
+                elif withheld:
+                    self.unavailable[entry.quantity_id] = "; ".join(withheld)
+            if any(column not in frame.columns or column in refused for column in spec.key):
                 continue
             rows: dict[tuple[Any, ...], int] = {}
             invalid = duplicated = 0
@@ -8179,15 +9554,17 @@ class _Comparator:
                     self.duplicates.setdefault(name, []).append(key)
                 rows[key] = position
             if invalid:
-                keys_text = _count(
+                keys_text = count_phrase(
                     invalid,
                     "numeric key that is not integer-valued",
                     "numeric keys that are not integer-valued",
                 )
-                self.reasons.append(_reason("7", f"the Python {name} has {keys_text}"))
+                self.reasons.append(row_reason("7", f"the Python {name} has {keys_text}"))
             if duplicated:
                 self.reasons.append(
-                    _reason("7", f"the Python {name} has {_count(duplicated, 'duplicated key')}")
+                    row_reason(
+                        "7", f"the Python {name} has {count_phrase(duplicated, 'duplicated key')}"
+                    )
                 )
             self._python_cardinality(name, frame, rows, spec)
             keyed[name] = rows
@@ -8203,10 +9580,10 @@ class _Comparator:
         expected_total = self.card.total(name)
         if len(frame) != expected_total:
             self.reasons.append(
-                _reason(
+                row_reason(
                     "7",
-                    f"the Python {name} has {_count(len(frame), 'row')}, the pinned cardinality "
-                    f"{expected_total}",
+                    f"the Python {name} has {count_phrase(len(frame), 'row')}, the pinned "
+                    f"cardinality {expected_total}",
                 )
             )
         pinned = "glm_input" if name == "css_anadata" else name
@@ -8215,10 +9592,10 @@ class _Comparator:
             expected = self.card.per_stratum[pinned][label]
             if counts.get(label, 0) != expected:
                 self.reasons.append(
-                    _reason(
+                    row_reason(
                         "7",
-                        f"the Python {name} has {_count(counts.get(label, 0), 'row')} in {label}, "
-                        f"the pinned {expected}",
+                        f"the Python {name} has {count_phrase(counts.get(label, 0), 'row')} in "
+                        f"{label}, the pinned {expected}",
                     )
                 )
 
@@ -8291,13 +9668,15 @@ class _Comparator:
     def _python_strata(self) -> dict[tuple[Any, ...], int] | None:
         """Python per-stratum record counts of ``css_anadata``, keyed like ``summary_sums``.
 
-        None when the table or one of its stratum columns is absent: that stands as a row-7
-        reason already, and the counts cannot be formed.
+        None when the table or one of its stratum columns is absent or refused: that stands as a
+        row-7 or row-8 reason already, and the counts cannot be formed.
         """
         frame = self.frames.get("css_anadata")
         counts: Counter[tuple[Any, ...]] = Counter()
+        refused = self.refused.get("css_anadata", frozenset())
         if not isinstance(frame, pd.DataFrame) or any(
-            column not in frame.columns for column in _SPEC_ANADATA.count_strata
+            column not in frame.columns or column in refused
+            for column in _SPEC_ANADATA.count_strata
         ):
             return None
         columns = [frame[column].to_numpy(dtype=object) for column in _SPEC_ANADATA.count_strata]
@@ -8425,27 +9804,36 @@ class _Comparator:
         """Raw ``Parameter`` text and ``ALIASED`` against the established SAS aliasing (row 8).
 
         Both are discrete fields of entry #14 compared on every paired key, apart from its 40
-        value cells. A Python column that is absent already stands as a row-7 reason; an
-        ``ALIASED`` value that is not a flag differs from any SAS flag.
+        value cells. A Python column that is absent already stands as a row-7 reason, and one
+        refused at the boundary as its row-7 or row-8 reason; neither is compared. An
+        ``ALIASED`` value that is not a flag differs from any SAS flag. In a stratum whose SAS
+        aliasing is unestablished, a row-5 admission reason already, ``ALIASED`` is not compared,
+        and a warning counts the flags left out (AAP 0.6.1).
         """
         entry = _ENTRY_BY_ID["parameter_estimates.values"]
         table, sas_index = sas_rows["parameter_estimates"]
         frame = self.frames.get("parameter_estimates")
         if table is None or not isinstance(frame, pd.DataFrame):
             return
+        refused = self.refused.get("parameter_estimates", frozenset())
         python_index = python_rows.get("parameter_estimates", {})
+        uncompared: Counter[str] = Counter()
         for key in sorted(set(sas_index) & set(python_index), key=_key_sort):
             stratum = _key_stratum(_PARAMETER_KEY, key)
             python_row, sas_row = python_index[key], sas_index[key]
             if (
                 "PARAMETER" in frame.columns
+                and "PARAMETER" not in refused
                 and _trim(frame["PARAMETER"].iloc[python_row]) != table.texts("Parameter")[sas_row]
             ):
                 self.note(
                     "8", entry, stratum, "Parameter", "the raw Parameter text differs", key=key
                 )
+            if "ALIASED" not in frame.columns or "ALIASED" in refused:
+                continue
             aliasing = self.evidence.aliasing.get(stratum)
-            if aliasing is None or "ALIASED" not in frame.columns:
+            if aliasing is None:
+                uncompared[stratum] += 1
                 continue
             sas_aliased = aliasing.get((key[2], key[3]))
             if sas_aliased is None:
@@ -8476,6 +9864,13 @@ class _Comparator:
                     "ALIASED differs from the established SAS aliasing",
                     key=key,
                 )
+        for stratum, count in sorted(uncompared.items()):
+            self.reasons.append(
+                _warning(
+                    f"{entry.report_id}: {stratum}: ALIASED: {count_phrase(count, 'flag')} not "
+                    "compared: the stratum's SAS aliasing is unestablished"
+                )
+            )
 
 
 # --- Stage inputs and the 6a recomputations (AAP 0.6.5) -------------------------------------------
@@ -8525,7 +9920,18 @@ class _StageInputs:
 
     def __init__(self, evidence: AdmittedEvidence, frames: Mapping[str, pd.DataFrame]) -> None:
         self.evidence = evidence
-        self.frames = frames
+        # A Python table with a column refused at the boundary (:func:`_python_refusals`, a row-7
+        # or row-8 reason of the comparison) is no stage input: no stage converts its cells into
+        # values they do not hold, and a stage that needs it cannot be established.
+        self.frames = {
+            name: frame
+            for name, frame in frames.items()
+            if not (
+                name in _PYTHON_TABLES
+                and isinstance(frame, pd.DataFrame)
+                and _python_refusals(name, frame)
+            )
+        }
         self.config = wpct_f_07_02.Config()
         self.decoder = evidence.decoder
         self._cache: dict[tuple[Any, ...], Any] = {}
@@ -8541,10 +9947,15 @@ class _StageInputs:
         ):
             return None
         paramcd, atptn = label.split("/")
-        mask = [
-            _trim(code) == paramcd and _number_text(float(point)) == atptn
-            for code, point in zip(frame["PARAMCD"], frame["ATPTN"], strict=True)
-        ]
+        # A boolean array selects rows even when the frame has none; an empty list would select
+        # columns instead.
+        mask = np.array(
+            [
+                _trim(code) == paramcd and _number_text(float(point)) == atptn
+                for code, point in zip(frame["PARAMCD"], frame["ATPTN"], strict=True)
+            ],
+            dtype=bool,
+        )
         return frame[mask]
 
     def _python_keys(self, frame: pd.DataFrame) -> list[tuple[Any, ...]]:
@@ -8812,6 +10223,31 @@ class _StageInputs:
         )
         return tuple(differing)
 
+    def css_in_domain(self, label: str, key: tuple[Any, ...]) -> bool | None:
+        """Whether SAS's CSS of one ``css_stats`` key, the ``css`` of its ``summary_sums`` row,
+        is a value PROC SUMMARY gives the BY group's SAS operands (:meth:`operands`).
+
+        A sum of squared deviations is finite and never negative for a group with non-missing
+        operands, and is SAS's missing value ``.`` for one without. Any other value (a negative
+        CSS, a special missing code, or a missing CSS beside operands) lies outside that domain:
+        False, and no arithmetic claim stands on it. None when the row, the BY group or the
+        column is absent.
+        """
+        sums = self.evidence.table("summary_sums")
+        sas_groups = self._sas_groups(label)
+        if sums is None or sas_groups is None or self.decoder is None or "CSS" not in sums.num:
+            return None
+        row = sums.index().get(key)
+        group = _by_group(sas_groups, key)
+        pair = None if group is None else self.operands(label, group)
+        if row is None or pair is None:
+            return None
+        pattern = sums.patterns("css")[row]
+        state = classify(pattern, self.decoder)
+        if not pair[0]:
+            return state == _MISSING_DOT
+        return state == _FINITE and _bits_float(pattern) >= 0
+
     def _sas_model_rows(self, label: str) -> dict[tuple[Any, ...], tuple[int, ...]] | None:
         specs = self.evidence.glm_specs.get(label)
         glm_input = self._glm_input(label)
@@ -8856,10 +10292,14 @@ class _StageInputs:
         ):
             return None
         paramcd, atptn = label.split("/")
-        mask = [
-            _trim(code) == paramcd and _number_text(float(point)) == atptn
-            for code, point in zip(frame["PARAMCD"], frame["ATPTN"], strict=True)
-        ]
+        # A boolean array selects rows even when the frame has none (see _python_stratum).
+        mask = np.array(
+            [
+                _trim(code) == paramcd and _number_text(float(point)) == atptn
+                for code, point in zip(frame["PARAMCD"], frame["ATPTN"], strict=True)
+            ],
+            dtype=bool,
+        )
         return frame[mask]
 
     def _sas_design(
@@ -9322,9 +10762,10 @@ class _StageInputs:
     def recompute(self, cell: _Cell) -> bool | None:
         """Whether the 6a recomputation from SAS's own values reproduces SAS's bits.
 
-        Quantiles and the extremes are taken from the SAS operands of the cell's full BY group
-        (:data:`_SUMMARY_BY`). The GLM estimate, SE and t come from :meth:`refit`, None when its
-        diagnostics do not reproduce SAS's. A PROBT is recomputed only once Python's t and DFE
+        The standard deviation is None when SAS's CSS is negative, outside the square root's
+        domain. Quantiles and the extremes are taken from the SAS operands of the cell's full BY
+        group (:data:`_SUMMARY_BY`). The GLM estimate, SE and t come from :meth:`refit`, None when
+        its diagnostics do not reproduce SAS's. A PROBT is recomputed only once Python's t and DFE
         have SAS's bits (:meth:`stage6`), and is None otherwise.
         """
         field_name, key = cell.field, cell.key
@@ -9336,7 +10777,13 @@ class _StageInputs:
                 result = None if total is None or not n else total / n
             elif field_name == "std":
                 css = self._sas_number("summary_sums", "css", key)
-                result = None if css is None or n is None or n < 2 else math.sqrt(css / (n - 1))
+                # A sum of squared deviations is never negative: outside that domain
+                # sqrt(CSS / (N - 1)) is no float64, so 6a cannot reproduce SAS from it.
+                result = (
+                    None
+                    if css is None or css < 0 or n is None or n < 2
+                    else math.sqrt(css / (n - 1))
+                )
             elif field_name in ("median", "q1", "q3", "datamin", "datamax"):
                 sas_groups = self._sas_groups(cell.stratum)
                 group = None if sas_groups is None else _by_group(sas_groups, key)
@@ -9471,12 +10918,13 @@ class _StageInputs:
     ) -> bool:
         """Whether the refit's diagnostics have SAS's bits (AAP 0.6.5, 6a GLM row).
 
-        The refit's DFE (its cases less its columns) and MSE (its residual sum of squares over
-        DFE) must be the DF and MS of the Error row of ``glm_overallanova``, its RootMSE (the
-        square root of MSE) the RootMSE of ``glm_fitstatistics``, and each ``glm_modelanova`` SS
-        the refit's reduction in the residual sum of squares: Type I adds the effect after the
-        intercept and the MODEL effects before it, Type III after every other effect, as for this
-        main-effects MODEL. Every reduced fit is Python's least squares on the refit's columns.
+        The refit's DFE (its cases less its columns), residual sum of squares and MSE (that sum
+        over DFE) must be the DF, SS and MS of the Error row of ``glm_overallanova``, its RootMSE
+        (the square root of MSE) the RootMSE of ``glm_fitstatistics``, and each
+        ``glm_modelanova`` SS the refit's reduction in the residual sum of squares: Type I adds
+        the effect after the intercept and the MODEL effects before it, Type III after every
+        other effect, as for this main-effects MODEL. Every reduced fit is Python's least squares
+        on the refit's columns.
         """
         import statsmodels.api as sm
 
@@ -9485,7 +10933,7 @@ class _StageInputs:
         effects_table = self.evidence.table("glm_modelanova")
         if anova is None or statistics is None or effects_table is None:
             return False
-        if not all(anova.has(name) for name in ("Source", "DF", "MS")):
+        if not all(anova.has(name) for name in ("Source", "DF", "SS", "MS")):
             return False
         errors = [
             row
@@ -9495,8 +10943,9 @@ class _StageInputs:
         mse = ssr / dfe
         if len(errors) != 1 or (
             anova.patterns("DF")[errors[0]],
+            anova.patterns("SS")[errors[0]],
             anova.patterns("MS")[errors[0]],
-        ) != (float_bits(float(dfe)), float_bits(mse)):
+        ) != (float_bits(float(dfe)), float_bits(ssr), float_bits(mse)):
             return False
         fits = self._sas_stratum_rows(statistics, label)
         if (
@@ -9685,7 +11134,9 @@ def _evaluate_records(
         if identity is not None:
             claimed.setdefault(identity, []).append((record, problem))
     for problem, count in sorted(malformed.items()):
-        records_text = _count(count, "evidence record is invalid", "evidence records are invalid")
+        records_text = count_phrase(
+            count, "evidence record is invalid", "evidence records are invalid"
+        )
         reasons.append(_warning(f"{records_text}: {problem}"))
     # A cell that differs other than numerically (rows 7 to 9) has no ULP distance, so no record
     # makes it residue: a count, code, flag, missingness or finiteness difference at the cell
@@ -9714,14 +11165,14 @@ def _evaluate_records(
         if problem is None
     )
     if ignored[False]:
-        records_text = _count(
+        records_text = count_phrase(
             ignored[False],
             "evidence record names a cell that does not differ and is ignored",
             "evidence records name cells that do not differ and are ignored",
         )
         reasons.append(_warning(records_text))
     if ignored[True]:
-        records_text = _count(
+        records_text = count_phrase(
             ignored[True],
             "evidence record names a cell that differs other than numerically (in keys or "
             "columns, counts, codes, flags, missingness or finiteness: rows 7 to 9), which no "
@@ -9892,7 +11343,7 @@ def _verified_logic(
                 else:
                     gap = "the stage inputs are bit-identical, so no logic cause is reproduced"
         if gap is not None:
-            reasons.append(_reason("10", f"{where} is not verified: {gap}"))
+            reasons.append(row_reason("10", f"{where} is not verified: {gap}"))
             continue
         for cell in reached:
             identity = _cell_identity(cell.entry.quantity_id, cell.field, cell.key)
@@ -9975,8 +11426,8 @@ def _classify_cells(
                 )
             ] += 1
     for (row, report_id, stratum, field_name, plural, singular), count in sorted(counts.items()):
-        cells_text = _count(count, f"cell {singular}", f"cells {plural}")
-        reasons.append(_reason(row, f"{report_id}: {stratum}: {field_name}: {cells_text}"))
+        cells_text = count_phrase(count, f"cell {singular}", f"cells {plural}")
+        reasons.append(row_reason(row, f"{report_id}: {stratum}: {field_name}: {cells_text}"))
     return reasons, residue
 
 
@@ -10077,15 +11528,17 @@ def run_qualification(
 
     Admission rows 0-5 are evaluated first and every admission reason is reported; row 6 always;
     when admission passes every comparison of rows 7-13 runs and every reason is reported, and
-    when it fails the comparisons are not run and each quantity says why. The first row a reason
-    matches decides; additions to the request's rows can only lower a verdict.
+    when it fails the comparisons are not run and each quantity says why. Unestablished aliasing,
+    or aliasing evidence that was not admitted, alone (:attr:`Admission.comparable`) withholds
+    only the affected strata's ``ALIASED`` comparison: the others run beside its reasons. The
+    first row a reason matches decides; additions to the request's rows can only lower a verdict.
     """
     paths = RepoPaths.checkout() if paths is None else paths
     frames, failure = _normalize_outcome(python_tables)
     reasons: list[Reason] = []
     if failure is not None:
         reasons.append(
-            _reason(
+            row_reason(
                 "6",
                 f"the Python run {'halted' if failure.kind == 'halted' else 'raised an error'}: "
                 f"{failure.message}",
@@ -10094,7 +11547,7 @@ def run_qualification(
     if run_record is not None:
         blocked = _blocked_by_record(run_record)
         if blocked is not None:
-            reasons.insert(0, _reason("0", blocked))
+            reasons.insert(0, row_reason("0", blocked))
             quantities = _not_evaluated(
                 "the run record decided BLOCKED; no reference was opened", _pinned_or_none(paths)
             )
@@ -10108,20 +11561,10 @@ def run_qualification(
         paths=paths,
     )
     reasons[0:0] = admission.reasons
-    record_problem = None
-    if run_record is not None and admission.evidence is not None:
-        try:
-            validate_run_record(
-                dict(run_record.data),
-                secrets=_secret_values(),
-                subject_values=admission.evidence.subject_values,
-            )
-        except ValueError as exc:
-            record_problem = str(exc)
     cardinality = (
         admission.evidence.cardinality if admission.evidence is not None else _pinned_or_none(paths)
     )
-    if not admission.admitted or admission.evidence is None:
+    if not admission.comparable or admission.evidence is None:
         quantities = _not_evaluated(
             "the references were not admitted", cardinality, subject_reason=admission.store_reason
         )
@@ -10146,6 +11589,13 @@ def run_qualification(
             run_record,
             failure,
         )
+    # The record is held to the protections the result carries, the check the report writer
+    # makes of the record it writes (_record_refusal); with no store read it has no subject value.
+    record_problem = (
+        _run_record_problem(run_record, result.protected)
+        if run_record is not None and admission.evidence is not None
+        else None
+    )
     return dataclasses.replace(result, run_record_problem=record_problem)
 
 
@@ -10159,7 +11609,14 @@ def _result(
     run_record: RunRecord | None,
     failure: PythonRunFailure | None,
 ) -> QualificationResult:
-    bridge = admission.bridge if admission is not None else None
+    # The bridge, the references path and the loader CSVs stand only for evidence the comparisons
+    # ran on (AAP 0.6.4): a bridge recomputed from a log and listing of references that were not
+    # admitted is unavailable. Unestablished aliasing, or aliasing evidence that was not admitted,
+    # alone keeps them: the log, the listing and the compared tables were admitted.
+    compared = admission if admission is not None and admission.comparable else None
+    unestablished = compared.unestablished_aliasing if compared is not None else ()
+    aliasing_evidence = compared.aliasing_evidence if compared is not None else ()
+    bridge = compared.bridge if compared is not None else None
     row = _decide(reasons, differing_cells, residue, bridge)
     verdict, exit_code, _kind = _ROW_VERDICTS[row]
     evidence = admission.evidence if admission is not None else None
@@ -10176,7 +11633,7 @@ def _result(
         release=admission.release if admission is not None else None,
         bridge=bridge,
         references_label=_shown_references(references_label, protected)
-        if row not in _ADMISSION_ROWS
+        if _admitted_apart_from_aliasing(reasons, unestablished, aliasing_evidence)
         else "none admitted",
         tolerance_result=None,
         criteria=(),
@@ -10194,8 +11651,10 @@ def _result(
         findings=evidence.findings if evidence is not None else (),
         capture_revision=admission.capture_revision if admission is not None else None,
         python_failure=failure,
-        loader_csvs=evidence.loader_csvs if evidence is not None and admission.admitted else None,
+        loader_csvs=evidence.loader_csvs if evidence is not None and compared is not None else None,
         protected=protected,
+        unestablished_aliasing=unestablished,
+        aliasing_evidence_reasons=aliasing_evidence,
     )
     return dataclasses.replace(result, criteria=_criteria(result, run_record, admission))
 
@@ -10499,7 +11958,9 @@ def _criteria(
             + (acceptance_reasons[0] if acceptance_reasons else "no references admitted"),
         )
     )
-    compared = admitted and result.python_failure is None
+    # Unestablished aliasing, or aliasing evidence that was not admitted, alone still compares
+    # every quantity (Admission.comparable).
+    compared = admission is not None and admission.comparable and result.python_failure is None
     differing_scopes = {
         (quantity.quantity_id)
         for quantity in result.quantities
@@ -10516,7 +11977,7 @@ def _criteria(
             (
                 "no quantity differs"
                 if not differing_scopes
-                else _count(
+                else count_phrase(
                     len(differing_scopes),
                     f"of {len(COVERAGE_MAP)} quantities differs",
                     f"of {len(COVERAGE_MAP)} quantities differ",
@@ -10527,11 +11988,12 @@ def _criteria(
             else "no comparison ran",
         )
     )
+    # The result holds a bridge only when the log and listing it was recomputed from were admitted.
     bridge = result.bridge
     criteria.append(
         Criterion(
             "The bridge result for the 15 log counts and 46 listing cells",
-            _MET if bridge is not None and admitted else _NOT_MET,
+            _MET if bridge is not None else _NOT_MET,
             _COMPUTED,
             f"{bridge.status}: {bridge.log_counts_matched} of 15 log counts, "
             f"{bridge.listing_cells_matched} of 46 listing cells"
@@ -10545,7 +12007,10 @@ def _criteria(
         commands = run_record.closeout_commands
         failing = sum(1 for command in commands if command["exit_code"] != 0)
         parts = [
-            f"{_count(len(commands), 'close-out command')} recorded, {failing} with a non-zero exit"
+            (
+                f"{count_phrase(len(commands), 'close-out command')} recorded, {failing} with "
+                "a non-zero exit"
+            )
         ]
         suites = [
             command for command in commands if _module_args(command["argv"], "pytest") is not None
@@ -10609,8 +12074,8 @@ def _criteria(
                 if alone and len(command["nodes"]) != len(expected):
                     agree = False
                     cases += (
-                        f"; {_count(len(command['nodes']), 'case')} recorded, not the subject case "
-                        "alone"
+                        f"; {count_phrase(len(command['nodes']), 'case')} recorded, not the "
+                        "subject case alone"
                     )
                 problem = _pass_problem(label, command["argv"])
                 met = met and agree and command["exit_code"] == 0 and problem is None
@@ -10673,8 +12138,8 @@ def _criteria(
         return (
             bool(nodes) and not failed,
             (
-                f"{_count(nodes.count('passed'), 'synthetic checker case')} passed (synthetic data "
-                "proves the checker only)"
+                f"{count_phrase(nodes.count('passed'), 'synthetic checker case')} passed "
+                "(synthetic data proves the checker only)"
             ),
         )
 
@@ -10827,7 +12292,7 @@ def _withholding_record_keys(program: str) -> Iterator[None]:
             _LOG.warning(
                 "%s: %s records by their keys",
                 program,
-                _count(
+                count_phrase(
                     withheld.count,
                     f"{_RECORD_KEY_LOGGER} message withheld, as it names",
                     f"{_RECORD_KEY_LOGGER} messages withheld, as they name",
@@ -10869,15 +12334,25 @@ def _load_exports(
     default export directory when no reference was admitted.
 
     The copies are made outside the checkout and every directory of ``scratch_outside`` (the
-    reference stores) by :class:`_PrivateCopies`, and removed before returning.
+    reference stores) by :class:`_PrivateCopies`, and removed before returning. The default
+    directory is never read where it, or one of its export names once links are resolved, is or
+    lies inside one of those stores: neither command reads the bytes of a store it did not admit
+    (AAP 0.6.7), so those exports are unavailable, every entry ``None``, as absent files are.
 
     Raises:
         OutputPathError: The temporary directory lies inside the checkout or a store.
         OSError: The copies cannot be made or removed.
     """
+    stores = tuple(scratch_outside)
     if not loader_csvs:
-        return sas_reference.load_sas_exports(paths.sas_exports_dir)
-    with _private_copies((paths.repo_root, *scratch_outside)) as copies:
+        default = paths.sas_exports_dir
+        entries = (default, *(default / name for name in schemas.SAS_EXPORT_FILES))
+        if any(
+            _inside(Path(os.path.realpath(entry)), store) for entry in entries for store in stores
+        ):
+            return dict.fromkeys(schemas.SAS_EXPORT_FILES)
+        return sas_reference.load_sas_exports(default)
+    with _private_copies((paths.repo_root, *stores)) as copies:
         for name, data in loader_csvs.items():
             copies.write("loader", name, data)
         return sas_reference.load_sas_exports(copies.root / "loader")
@@ -10938,6 +12413,14 @@ _GAP_TABLES: Mapping[int, str] = MappingProxyType(
         7: "css_stats.pval and parameter_estimates.Probt",
     }
 )
+#: The gap of a ``css_stats`` cell's stage 4 when SAS's CSS of its BY group lies outside the domain
+#: of a sum of squared deviations (:meth:`_StageInputs.css_in_domain`): no arithmetic claim
+#: stands on it, so the walk names the column and its statement instead of an arithmetic outcome.
+_CSS_DOMAIN_GAP = (
+    "the admitted evidence cannot establish stage 4: summary_sums.css, from output "
+    "out=work._wpct_sums sum=sum css=css uss=uss;, holds no CSS PROC SUMMARY gives the BY "
+    "group's operands"
+)
 
 
 def _python_frames(
@@ -10961,9 +12444,16 @@ def _public_cell(cell: _Cell) -> DifferingCell:
 
 
 def _json_key(values: Mapping[str, object]) -> dict[str, object]:
+    """A cell's key as its evidence record writes it, naming the cell's own key bits.
+
+    An integral float becomes a JSON integer, except negative zero: signed zero counts (AAP
+    0.6.2), so ``-0.0`` stays ``-0.0``, which :func:`_record_key` reads back as the
+    ``0x8000000000000000`` pattern of the cell's key, never as the positive-zero cell's.
+    """
     out: dict[str, object] = {}
     for column, value in values.items():
-        if isinstance(value, float) and value.is_integer():
+        negative_zero = isinstance(value, float) and value == 0 and math.copysign(1.0, value) < 0
+        if isinstance(value, float) and value.is_integer() and not negative_zero:
             out[column] = int(value)
         else:
             out[column] = value
@@ -10978,7 +12468,7 @@ def _findings_from(
         paramcd, atptn = stratum.split("/") if "/" in stratum else ("", "")
         causes = sorted({cause for cause, _ in items})
         ulps = [ulp for _, ulp in items if ulp is not None]
-        detail = f"{_count(len(items), 'cell')}; stage {stage}: {STAGES[stage]}"
+        detail = f"{count_phrase(len(items), 'cell')}; stage {stage}: {STAGES[stage]}"
         if outcome == "logic":
             # A logic cause is fixed in the module listed for its divergence stage (AAP 0.6.5 6c).
             detail += f"; a fix may touch {', '.join(STAGE_MODULES[stage])}"
@@ -11124,10 +12614,11 @@ def _walk_cell(inputs: _StageInputs, cell: _Cell | _LogicCell, last: int) -> tup
     a numeric difference is arithmetic at the last stage and any other difference is one the walk
     found no stage for. Stage 4 of a ``css_stats`` statistic compares the SUMMARY operands and then
     Python's SUM, CSS, USS and statistics with SAS's (:meth:`_StageInputs.summary_outputs`), so the
-    cause tells arithmetic in the sums from arithmetic in a statistic. Stage 6 compares the stage-6
-    values the cell is computed from (:meth:`_StageInputs.stage6`): a p-value whose t or DFE differs
-    is placed at stage 6 and never called distribution arithmetic, and that stage-6 logic claim
-    stays unverifiable for row 9a.
+    cause tells arithmetic in the sums from arithmetic in a statistic; a SAS CSS outside its domain
+    (:meth:`_StageInputs.css_in_domain`) supports no such comparison, and that stage is a gap naming
+    ``summary_sums.css``. Stage 6 compares the stage-6 values the cell is computed from
+    (:meth:`_StageInputs.stage6`): a p-value whose t or DFE differs is placed at stage 6 and never
+    called distribution arithmetic, and that stage-6 logic claim stays unverifiable for row 9a.
     """
     outputs: tuple[str, ...] | None = None
     for stage in range(1, last + 1):
@@ -11136,7 +12627,10 @@ def _walk_cell(inputs: _StageInputs, cell: _Cell | _LogicCell, last: int) -> tup
         identical = inputs.identical(stage, cell)
         if identical is True and stage == 4 == last and cell.entry.table == "css_stats":
             outputs = inputs.summary_outputs(cell.stratum, cell.key)
-            if outputs is None:
+            domain = inputs.css_in_domain(cell.stratum, cell.key)
+            if domain is False:
+                return stage, "gap", _CSS_DOMAIN_GAP
+            if outputs is None or domain is None:
                 identical = None
         if identical is None:
             return (
@@ -11232,6 +12726,67 @@ def recompute_6a(
     return records, _findings_from(groups, revision)
 
 
+def _cell_selector(cell: DifferingCell) -> tuple[Any, ...]:
+    """The identity by which a :class:`DifferingCell` selects a cell for :func:`walk_6b`.
+
+    It is the cell's quantity, field, stratum, aggregate key and bit pair. The key is normalized
+    as keys pair (AAP 0.6.1): a numeric value by its float64 bit pattern, a character value with
+    trailing blanks removed, so the selection is the same however a caller writes a value. A
+    subject-level cell never exposes its key (``None``), so it is identified by the other parts
+    alone: subject-level cells of one quantity, field and stratum that share a bit pair are
+    selected together, and no aggregate cell is selected without its key.
+
+    Raises:
+        TypeError: A key value is neither text nor a real number; the message names its column.
+        ValueError: A numeric key value lies outside the float64 range.
+    """
+    key: frozenset[tuple[str, tuple[str, Any]]] | None = None
+    if cell.key is not None:
+        parts = []
+        for column, value in cell.key.items():
+            if isinstance(value, str):
+                parts.append((str(column), ("char", _trim(value))))
+                continue
+            if isinstance(value, (bool, np.bool_)) or not isinstance(
+                value, (int, float, np.integer, np.floating)
+            ):
+                raise TypeError(f"the differing cell's {column} key value is not text or a number")
+            try:
+                parts.append((str(column), ("num", float_bits(float(value)))))
+            except OverflowError:
+                raise ValueError(
+                    f"the differing cell's {column} key value lies outside the float64 range"
+                ) from None
+        key = frozenset(parts)
+    return (cell.quantity_id, cell.field, cell.stratum, key, cell.sas_pattern, cell.python_pattern)
+
+
+def _walked_frames(frames: Mapping[str, pd.DataFrame]) -> Mapping[str, pd.DataFrame]:
+    """The Python frames the 6b walk reads: an absent Python table is the table without rows.
+
+    An absent table stands as the header-only frame, typed by its export schema, that the
+    production run gives a table without rows (``wpct_f_07_02._dataset``). So every pinned key of
+    each stratum is a missing key of the quantity that compares the table's key set, walked to the
+    stage and outcome it reaches exactly as when the table holds no rows (AAP 0.6.5: the search
+    always finishes), and a stage needing the table reads Python's side as empty, never as an
+    evidence gap. Only the walk reads these frames; the comparison ``run_qualification`` reports
+    keeps the table absent (row 7).
+    """
+    absent = [name for name in _PYTHON_TABLES if not isinstance(frames.get(name), pd.DataFrame)]
+    if not absent:
+        return frames
+    walked = dict(frames)
+    for name in absent:
+        spec = schemas.export_spec(PROGRAM, name)
+        walked[name] = pd.DataFrame(
+            {
+                column: pd.Series(dtype=schemas.COLUMN_DTYPES[spec.column_types[column]])
+                for column in spec.columns
+            }
+        )
+    return walked
+
+
 def walk_6b(
     admitted: AdmittedEvidence,
     python: PythonOutcome | Mapping[str, pd.DataFrame],
@@ -11246,13 +12801,22 @@ def walk_6b(
     When every stage agrees, a numeric difference is arithmetic at the last stage checked (residue
     at most 4 ULPs, numeric above) and a count, code, flag or missingness difference ends with
     the statement that the walk found no stage (outcome ``none``). A stage the admitted evidence
-    cannot establish is a gap naming the table and the SAS statement that would produce it. By
-    default the walk covers every numeric cell :func:`recompute_6a` does not locate, every
+    cannot establish is a gap naming the table and the SAS statement that would produce it, and so
+    is stage 4 of a ``css_stats`` cell whose SAS CSS lies outside its domain (``summary_sums.css``,
+    never arithmetic). By default the walk covers every numeric cell :func:`recompute_6a` does not locate, every
     discrete difference and every missing, extra or duplicated key of a pinned stratum (row 7),
-    attributed to the quantity that compares its table's key set; ``differing`` restricts it to
-    those numeric cells.
+    attributed to the quantity that compares its table's key set. An absent Python table is walked
+    as a table without rows (:func:`_walked_frames`), so each of its pinned keys is such a missing
+    key. ``differing`` restricts the walk to those numeric cells, each selected by its quantity,
+    field, stratum, aggregate key and bit pair (:func:`_cell_selector`), so another key that
+    shares the bit pair is never walked with it.
+
+    Raises:
+        TypeError: ``python`` is a failed run, or a ``differing`` key value is not text or a
+            number.
+        ValueError: A ``differing`` numeric key value lies outside the float64 range.
     """
-    frames = _python_frames(python)
+    frames = _walked_frames(_python_frames(python))
     inputs = _StageInputs(admitted, frames)
     revision = provenance.head_commit()
     outcome_of_comparison = _comparison(admitted, frames)
@@ -11261,21 +12825,11 @@ def walk_6b(
         cells = [cell for cell in outcome_of_comparison.cells if _locate_6a(inputs, cell) is None]
         cells.extend(outcome_of_comparison.logic_cells)
     else:
-        wanted = {
-            (cell.quantity_id, cell.field, cell.stratum, cell.sas_pattern, cell.python_pattern)
-            for cell in differing
-        }
+        wanted = {_cell_selector(cell) for cell in differing}
         cells = [
             cell
             for cell in outcome_of_comparison.cells
-            if (
-                cell.entry.quantity_id,
-                cell.field,
-                cell.stratum,
-                cell.sas_pattern,
-                cell.python_pattern,
-            )
-            in wanted
+            if _cell_selector(_public_cell(cell)) in wanted
         ]
     groups: dict[tuple[str, str, int, str], list[tuple[str, int | None]]] = {}
     for cell in cells:
@@ -11309,20 +12863,23 @@ def write_triage_outputs(
     into ``<attempt>/triage/``. The JSON is a deterministic list with sorted keys, ASCII, and a
     trailing newline; the CSV is ASCII.
 
-    Before anything is written, every record must pass the evidence-record schema, and the CSV
-    bytes about to be written must pass the admission rules of the findings
-    (:func:`_parse_findings`) against the secret values of the environment and
-    ``subject_values``, the ``STUDYID`` and ``USUBJID`` values of the admitted external store
-    (``AdmittedEvidence.subject_values``), so the writer emits only rows admission accepts and no
-    protected text.
+    Before anything is written, every record must pass the evidence-record schema with a key
+    that names a pinned stratum, and the protected values, the secret values of the environment
+    and ``subject_values``, the ``STUDYID`` and ``USUBJID`` values of the admitted external store
+    (``AdmittedEvidence.subject_values``), are sought in both outputs: in the JSON bytes about to
+    be written, in any byte form, as admission's subject scan reads the committed evidence file
+    (:meth:`ProtectedValues.held_by`), and in the CSV bytes under the admission rules of the
+    findings (:func:`_parse_findings`). So the writer emits only records and rows admission
+    accepts and no protected text, whichever record key or finding field would carry it.
 
     Raises:
         OutputPathError: The directory lies inside the checkout, or a file already exists or
             cannot be created safely, and then the message names both outputs.
         OSError: Any other failure to create or write either file; the message names both outputs.
         TypeError: A finding is not a :class:`TriageFinding`.
-        ValueError: An evidence record or a finding breaks its schema, or a finding's cause or
-            detail holds a protected value; the message names the rule, never the text.
+        ValueError: An evidence record or a finding breaks its schema, a record's key names no
+            pinned stratum, the evidence JSON holds a protected value, or a finding's cause or
+            detail holds one; the message names the rule, never the text.
     """
     target = Path(os.path.abspath(directory))
     checkout = RepoPaths.checkout().repo_root.resolve()
@@ -11336,16 +12893,28 @@ def write_triage_outputs(
         raise OutputPathError(
             target, resolved, "triage outputs are never written inside the checkout"
         )
+    protected = ProtectedValues.of(_secret_values(), subject_values)
     for record in records:
         problem = _record_problem(dict(record))
         if problem is not None:
             raise ValueError(f"an evidence record is invalid: {problem}")
+        # Every aggregate key leads with its stratum, and every admitted cell lies in a pinned one.
+        entry = _ENTRY_BY_ID[record["quantity_id"]]
+        columns = _PARAMETER_KEY if entry.table == "parameter_estimates" else entry.key
+        key = _record_key(entry, record["key"])
+        if key is None or _key_stratum(columns, key) not in _STRATUM_LABELS:
+            raise ValueError("an evidence record is invalid: its key names no pinned stratum")
     ordered = sorted(
         (dict(record) for record in records), key=lambda record: json.dumps(record, sort_keys=True)
     )
     evidence = (json.dumps(ordered, sort_keys=True, ensure_ascii=True, indent=2) + "\n").encode(
         "ascii"
     )
+    if protected.held_by(evidence):
+        raise ValueError(
+            "the evidence records are invalid: their JSON holds a secret or a subject value "
+            "(text not shown)"
+        )
     if not all(isinstance(finding, TriageFinding) for finding in findings):
         raise TypeError("every triage finding must be a TriageFinding")
     rows = [
@@ -11357,9 +12926,7 @@ def write_triage_outputs(
         raise ValueError(
             "the triage findings are invalid: a field holds a character outside ASCII"
         ) from None
-    _, problems = _parse_findings(
-        table, protected=ProtectedValues.of(_secret_values(), subject_values)
-    )
+    _, problems = _parse_findings(table, protected=protected)
     if problems:
         raise ValueError(f"the triage findings are invalid: {'; '.join(problems)}")
     evidence_path, findings_path = _create_exclusive_together(
@@ -11802,15 +13369,15 @@ def _sas_value_cell(
         if subject.status != "admitted":
             # Unread evidence has no per-stratum counts: the indexed figures, then the reason.
             return _md(
-                f"{subject.role}, SHA-256 {subject.sha256}, {_count(subject.rows, 'row')} as "
+                f"{subject.role}, SHA-256 {subject.sha256}, {count_phrase(subject.rows, 'row')} as "
                 "indexed; "
                 f"per-stratum counts unavailable; {subject.status}: "
                 f"{quantity.not_evaluated_reason or 'the external store was not admitted'}"
             )
         strata = ", ".join(f"{label}: {rows}" for label, rows in subject.strata_rows)
         return _md(
-            f"{subject.role}, SHA-256 {subject.sha256}, {_count(subject.rows, 'row')} ({strata}); "
-            f"{subject.status}"
+            f"{subject.role}, SHA-256 {subject.sha256}, {count_phrase(subject.rows, 'row')} "
+            f"({strata}); {subject.status}"
         )
     if quantity.first_key_value is None:
         return _md(quantity.not_evaluated_reason or "no SAS value")
@@ -11940,20 +13507,26 @@ def _introduction(result: QualificationResult) -> str:
         "file."
     )
     compared = sum(quantity.evaluated for quantity in result.quantities)
+    # Aliasing evidence that was not admitted leaves the rest of the evidence admitted.
+    apart = (
+        ", apart from aliasing evidence the findings below name,"
+        if result.aliasing_evidence_reasons
+        else ""
+    )
     if result.row == "0":
         done = (
             "In this run the run record decided BLOCKED, so no reference file was opened, no SAS "
             "evidence was admitted and no quantity was compared."
         )
-    elif not result.admitted:
+    elif not result.references_admitted:
         done = (
             "In this run no SAS evidence was admitted, so no quantity was compared; the findings "
             "below say why."
         )
     elif compared == 0:
         done = (
-            "In this run the SAS evidence was admitted, but no quantity was compared; the coverage "
-            "map says why for each entry."
+            f"In this run the SAS evidence was admitted{apart or ','} but no quantity was "
+            "compared; the coverage map says why for each entry."
         )
     else:
         rest = (
@@ -11961,14 +13534,20 @@ def _introduction(result: QualificationResult) -> str:
             if compared == len(result.quantities)
             else "; the coverage map says why for each entry that was not."
         )
-        quantities = _count(
+        quantities = count_phrase(
             compared,
             f"of {len(result.quantities)} in-scope quantities was compared",
             f"of {len(result.quantities)} in-scope quantities were compared",
         )
         done = (
-            f"In this run the SAS evidence was admitted and {quantities} keyed, in both directions "
-            f"and bit for bit{rest}"
+            f"In this run the SAS evidence was admitted{apart} and {quantities} keyed, in both "
+            f"directions and bit for bit{rest}"
+        )
+    if result.references_admitted and result.unestablished_aliasing:
+        strata = ", ".join(label for label, _reason in result.unestablished_aliasing)
+        done += (
+            f" The SAS aliasing of {strata} is unestablished, so ALIASED was not compared there "
+            f"and the verdict is BLOCKED (row {result.row})."
         )
     return f"{how} {done}"
 
@@ -12107,8 +13686,8 @@ def _qualification_section(
             lines.append(
                 f"- {_code(finding.quantity_id)} {finding.paramcd}/{finding.atptn}: stage "
                 f"{finding.stage} ({_md(STAGES[finding.stage])}), {finding.outcome}, "
-                f"{_count(finding.cells, 'cell')}, maximum ULP {_statistic(finding.ulp_max)}: "
-                f"{_md(finding.cause)}"
+                f"{count_phrase(finding.cells, 'cell')}, maximum ULP "
+                f"{_statistic(finding.ulp_max)}: {_md(finding.cause)}"
             )
     else:
         lines.append("No triage finding is admitted.")
@@ -12368,17 +13947,34 @@ def write_qualification_report(
     of both default runs, the 07.02 run reused, with the admitted loader CSVs (private copies of
     verified bytes) or the default export directory. When they cannot be rendered fresh, because
     the 07.02 run raised or an input of 07.07 cannot be read, they are carried byte for byte from
-    ``git show HEAD:python/wpct/reports/equivalence_report.md`` and the section says so. The text
-    is deterministic: no wall-clock time and no absolute path. ``references`` is the
-    ``--references`` path as given; the private copies of the loader CSVs lie outside it, the
-    ``external_evidence`` store and the checkout.
+    ``git show HEAD:python/wpct/reports/equivalence_report.md`` and the section says so, and that
+    the current tolerance result is unavailable and why, whatever tolerance result ``result``
+    carries. The text is deterministic: no wall-clock time and no absolute path. ``references``
+    is the ``--references`` path as given; the private copies of the loader CSVs lie outside it,
+    the ``external_evidence`` store and the checkout.
+
+    The preconditions of ``--report`` hold for every caller and are checked first, before anything
+    is rendered, copied or opened (AAP 0.4.5, 0.6.4): the report file is neither inside
+    ``references`` nor inside ``external_evidence``; ``run_record`` is present, valid and holds
+    no subject value of the store ``result`` admitted, whatever record the run was given; and
+    its tested revision is ``HEAD``.
 
     Raises:
-        OutputPathError: The write guard refuses the report path, or the temporary directory for
-            the private copies lies inside the checkout or a store.
+        OutputPathError: The report path is or lies inside ``references`` or
+            ``external_evidence``; ``run_record`` is missing, fails validation or holds a subject
+            value of the admitted store; it names no tested revision, git cannot give ``HEAD`` or
+            ``HEAD`` differs from it; the write guard refuses the report path; or the temporary
+            directory for the private copies lies inside the checkout or a store.
         OSError: The report cannot be written, or the carried report cannot be read from git.
     """
     paths = RepoPaths.checkout() if paths is None else paths
+    refusal = _report_refusal(references, external_evidence, paths)
+    if refusal is None:
+        refusal = _record_refusal(run_record, result)
+    if refusal is None and run_record is not None:
+        refusal = _revision_refusal(run_record, paths)
+    if refusal is not None:
+        raise OutputPathError(paths.report_file, os.path.realpath(paths.report_file), refusal)
     existing, comparisons, carried = _existing_sections(
         outcome, result.loader_csvs, paths, (references, external_evidence)
     )
@@ -12387,9 +13983,13 @@ def write_qualification_report(
         if blob is None:
             raise OSError("the committed report cannot be read from HEAD for the carried sections")
         existing = _strip_section(blob.decode("utf-8"))
+        # Carried sections are no fresh result, so the section says why the current tolerance
+        # result is unavailable: counts a caller attached for --json are not shown beside them,
+        # and the verdict criterion is refreshed without them (AAP 0.4.5).
+        result = _with_tolerance(result, None, run_record)
     else:
         result = _with_tolerance(result, compare.count_statuses(comparisons[PROGRAM]), run_record)
-    if references is None or not result.admitted:
+    if references is None or not result.references_admitted:
         shown = "none admitted"
     else:
         role = "the --references directory (outside the checkout)"
@@ -12611,22 +14211,90 @@ def _inside(path: Path, root: str | os.PathLike[str] | None) -> bool:
     return path == container or path.is_relative_to(container)
 
 
-def _report_refusal(args: argparse.Namespace, paths: RepoPaths) -> str | None:
-    """Why the report destination is refused before any work, or None (AAP 0.6.4).
+def _report_refusal(
+    references: str | os.PathLike[str] | None,
+    external_evidence: str | os.PathLike[str] | None,
+    paths: RepoPaths,
+) -> str | None:
+    """Why the report destination is refused, or None (AAP 0.6.4).
 
     ``qualify`` never writes into either reference store, so the fixed report file may neither be
-    nor lie inside ``--references`` or ``--external-evidence``, compared once links are resolved.
+    nor lie inside ``references`` (``--references``) or ``external_evidence``
+    (``--external-evidence``), compared once links are resolved. The command line asks before any
+    work, and :func:`write_qualification_report` asks again before it renders or opens anything.
     """
     try:
         resolved = Path(os.path.abspath(paths.report_file)).resolve()
         for option, root in (
-            ("--references", args.references),
-            ("--external-evidence", args.external_evidence),
+            ("--references", references),
+            ("--external-evidence", external_evidence),
         ):
             if _inside(resolved, root):
                 return f"the report destination lies inside {option}"
     except (OSError, RuntimeError):
         return "the report destination or a reference store cannot be resolved"
+    return None
+
+
+def _record_refusal(run_record: RunRecord | None, result: QualificationResult) -> str | None:
+    """Why ``run_record`` cannot stand behind a report, or None (AAP 0.4.5, 0.8.3).
+
+    A report needs a run record that passes :func:`_run_record_problem` against the protections of
+    ``result`` (``result.protected``): the check :func:`run_qualification` makes of the record it
+    ran with, made here of the record the report is written from, which the run may never have
+    seen. A record built without validation is validated here. A run whose own record was refused
+    (``result.run_record_problem``) gives no report either.
+    """
+    if not isinstance(run_record, RunRecord):
+        return "the report needs a validated run record (--run-record), and none was given"
+    return _run_record_problem(run_record, result.protected) or result.run_record_problem
+
+
+def _run_record_problem(run_record: RunRecord, protected: ProtectedValues | None) -> str | None:
+    """Why ``run_record`` is invalid, or None (AAP 0.8.3): it fails :func:`validate_run_record`
+    with the secret values the environment holds and the subject values of ``protected``, the
+    admitted store's ``STUDYID`` and ``USUBJID`` values (:attr:`QualificationResult.protected`).
+
+    Each byte form ``protected`` keeps of a subject value (:func:`protected_value_forms`) is
+    sought as the text it reads as in UTF-8, ``surrogateescape`` kept: the value itself, or its
+    JSON-escaped or Latin-1 form, each under the whole-token rule of :func:`validate_run_record`.
+    With ``protected`` None, or no store read, the subject part is vacuous.
+    """
+    subjects = (
+        ()
+        if protected is None
+        else tuple(form.decode("utf-8", "surrogateescape") for form in protected.subject_forms)
+    )
+    data = run_record.data
+    try:
+        validate_run_record(
+            dict(data) if isinstance(data, Mapping) else data,
+            secrets=_secret_values(),
+            subject_values=subjects,
+        )
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def _revision_refusal(run_record: RunRecord, paths: RepoPaths) -> str | None:
+    """Why a report from ``run_record`` cannot be bound to ``HEAD``, or None (AAP 0.4.5, 0.7.3):
+    the record names no tested revision (``closeout.tested_sha``), git cannot give ``HEAD``, or
+    ``HEAD`` differs from it. The command line asks once the record is read, before the run, and
+    :func:`write_qualification_report` asks again before it renders or opens anything."""
+    if run_record.tested_sha is None:
+        return (
+            "the run record names no tested revision (closeout.tested_sha), so the report "
+            "cannot be bound to HEAD"
+        )
+    head, problem = resolve_head(paths.repo_root)
+    if head is None:
+        return (
+            "HEAD cannot be determined, so it cannot be checked against the run record's "
+            f"tested revision: {problem}"
+        )
+    if run_record.tested_sha != head:
+        return "HEAD differs from the run record's tested revision"
     return None
 
 
@@ -12784,7 +14452,7 @@ def _main(argv: Sequence[str] | None) -> int:
     paths = RepoPaths.checkout()
     run_record = None
     if args.report:
-        refusal = _report_refusal(args, paths)
+        refusal = _report_refusal(args.references, args.external_evidence, paths)
         if refusal is not None:
             return _fail(refusal)
         try:
@@ -12793,19 +14461,9 @@ def _main(argv: Sequence[str] | None) -> int:
             return _fail(str(exc))
         # The tested revision needs only the run record and git, so a report that cannot be bound
         # to HEAD is refused here, before any verdict is printed (AAP 0.4.5, 0.7.3).
-        if run_record.tested_sha is None:
-            return _fail(
-                "the run record names no tested revision (closeout.tested_sha), so the report "
-                "cannot be bound to HEAD"
-            )
-        head, problem = resolve_head(paths.repo_root)
-        if head is None:
-            return _fail(
-                "HEAD cannot be determined, so it cannot be checked against the run record's "
-                f"tested revision: {problem}"
-            )
-        if run_record.tested_sha != head:
-            return _fail("HEAD differs from the run record's tested revision")
+        refusal = _revision_refusal(run_record, paths)
+        if refusal is not None:
+            return _fail(refusal)
     if args.json_path is not None:
         refusal = _json_refusal(args.json_path, args, paths)
         if refusal is not None:
