@@ -21325,6 +21325,256 @@ def test_oda_driver_hands_over_no_job_spec_file_and_records_only_an_admitted_hos
         assert [(op["op"], op["ok"]) for op in record["operations"]] == [("connect", False)]
 
 
+#: The session home the slow stand-in session reports; its last segment, the session account,
+#: stands in no other text of the run, so no record is withheld for holding it.
+_SLOW_PROBE_HOME = "/home/oda-standin-t01"
+#: The setup job's environment records as the driver parses them (``_Worker.setup``).
+_SLOW_PROBE_SETUP_LOG = "\n".join(
+    [
+        f"NOTE: (WPCT ODA) HOME={_SLOW_PROBE_HOME}",
+        "NOTE: (WPCT ODA) SYSVLONG=9.04.01M9P060525 SYSENCODING=utf-8 SYSHOSTNAME=standin-host-01",
+        "NOTE: (WPCT ODA) ENCODING=UTF-8 LOCALE=EN_US",
+        "NOTE: (WPCT ODA) OBS=9223372036854775807 SYSCC=0",
+    ]
+)
+#: A stand-in saspy ``SASsession`` that opens, answers the setup job with its environment
+#: records and sleeps far past any deadline in the probe job; no other job is expected.
+_SLOW_PROBE_SESSION = (
+    "import time\n\n\n"
+    "class SASsession:\n"
+    "    def __init__(self, cfgname='', **options):\n"
+    "        self.SASpid = 4242\n\n"
+    "    def submit(self, code, results='TEXT'):\n"
+    "        if 'HOME=%sysget(HOME)' in code:\n"
+    f"            return {{'LOG': {_SLOW_PROBE_SETUP_LOG!r}, 'LST': ''}}\n"
+    "        if 'Probe finished with SYSCC' in code:\n"
+    "            time.sleep(120)\n"
+    "        raise RuntimeError('the stand-in session expects only the setup and probe jobs')\n\n"
+    "    def endsas(self):\n"
+    "        self.SASpid = None\n"
+)
+
+
+def test_oda_driver_keeps_the_completed_setup_job_of_a_timed_out_probe(
+    tmp_path: Path, repo_paths: RepoPaths
+) -> None:
+    """A probe run as the operator runs it, whose stand-in session completes the setup job and
+    outlasts ``--timeout-seconds 1`` in the probe job: the parent stops the worker before it hands
+    its record over, records the timed-out operation with status ``timed out`` and exit 2, and
+    keeps the completed setup job's duration in ``jobs``, equal to the one its operation recorded
+    (AAP 0.5.5)."""
+    site = tmp_path / "site"
+    (site / "saspy").mkdir(parents=True)
+    pin = next(pin for pin in qualify.requirement_pins(repo_paths) if pin.name == "saspy")
+    version = pin.specifier.removeprefix("==") if pin.specifier.startswith("==") else "5.999"
+    assert pin.admits(version)
+    metadata = site / f"saspy-{version}.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: saspy\nVersion: {version}\n", encoding="utf-8"
+    )
+    java = tmp_path / "bin" / "java"
+    java.parent.mkdir()
+    java.write_text("#!/bin/sh\necho 'openjdk version \"17.0.2\" 2022-01-18' >&2\n", encoding="utf-8")
+    java.chmod(0o755)
+    config = {
+        "java": str(java),
+        "iomhost": [_ADMITTED_HOST],
+        "iomport": 8591,
+        "authkey": "oda",
+        "encoding": "utf-8",
+    }
+    (site / "saspy" / "__init__.py").write_text(_SLOW_PROBE_SESSION, encoding="utf-8")
+    (site / "saspy" / "sasbase.py").write_text(
+        _STAND_IN_SASPY["sasbase.py"].format(config=config), encoding="utf-8"
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    authinfo = home / ".authinfo"
+    authinfo.write_text("synthetic stand-in, never read\n", encoding="utf-8")
+    authinfo.chmod(0o600)
+    root = tmp_path / "wpct-oda-timeout"
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "reference/sas_capture/oda_driver.py",
+            "--mode",
+            "probe",
+            "--work-dir",
+            str(root),
+            "--attempt-id",
+            "probe-timeout-01",
+            "--timeout-seconds",
+            "1",
+        ],
+        cwd=repo_paths.project_dir,
+        env={
+            **_subprocess_env(),
+            "SODA_USER": _SYNTHETIC_USER,
+            "SODA_PASSWORD": _SYNTHETIC_PASSWORD,
+            "SODA_IOM_HOST": _ADMITTED_HOST,
+            "HOME": str(home),
+            "PYTHONPATH": str(site),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+
+    assert completed.returncode == _STOP, completed.stdout + completed.stderr
+    attempt = root / "probe-timeout-01"
+    # The worker was stopped before its result handoff, so only the parent's record holds the job.
+    assert not (attempt / "worker_result.json").exists()
+    record = json.loads((attempt / "capture_result.json").read_text(encoding="utf-8"))
+    assert (record["status"], record["timed_out"], record["exit_code"]) == (
+        "timed out",
+        "submit:probe",
+        _STOP,
+    )
+    assert [(op["op"], op["ok"]) for op in record["operations"]] == [
+        ("connect", True),
+        ("submit:setup", True),
+    ]
+    setup = record["operations"][1]["seconds"]
+    assert isinstance(setup, (int, float)) and setup >= 0
+    assert record["jobs"] == {"setup": setup}
+
+
+#: Runs the ODA driver's ``_keep_completed_jobs`` (the driver's path is argv[1]) in a fresh
+#: interpreter, so the test process never imports the driver. Each case of argv[2] gives the worker
+#: record ``_execute`` merged (``{}`` when none was recovered) and the supervision's operations; the
+#: stand-in run's ``jobs`` start as that merge left them, the record's own. Per case it prints the
+#: jobs kept.
+_KEPT_JOBS_SCRIPT = r"""
+import importlib.util, json, sys
+from types import SimpleNamespace
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+
+kept = {}
+for name, (worker, operations) in json.loads(sys.argv[2]).items():
+    run = SimpleNamespace(record={"jobs": dict(worker.get("jobs", {}))})
+    driver._keep_completed_jobs(run, worker, operations)
+    kept[name] = run.record["jobs"]
+print(json.dumps(kept))
+"""
+
+
+def _ended(op: str, seconds: object, ok: object = True) -> dict[str, object]:
+    """An operation as the supervision records its end event (``_supervise``)."""
+    return {"op": op, "ok": ok, "seconds": seconds, "error": None}
+
+
+#: Per case: the worker record merged, the supervision's operations and the jobs kept. ``digests``
+#: and ``sizes`` are submitted more than once, so they complete again after a checkpoint; a
+#: checkpoint's ``capabilities`` stands for a job whose end event the supervision did not keep.
+_KEPT_JOB_CASES = MappingProxyType(
+    {
+        "final_completed": (
+            {"status": "completed", "jobs": {"setup": 0.25, "digests": 2.5}},
+            [
+                _ended("submit:setup", 0.375),
+                _ended("submit:digests", 1.0),
+                _ended("submit:digests", 1.75),
+                _ended("submit:probe", 0.5),
+            ],
+            {"setup": 0.25, "digests": 2.5, "probe": 0.5},
+        ),
+        "final_failed": (
+            {"status": "failed", "jobs": {"setup": 0.25}},
+            [_ended("submit:setup", 0.375), _ended("submit:control", 3.0)],
+            {"setup": 0.25, "control": 3.0},
+        ),
+        "checkpoint_uploaded": (
+            {"status": "uploaded", "jobs": {"setup": 0.25, "capabilities": 0.5, "digests": 1.0}},
+            [
+                _ended("submit:setup", 0.25),
+                _ended("submit:digests", 1.0),
+                _ended("submit:control", 3.0),
+                _ended("submit:digests", 1.75),
+            ],
+            {"setup": 0.25, "capabilities": 0.5, "digests": 1.75, "control": 3.0},
+        ),
+        "checkpoint_downloaded": (
+            {"status": "downloaded", "jobs": {"sizes": 0.5}},
+            [
+                _ended("submit:sizes", 0.5),
+                _ended("submit:hex16", 4.0),
+                _ended("submit:sizes", 0.625),
+            ],
+            {"sizes": 0.625, "hex16": 4.0},
+        ),
+        "no_record": (
+            {},
+            [
+                _ended("connect", 1.0),
+                _ended("submit:setup", 0.25),
+                _ended("submit:digests", 1.0),
+                _ended("submit:digests", 1.75),
+            ],
+            {"setup": 0.25, "digests": 1.75},
+        ),
+        "ignored": (
+            {"status": "uploaded", "jobs": {"probe": 0.5}},
+            [
+                _ended("submit:setup", 0.25),
+                _ended("submit:probe", 2.0, ok=False),
+                _ended("submit:probe", 1.0, ok="yes"),
+                _ended("submit:probe", float("nan")),
+                _ended("submit:probe", float("inf")),
+                _ended("submit:probe", -1.0),
+                _ended("submit:probe", True),
+                _ended("submit:probe", "1.0"),
+                _ended("submit:probe", None),
+                _ended("submit:", 1.0),
+                _ended("upload:advs.xpt", 1.0),
+                {"ok": True, "seconds": 1.0},
+                {"op": "submit:probe", "seconds": 1.0},
+            ],
+            {"probe": 0.5, "setup": 0.25},
+        ),
+    }
+)
+
+
+@pytest.fixture(scope="module")
+def kept_jobs(repo_paths: RepoPaths) -> dict[str, Any]:
+    """Every case of ``_KEPT_JOB_CASES`` through ``_KEPT_JOBS_SCRIPT``, run once."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    cases = {name: case[:2] for name, case in _KEPT_JOB_CASES.items()}
+    completed = subprocess.run(
+        [sys.executable, "-c", _KEPT_JOBS_SCRIPT, str(driver), json.dumps(cases)],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+@pytest.mark.parametrize("case", list(_KEPT_JOB_CASES))
+def test_oda_driver_keeps_each_completed_job_from_the_record_that_holds_it_last(
+    case: str, kept_jobs: dict[str, Any]
+) -> None:
+    """``jobs`` takes a job's duration first from the worker's final record, then from the
+    supervision's latest completion of it, and only last from a checkpoint: a final record keeps
+    its durations and gains the jobs it lacks, a later completion replaces a checkpoint's duration,
+    no record takes every completion, and an operation that failed or holds no finite,
+    non-negative duration of a named job is never kept (AAP 0.5.5)."""
+    assert kept_jobs[case] == _KEPT_JOB_CASES[case][2]
+
+
 #: Runs one ``_WorkerTree.signal`` per case of argv[2] in a fresh interpreter (the driver's path is
 #: argv[1]), against a stand-in ``/proc`` and stand-in signal calls: nothing real is signalled.
 #: The stand-in worker is pid 4242, spawned with start time 1 and leading group 4242. A case gives

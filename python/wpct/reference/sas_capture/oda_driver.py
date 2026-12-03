@@ -74,6 +74,7 @@ import hashlib
 import importlib.metadata
 import io
 import json
+import math
 import os
 import platform
 import re
@@ -6944,6 +6945,51 @@ def _worker_record(run: _Run) -> dict[str, Any]:
     return {}
 
 
+def _completed_jobs(operations: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+    """The duration of each job the supervision saw complete, by job name.
+
+    A completed job is an operation ``submit:<job>`` with a job name that ended ``ok`` with
+    ``seconds`` a finite, non-negative number (never a bool); a later completion of a job replaces
+    an earlier one, as in :meth:`_Worker.op`. A worker stopped before its final record takes a
+    job's latest completion (a deadline, an interruption, a crash) leaves that duration in these
+    operations only.
+    """
+    jobs: dict[str, float] = {}
+    for operation in operations:
+        op, seconds = str(operation.get("op", "")), operation.get("seconds")
+        job = op[len("submit:") :] if op.startswith("submit:") else ""
+        number = isinstance(seconds, (int, float)) and not isinstance(seconds, bool)
+        if (
+            job
+            and operation.get("ok") is True
+            and number
+            # An int is finite whatever its size, which math.isfinite could not convert.
+            and (isinstance(seconds, int) or math.isfinite(seconds))
+            and seconds >= 0
+        ):
+            jobs[job] = seconds
+    return jobs
+
+
+def _keep_completed_jobs(
+    run: _Run, worker: Mapping[str, Any], operations: Sequence[Mapping[str, Any]]
+) -> None:
+    """Keep in the run's ``jobs`` each job the supervision saw complete (:func:`_completed_jobs`).
+
+    ``worker`` is the record :func:`_merge_worker` merged. The worker's final record (its
+    worker_result.json) took every job the worker completed, so its durations stand and a job it
+    lacks is only added. A checkpoint (a state of ``_WORKER_CHECKPOINTS``) holds the jobs as they
+    stood before the operations after it, and an absent record (``{}``) holds none, so there each
+    job's latest completion replaces the recorded duration, as in :meth:`_Worker.op`.
+    """
+    completed = _completed_jobs(operations)
+    if worker and worker.get("status") not in _WORKER_CHECKPOINTS:
+        for job, seconds in completed.items():
+            run.record["jobs"].setdefault(job, seconds)
+    else:
+        run.record["jobs"].update(completed)
+
+
 def _merge_worker(run: _Run, worker: Mapping[str, Any]) -> None:
     """Merge the worker's record; a field it leaves empty never empties one already recorded."""
     if worker.get("uploads"):
@@ -7007,7 +7053,10 @@ def _execute(run: _Run) -> int:
     on a pipe and the work root and the attempt directory as the descriptors this run holds
     (:func:`_supervise`). It continues the record written, scanned, to capture_result.json just
     before the spawn, which shows this attempt running. Once supervision ends, returning or
-    raising, the session home the worker announced guards the parent too (:func:`_take_session`).
+    raising, the session home the worker announced guards the parent too (:func:`_take_session`),
+    the worker's record is merged (:func:`_merge_worker`) and the jobs the supervision saw complete
+    are kept (:func:`_keep_completed_jobs`). A job's duration comes first from the worker's final
+    record, then from the supervision's latest completion of it, and only last from a checkpoint.
     A probe's redactor first takes the subject values of advs.xpt at ``HEAD``
     (:func:`_probe_subjects`), as another run's took those of its snapshot
     (:func:`_prepare_inputs`), so the errors the worker relays are screened for them as well.
@@ -7028,11 +7077,14 @@ def _execute(run: _Run) -> int:
         _take_session(run, seen)
         # The terminal record written for this failure must keep what the worker had recorded.
         try:
-            _merge_worker(run, _worker_record(run))
+            worker = _worker_record(run)
+            _merge_worker(run, worker)
         except Exception as exc:  # noqa: BLE001 - the supervision's own failure is the one raised
+            worker = {}
             run.record["reasons"].append(
                 run.redactor.message(f"the worker's record could not be recovered: {exc}")
             )
+        _keep_completed_jobs(run, worker, seen.operations)
         raise
     _take_session(run, seen)
     run.record["finished_utc"] = _utc_now()
@@ -7043,6 +7095,7 @@ def _execute(run: _Run) -> int:
             run.record["environment"][key] = seen.info[key]
     worker = _worker_record(run)
     _merge_worker(run, worker)
+    _keep_completed_jobs(run, worker, seen.operations)
     run.record["reasons"].extend(run.redactor.message(error) for error in seen.errors)
     if seen.timed_out is not None:
         run.record["status"] = "timed out"
