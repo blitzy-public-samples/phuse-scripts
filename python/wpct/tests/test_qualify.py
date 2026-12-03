@@ -70,6 +70,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import urllib.parse
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -838,9 +839,11 @@ class FixtureRepository:
     adds. ``baseline``, when present, is the checkout's ``HEAD`` tree with the launcher RUNBOOK
     section 11 starts from: the committed section 11 hunks reverse-applied by ``git apply`` to the
     ``HEAD`` launcher. ``head``, the fixture's ``git_sha_tested`` and the repository's ``HEAD``,
-    has the checkout's ``HEAD`` tree and ``baseline`` (or the checkout's ``HEAD``) as its parent.
-    The checkout's ``HEAD`` cannot serve: no commit of its history has the launcher section 11
-    starts from, so the diff it records has no baseline revision there (AAP 0.5.5, 0.5.8).
+    has the checkout's ``HEAD`` tree and ``baseline`` (or the checkout's ``HEAD``) as its parent,
+    or no parent at all for an orphan. The fixture's own baseline commit is the most recent
+    commit that sets the launcher section 11 starts from, so the binding it tests never depends
+    on which commits of the checkout's history carry that launcher; an orphan ``head`` has no
+    ancestor that does, whatever that history holds (AAP 0.5.5, 0.5.8).
     """
 
     git_dir: Path
@@ -903,10 +906,11 @@ def _fixture_object(git_dir: Path | None, work_tree: Path, *args: str, **options
 
 
 def build_fixture_repository(
-    directory: Path, repo_root: Path, *, baseline: bool
+    directory: Path, repo_root: Path, *, baseline: bool, orphan: bool = False
 ) -> FixtureRepository:
     """Build a :class:`FixtureRepository` under the empty ``directory`` for the checkout at
-    ``repo_root``, with the RUNBOOK section 11 baseline commit when ``baseline`` is true.
+    ``repo_root``, with the RUNBOOK section 11 baseline commit when ``baseline`` is true, and with
+    a capture commit that has no parent when ``orphan`` is true.
 
     Writes happen only under ``directory``: the checkout is read through ``rev-parse`` and
     ``cat-file`` with no repository variable inherited, and the alternates file only lets the new
@@ -951,13 +955,13 @@ def build_fixture_repository(
             "WPCT synthetic fixture: the baseline launcher RUNBOOK section 11 starts from",
             tree,
         )
+    assert not (baseline and orphan), "an orphan capture commit has no baseline commit below it"
     head = _fixture_object(
         git_dir,
         repo_root,
         "commit-tree",
         "--no-gpg-sign",
-        "-p",
-        parent,
+        *(() if orphan else ("-p", parent)),
         "-m",
         "WPCT synthetic fixture: the capture revision, with the checkout's HEAD tree",
         f"{checkout_head}^{{tree}}",
@@ -5495,6 +5499,142 @@ def test_control_acceptance_without_memory_files_writes_no_named_copy(
     assert _entries(scratch) == []
 
 
+#: One line put above the first line of a shipped text: every pinned line of it moves down by one.
+_MOVED_DOWN = b"* one line above the shipped text;\n"
+#: The self-check failure of a shipped log whose pinned lines moved down by one.
+_UNPINNED_LOG = "the scanner does not reproduce the pinned log line 32"
+#: The self-check failure of a shipped listing whose pinned lines moved down by one.
+_UNPINNED_LISTING = "the scanner does not reproduce the pinned listing tables"
+
+
+def _shipped_history(
+    repo_paths: RepoPaths, *, log: bytes = b"", listing: bytes = b""
+) -> qualify.HistoricalReferences:
+    """The checkout's shipped 2016 log and listing as given bytes, ``log`` and ``listing`` put
+    above their first lines."""
+    return qualify.HistoricalReferences(
+        log=log + repo_paths.log_file(PROGRAM_07_02).read_bytes(),
+        listing=listing + repo_paths.listing_file(PROGRAM_07_02).read_bytes(),
+    )
+
+
+@pytest.mark.parametrize(
+    ("consumer", "moved_log", "moved_listing"),
+    [
+        pytest.param(
+            "cardinality",
+            "WPCT-F.07.02: the pinned log checkpoint CSS_ANADATA#1 cannot be read from the shipped "
+            "log",
+            None,
+            id="pinned_cardinality",
+        ),
+        pytest.param(
+            "control",
+            (f"the bridge scanner's self-check failed: {_UNPINNED_LOG}",),
+            None,
+            id="control_accepted",
+        ),
+        pytest.param(
+            "bridge",
+            (None, (f"the scanner's self-check failed: {_UNPINNED_LOG}",)),
+            (None, (f"the scanner's self-check failed: {_UNPINNED_LISTING}",)),
+            id="compute_bridge",
+        ),
+    ],
+)
+def test_the_cardinality_control_acceptance_and_bridge_parse_only_given_shipped_bytes(
+    consumer: str,
+    moved_log: object,
+    moved_listing: object,
+    reference_template: ReferenceFixture,
+    repo_paths: RepoPaths,
+) -> None:
+    """Given the shipped 2016 log and listing as bytes (``history``), the pinned row counts,
+    control acceptance and the bridge parse exactly those bytes, never the checkout's files that
+    ``paths`` names, and no path-keyed result answers for them: the checkout's own bytes judge as
+    the checkout does, while a log or listing whose pinned lines moved down by one fails as such
+    even after the checkout's result was cached, and leaves that result as it was. A consumer
+    that reads no listing (``None``) judges a moved listing as the checkout (AAP 0.4.3, 0.6.6)."""
+
+    def text(run: str, role: str) -> str:
+        row = reference_template.row(run, role, "text")
+        return reference_template.path(row).read_bytes().decode("latin-1")
+
+    def judged(history: qualify.HistoricalReferences | None) -> object:
+        try:
+            if consumer == "cardinality":
+                return qualify.pinned_cardinality(repo_paths, history=history)
+            if consumer == "control":
+                return qualify.control_accepted(
+                    text("control", "control_session_log"),
+                    text("control", "control_program_log"),
+                    text("control", "control_listing"),
+                    paths=repo_paths,
+                    history=history,
+                )
+            return qualify.compute_bridge(
+                text("final", "program_log"),
+                text("final", "program_listing"),
+                paths=repo_paths,
+                history=history,
+            )
+        except qualify.InputDataError as exc:
+            return str(exc)
+
+    nominal = judged(None)
+    assert judged(_shipped_history(repo_paths)) == nominal
+    assert judged(_shipped_history(repo_paths, log=_MOVED_DOWN)) == moved_log
+    listing = judged(_shipped_history(repo_paths, listing=_MOVED_DOWN))
+    assert listing == (nominal if moved_listing is None else moved_listing)
+    assert judged(None) == nominal
+
+
+@pytest.mark.parametrize(
+    ("moved", "reason"),
+    [
+        pytest.param(
+            "log",
+            "the pinned cardinality cannot be read from the shipped log: WPCT-F.07.02: the pinned "
+            "log checkpoint CSS_ANADATA#1 cannot be read from the shipped log",
+            id="log",
+        ),
+        pytest.param(
+            "listing",
+            f"historical bridge: the scanner's self-check failed: {_UNPINNED_LISTING}",
+            id="listing",
+        ),
+    ],
+)
+def test_admission_parses_only_the_given_shipped_bytes(
+    moved: str,
+    reason: str,
+    reference: ReferenceFixture,
+    repo_paths: RepoPaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admission given the shipped 2016 log and listing as bytes (``history``) reads its pinned
+    row counts, the control's scanner ordinals and the bridge from them alone: the checkout's own
+    bytes admit the nominal fixture as the checkout does, while a log or listing whose pinned lines
+    moved down by one is not admitted, though the checkout's files are unchanged (AAP 0.4.3,
+    0.5.8, 0.6.6)."""
+    reference.install_seam(monkeypatch)
+
+    def admitted(history: qualify.HistoricalReferences | None) -> qualify.Admission:
+        return qualify.admit_references(
+            reference.references, external_evidence=reference.external, history=history
+        )
+
+    nominal = admitted(None)
+    assert nominal.admitted, nominal.reasons
+    given = admitted(_shipped_history(repo_paths))
+    assert given.admitted and given.reasons == nominal.reasons
+    shifted = admitted(_shipped_history(repo_paths, **{moved: _MOVED_DOWN}))
+    texts = [found.text for found in shifted.reasons if found.row is not None]
+    assert not shifted.admitted
+    assert texts == [reason]
+
+
+
 # --- Historical bridge: matched counts and mismatch IDs (AAP 0.6.6) ------------------------------
 
 #: A dataset NOTE of a program log, its printed observation count apart.
@@ -9155,13 +9295,13 @@ def _git_answering_except(subcommand: str, script: str) -> Callable[..., None]:
 def _without_baseline_commit(
     fixture: ReferenceFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Bind the fixture to a repository whose capture commit sits directly on the checkout's
-    ``HEAD``, as the checkout's own history stands: no ancestor has the launcher the RUNBOOK
-    section 11 diff starts from."""
+    """Bind the fixture to a repository whose capture commit, with the checkout's ``HEAD`` tree,
+    has no parent: no ancestor has the launcher the RUNBOOK section 11 diff starts from, whichever
+    commits of the checkout's history carry it."""
     directory = tmp_path / "unbased"
     directory.mkdir()
     repository = build_fixture_repository(
-        directory, RepoPaths.checkout().repo_root, baseline=False
+        directory, RepoPaths.checkout().repo_root, baseline=False, orphan=True
     )
     repository.install(monkeypatch)
     fixture.manifest["run"]["git_sha_tested"] = repository.head
@@ -17496,6 +17636,793 @@ def test_oda_driver_reaches_qualify_only_through_its_declared_api(repo_paths: Re
     ) == []
 
 
+# --- The ODA driver's binding of the shipped 2016 log and listing (AAP 0.4.3, 0.6.6) -------------
+
+#: Runs the ODA driver's binding of the shipped 2016 log and listing (the driver's path is
+#: argv[1]) in a fresh interpreter, so the test process never imports the driver, below the
+#: directory argv[2], with the fixture's control texts of the JSON file argv[3]. It prints which
+#: of the two ``_bound_paths`` binds to HEAD, what ``_prepare_inputs`` copies into a control
+#: attempt's ``source/``, what qualify parses of the verified copies (``_Attempt.history``), the
+#: check of the checkout's own copies, and the refusal of each copy that is missing, changed or
+#: bound to no revision, in the parent and in the worker's admission of ``source/``, whose
+#: stand-in session check marks the point the flow reached. Then, with each copy replaced by other
+#: bytes right after it was verified, what each consumer judged, parsed or sent: control
+#: acceptance, a baseline's row counts, the bridge's self-check, and the control and instrumented
+#: worker flows up to their transfers, as saspy's stand-in upload reads each transfer file; and
+#: the bytes staging's admission is given.
+_HISTORY_SCRIPT = r"""
+import contextlib, functools, hashlib, importlib.util, json, shutil, sys
+from pathlib import Path
+from types import SimpleNamespace
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+qualify = driver.qualify
+checkout = driver.RepoPaths.checkout()
+head, _ = qualify.resolve_head(checkout.repo_root)
+historical = driver._historical_relatives(checkout)
+top = Path(sys.argv[2])
+with open(sys.argv[3], encoding="utf-8") as handle:
+    fixture_texts = json.load(handle)
+control_texts = {
+    driver._CONTROL_SESSION_LOG: fixture_texts["control_session_log"],
+    driver._CONTROL_LOG: fixture_texts["control_program_log"],
+    driver._CONTROL_LST: fixture_texts["control_listing"],
+    driver._CONTROL_DIFF: fixture_texts["control_staged_diff"],
+}
+pinned = qualify.pinned_cardinality(checkout)
+quiet = driver._Redactor("", "", "/home/synthetic")
+
+
+def files(root):
+    return sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def blob(relative):
+    return qualify.blob_sha256(head, relative, checkout.repo_root)
+
+
+def outcome(call):
+    # What call gives, or the message of its refusal or of the stand-in step that ended it.
+    try:
+        return call()
+    except (qualify.InputDataError, RuntimeError) as exc:
+        return str(exc)
+
+
+@contextlib.contextmanager
+def patched(module, **values):
+    saved = {name: getattr(module, name) for name in values}
+    for name, value in values.items():
+        setattr(module, name, value)
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            setattr(module, name, value)
+
+
+class Snapshot(SimpleNamespace):
+    # An attempt whose source/ reads, verified history and HEX16 parsing are the driver's own.
+    source = driver._Attempt.source
+    history = driver._Attempt.history
+    hex_table = driver._Attempt.hex_table
+
+    def text(self, name):
+        return self.texts.get(name)
+
+    def native(self, table):
+        return None
+
+    def upload(self, name):
+        return None
+
+
+@contextlib.contextmanager
+def attempt(folder, role, texts=None):
+    with driver._Dir.open(str(folder)) as directory:
+        yield Snapshot(
+            directory=directory,
+            attempt_id=folder.name,
+            role=role,
+            record={"git_sha_tested": head},
+            redactor=quiet,
+            raw={},
+            texts=texts or {},
+        )
+
+
+def prepare(name, mode):
+    (top / name / "source").mkdir(parents=True, mode=0o700)
+    with driver._Dir.open(str(top / name)) as folder:
+        run = SimpleNamespace(
+            repo=checkout,
+            record={"git_sha_tested": head},
+            args=SimpleNamespace(mode=mode),
+            attempt=folder,
+            redactor=quiet,
+        )
+        driver._prepare_inputs(run)
+    return top / name / "source"
+
+
+def refusal(source, revision):
+    def verify():
+        with driver._Dir.open(str(source)) as held:
+            driver._verified_history(
+                functools.partial(driver._read_tree, held), revision, "attempt damaged"
+            )
+
+    return outcome(verify)
+
+
+def worker_flow(source, revision):
+    def check_config():
+        raise RuntimeError("the session check was reached")
+
+    def flow():
+        with driver._Dir.open(str(source)) as held:
+            sources, history = driver._admitted_sources(
+                held, revision, instrumented=True, owner="attempt worker"
+            )
+        driver._worker_instrumented(
+            SimpleNamespace(sources=sources, history=history, check_config=check_config)
+        )
+
+    return outcome(flow)
+
+
+def replace(source, relatives):
+    # Each file one line longer at its top: no longer its blob, and every line of it moved down.
+    for relative in relatives:
+        path = source / relative
+        path.write_bytes(b"* replaced after its verification;\n" + path.read_bytes())
+
+
+def fresh(name, origin):
+    shutil.copytree(top / origin, top / name)
+    return top / name
+
+
+@contextlib.contextmanager
+def counted():
+    # The row counts every call of qualify.pinned_cardinality gives, in order.
+    count, seen = qualify.pinned_cardinality, []
+
+    def recording(*args, **kwargs):
+        seen.append(count(*args, **kwargs))
+        return seen[-1]
+
+    with patched(qualify, pinned_cardinality=recording):
+        yield seen
+
+
+def judged(name, judge):
+    # judge of a copy of the nominal attempt, and of another whose shipped copies are replaced
+    # right after each read and hash of them, before any consumer parses them.
+    nominal = outcome(lambda: judge(fresh(f"{name}-kept", "nominal")))
+    folder = fresh(f"{name}-replaced", "nominal")
+    verify = driver._read_history
+
+    def read_history(read, revision):
+        found = verify(read, revision)
+        replace(folder / "source", historical)
+        return found
+
+    with patched(driver, _read_history=read_history):
+        replaced = outcome(lambda: judge(folder))
+    return {
+        "nominal": nominal,
+        "replaced": replaced,
+        "copies": [sha256((folder / "source" / relative).read_bytes()) == blob(relative)
+                   for relative in historical],
+    }
+
+
+def control_acceptance(folder):
+    with attempt(folder, "control", control_texts) as control:
+        conditions = driver._control_conditions(control)
+    return next(list(c.problems) for c in conditions if c.name == "control acceptance")
+
+
+def baseline_counts(folder):
+    names = (driver._SESSION_LOG, driver._CAPTURE_LOG, driver._CAPTURE_LST, driver._HEX16_LOG,
+             driver._STAGED_DIFF, driver._SETTINGS_DIFF)
+    texts = dict.fromkeys(names, "")
+    texts[driver._SETUP_LOG] = (
+        "NOTE: (WPCT ODA) PEEKCLONG=3ff0000000000000 RB8=3ff0000000000000\n"
+    )
+    with attempt(folder, "baseline", texts) as baseline, attempt(top / "nominal", "control") as control:
+        with counted() as seen:
+            driver._instrumented_conditions(baseline, control, None)
+    return [count == pinned for count in seen]
+
+
+def bridge_self_check(folder):
+    with attempt(folder, "final") as final:
+        _, problems = qualify.compute_bridge("", "", history=final.history())
+    return [problem for problem in problems if "self-check" in problem]
+
+
+class Transfers(SimpleNamespace):
+    # A worker whose transfers are the driver's own (_Worker.upload_files); the size query after
+    # the last transfer ends the flow.
+    upload_files = driver._Worker.upload_files
+    remote_digests = driver._Worker.remote_digests
+    remote_sizes = driver._Worker.remote_sizes
+
+
+def uploaded(name, mode):
+    # The worker flow of mode over a copy of the instrumented snapshot whose every source/ file
+    # is replaced right after the worker's admission of it, up to its transfers.
+    folder = fresh(name, "instrumented")
+    source = folder / "source"
+    remote = f"/home/synthetic/wpct-g9/{name}"
+    instrumented = mode == "instrumented"
+    for part in ("upload", "transfer"):
+        (folder / part).mkdir(mode=0o700)
+    sent = []
+
+    def send(operation, upload, local, target, flag):
+        # saspy's upload reads the transfer file it is given.
+        sent.append((operation.removeprefix("upload:"), sha256(Path(local).read_bytes())))
+        return {"Success": True}
+
+    def query(name, code):
+        raise RuntimeError("the transfers were sent")
+
+    with driver._Dir.open(str(source)) as held:
+        sources, history = driver._admitted_sources(
+            held, head, instrumented=instrumented, owner=f"attempt {name}"
+        )
+    replace(source, files(source))
+    program = qualify.read_contained(checkout.repo_root, driver._PROGRAM_SAS)
+    launcher = qualify.read_contained(checkout.repo_root, driver._LAUNCHER)
+    copy_name, copy_label, copy = (
+        (driver._SETTINGS_SAS, driver._SETTINGS_LABEL, driver._settings_copy(launcher, remote))
+        if instrumented
+        else (driver._CONTROL_SAS, "control copy", driver._control_copy(program, remote))
+    )
+    with (
+        driver._Dir.open(str(folder / "upload")) as upload_dir,
+        driver._Dir.open(str(folder / "transfer")) as transfer,
+    ):
+        worker = Transfers(
+            check_config=lambda: None,
+            connect=lambda: None,
+            setup=lambda: None,
+            layout=lambda folders: None,
+            checkpoint=lambda status: None,
+            remote_attempt=remote,
+            remote=lambda relative: f"{remote}/{relative}",
+            sources=sources,
+            history=history,
+            upload_dir=upload_dir,
+            transfer=transfer,
+            scratch=lambda stem: f"transfer-{stem}",
+            redactor=quiet,
+            role="final" if instrumented else "control",
+            peek=False,
+            op=send,
+            sas=SimpleNamespace(upload=None),
+            uploads=[],
+            facts={"capabilities": {"stand-in": True}},
+            sas_sha256=None,
+            plumbing=query,
+        )
+        with counted() as seen:
+            ended = outcome(lambda: driver._WORKER_FLOWS[mode](worker))
+    wanted = {relative: blob(relative) for relative in sources}
+    wanted[copy_label] = sha256(copy)
+    return {
+        "ended": ended,
+        "sent": len(sent),
+        "differing": [label for label, digest in sent if digest != wanted.get(label)],
+        "copy": sha256((folder / "upload" / copy_name).read_bytes()) == sha256(copy),
+        "counts": [count == pinned for count in seen],
+        "unreplaced": [relative for relative in files(source)
+                       if sha256((source / relative).read_bytes()) == blob(relative)],
+    }
+
+
+def staging():
+    # _build_stage with every step stood in but its check of the checkout's shipped log and
+    # listing: which bytes that check verified, and which admission was given.
+    verified, admitted = [], []
+    verify = driver._read_history
+
+    def read_history(read, revision):
+        found = verify(read, revision)
+        verified.append(found[0])
+        return found
+
+    def admit(*args, **kwargs):
+        admitted.append(kwargs.get("history"))
+        return SimpleNamespace(reasons=())
+
+    folder = top / "staging" / "capture-01"
+    folder.mkdir(parents=True, mode=0o700)
+    final = SimpleNamespace(
+        attempt_id="capture-01", record={"git_sha_tested": head}, redactor=quiet, role="final"
+    )
+    with (
+        patched(
+            driver,
+            _read_history=read_history,
+            _subject_values=lambda final: [],
+            _scan_entries=lambda entries, redactor: ([], []),
+            _performed_commands=lambda *args: [],
+            _manifest=lambda *args: ({"schema_version": 1}, []),
+            _stage_entries=lambda *args: [],
+        ),
+        patched(qualify, admit_references=admit),
+        driver._Dir.open(str(folder.parent)) as root,
+        root.child("capture-01") as held,
+    ):
+        driver._build_stage(root, held, final, final, final, None)
+    return {
+        "reads": len(verified),
+        "verified": [
+            [sha256(found.log) == blob(historical[0]), sha256(found.listing) == blob(historical[1])]
+            for found in verified
+            if found is not None
+        ],
+        "admitted": [
+            any(given is found for found in verified) for given in admitted
+        ],
+    }
+
+
+source = prepare("nominal", "control")
+instrumented = prepare("instrumented", "instrumented")
+with attempt(top / "nominal", "control") as nominal:
+    history = nominal.history()
+missing, appended = top / "missing", top / "appended"
+shutil.copytree(instrumented, missing)
+(missing / historical[1]).unlink()
+shutil.copytree(instrumented, appended)
+with open(appended / historical[0], "ab") as handle:
+    handle.write(b"\n")
+with driver._Dir.open(str(checkout.repo_root)) as root:
+    _, checkout_problems = driver._read_history(functools.partial(driver._read_tree, root), head)
+print(json.dumps({
+    "historical": list(historical),
+    "bound": [relative for relative in driver._bound_paths(checkout) if relative in historical],
+    "snapshot": files(source),
+    "blobs": [sha256((source / relative).read_bytes()) == blob(relative) for relative in historical],
+    "history": [sha256(history.log) == blob(historical[0]),
+                sha256(history.listing) == blob(historical[1])],
+    "cardinality": qualify.pinned_cardinality(history=history) == pinned,
+    "self_check": [
+        problem for problem in qualify.compute_bridge("", "", history=history)[1]
+        if "self-check" in problem
+    ],
+    "checkout": checkout_problems,
+    "refusals": {
+        "missing": refusal(missing, head),
+        "appended": refusal(appended, head),
+        "unbound": refusal(source, None),
+        "worker_nominal": worker_flow(instrumented, head),
+        "worker_appended": worker_flow(appended, head),
+    },
+    "judged": {
+        "control": judged("control", control_acceptance),
+        "baseline": judged("baseline", baseline_counts),
+        "bridge": judged("bridge", bridge_self_check),
+    },
+    "uploaded": {
+        "control": uploaded("upload-control", "control"),
+        "instrumented": uploaded("upload-instrumented", "instrumented"),
+    },
+    "staging": staging(),
+}))
+"""
+_HISTORICAL_LOG = f"whitepapers/WPCT/outputs_sas/{PROGRAM_07_02}.log"
+_HISTORICAL_LST = f"whitepapers/WPCT/outputs_sas/{PROGRAM_07_02}.lst"
+_UNVERIFIED_HISTORY = "the source/ copies of the historical log and listing of attempt {owner} are"
+#: The roles of the fixture's control texts ``_HISTORY_SCRIPT`` judges.
+_CONTROL_TEXT_ROLES = (
+    "control_session_log",
+    "control_program_log",
+    "control_listing",
+    "control_staged_diff",
+)
+
+
+@pytest.fixture(scope="module")
+def history_binding(
+    repo_paths: RepoPaths,
+    tmp_path_factory: pytest.TempPathFactory,
+    reference_template: ReferenceFixture,
+) -> Any:
+    """Every case of ``_HISTORY_SCRIPT``, run once in one fresh interpreter, with the nominal
+    fixture's control texts, which control acceptance accepts."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    top = tmp_path_factory.mktemp("history-binding")
+    texts = top / "control_texts.json"
+    texts.write_text(
+        json.dumps(
+            {
+                role: reference_template.path(reference_template.row("control", role, "text"))
+                .read_bytes()
+                .decode("latin-1")
+                for role in _CONTROL_TEXT_ROLES
+            }
+        ),
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", _HISTORY_SCRIPT, str(driver), str(top / "run"), str(texts)],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+def test_oda_driver_binds_the_shipped_log_and_listing_to_the_capture_revision(
+    history_binding: Any,
+) -> None:
+    """The shipped 2016 log and listing are bound to HEAD with the capture code, copied with the
+    uploaded files into ``source/`` as their blobs, and verified there into the bytes qualify
+    parses: the pinned row counts and the bridge scanner's self-check come out as from the
+    checkout itself, whose own copies equal the same blobs (AAP 0.4.3, 0.6.6, 0.8.1)."""
+    historical = [_HISTORICAL_LOG, _HISTORICAL_LST]
+    uploaded = [
+        f"whitepapers/WPCT/{PROGRAM_07_02}.sas",
+        *(f"whitepapers/utilities/{name}.sas" for name in qualify.LAUNCHER_MACROS),
+        "data/adam/cdisc/advs.xpt",
+    ]
+    assert history_binding["historical"] == historical
+    assert history_binding["bound"] == historical
+    assert history_binding["snapshot"] == sorted([*uploaded, *historical])
+    assert history_binding["blobs"] == [True, True]
+    assert history_binding["history"] == [True, True]
+    assert history_binding["cardinality"] is True
+    assert history_binding["self_check"] == []
+    assert history_binding["checkout"] == []
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        pytest.param(
+            "missing",
+            f"{_UNVERIFIED_HISTORY.format(owner='damaged')} not verified: {_HISTORICAL_LST} is "
+            "missing; an attempt made before the driver kept these copies cannot be bound, so run "
+            "a new one",
+            id="missing",
+        ),
+        pytest.param(
+            "appended",
+            f"{_UNVERIFIED_HISTORY.format(owner='damaged')} not verified: {_HISTORICAL_LOG} is not "
+            "its blob at the bound revision",
+            id="appended",
+        ),
+        pytest.param(
+            "unbound",
+            f"{_UNVERIFIED_HISTORY.format(owner='damaged')} not verified: no bound revision is "
+            "recorded",
+            id="unbound",
+        ),
+        pytest.param(
+            "worker_nominal", "the session check was reached", id="worker_nominal"
+        ),
+        pytest.param(
+            "worker_appended",
+            f"{_UNVERIFIED_HISTORY.format(owner='worker')} not verified: {_HISTORICAL_LOG} is not "
+            "its blob at the bound revision",
+            id="worker_appended",
+        ),
+    ],
+)
+def test_oda_driver_refuses_an_unverified_copy_of_the_shipped_log_or_listing(
+    case: str, expected: str, history_binding: Any
+) -> None:
+    """A copy of the shipped log or listing that is missing (as in an attempt made before the
+    driver kept them), holds one byte more than its blob, or belongs to no recorded revision is
+    refused with a reason naming the file; the worker refuses it before its session is checked,
+    so nothing is uploaded, and reaches the session check with the verified copy (AAP 0.4.3)."""
+    assert history_binding["refusals"][case] == expected
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        pytest.param("control", [], id="control_acceptance"),
+        pytest.param("baseline", [True], id="baseline_row_counts"),
+        pytest.param("bridge", [], id="bridge_self_check"),
+    ],
+)
+def test_oda_driver_parses_only_the_shipped_bytes_it_verified(
+    case: str, expected: list[Any], history_binding: Any
+) -> None:
+    """Control acceptance, a baseline's row counts and the bridge's self-check parse the bytes of
+    the attempt's copies of the shipped log and listing that were hashed against their blobs, never
+    the copies again: with both replaced right after the check, each judges as it judges the
+    untouched copies (the fixture's control accepted, the pinned counts, no self-check failure),
+    though neither copy is its blob any longer (AAP 0.4.3, 0.6.6, 0.8.1)."""
+    assert history_binding["judged"][case] == {
+        "nominal": expected,
+        "replaced": expected,
+        "copies": [False, False],
+    }
+
+
+@pytest.mark.parametrize(
+    ("mode", "counts"),
+    [pytest.param("control", [], id="control"), pytest.param("instrumented", [True], id="instrumented")],
+)
+def test_oda_driver_worker_uploads_only_the_bytes_its_admission_verified(
+    mode: str, counts: list[bool], history_binding: Any
+) -> None:
+    """The worker uploads, copies and parses the ``source/`` bytes its admission hashed against
+    their blobs, never ``source/`` again: with every file there replaced right after the
+    admission, each of the 17 repository transfer files saspy is given holds its blob, the control
+    or settings copy is made from the verified program or launcher, and an instrumented run's row
+    counts are the pinned ones, though no file of ``source/`` is its blob any longer (AAP 0.4.3,
+    0.5.2, 0.8.2)."""
+    assert history_binding["uploaded"][mode] == {
+        "ended": "the transfers were sent",
+        "sent": _REPOSITORY_UPLOADS + 1,
+        "differing": [],
+        "copy": True,
+        "counts": counts,
+        "unreplaced": [],
+    }
+
+
+def test_oda_driver_admits_a_stage_with_the_shipped_bytes_it_verified(
+    history_binding: Any,
+) -> None:
+    """Staging reads the checkout's shipped log and listing once, holds them to their blobs at the
+    capture revision, and gives admission exactly those bytes to parse, so the files are never
+    read again between the check and admission (AAP 0.4.3, 0.5.8)."""
+    assert history_binding["staging"] == {
+        "reads": 1,
+        "verified": [[True, True]],
+        "admitted": [True],
+    }
+
+
+#: Runs the ODA driver's raw-file writes (the driver's path is argv[1]) in a fresh interpreter, so
+#: the test process never imports the driver, below the directory argv[2]: ``_prepare_inputs`` of
+#: ``source/``, the control and the instrumented worker flows up to their uploads from the bytes
+#: the worker's admission of that ``source/`` gives (``_admitted_sources``), with every session
+#: step stood in, and ``_Worker.upload_files`` of two files. Each case's synthetic
+#: password is a line the program or the launcher holds, a value two files share, or absent. Per
+#: case it prints the refusal (or the stand-in step that ended the flow), the files written to the
+#: directory the case writes and the stand-in steps taken.
+_SCREENED_WRITES_SCRIPT = r"""
+import importlib.util, json, sys
+from pathlib import Path
+from types import SimpleNamespace
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+qualify = driver.qualify
+checkout = driver.RepoPaths.checkout()
+head, _ = qualify.resolve_head(checkout.repo_root)
+top = Path(sys.argv[2])
+program = qualify.read_contained(checkout.repo_root, driver._PROGRAM_SAS)
+launcher = qualify.read_contained(checkout.repo_root, driver._LAUNCHER)
+in_program = program.split(b"\n")[1].strip().decode("latin-1")
+in_launcher = launcher.split(b"\n")[0].strip().decode("latin-1")
+absent = "synthetic-password-held-by-no-file"
+
+
+def redactor(password):
+    return driver._Redactor("", password, "/home/synthetic")
+
+
+def files(root):
+    return sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
+
+
+def folder(*parts):
+    path = top.joinpath(*parts)
+    path.mkdir(parents=True, mode=0o700)
+    return path
+
+
+def prepare(name, mode, password):
+    source = folder(name, "source")
+    with driver._Dir.open(str(source.parent)) as attempt:
+        run = SimpleNamespace(
+            repo=checkout,
+            record={"git_sha_tested": head},
+            args=SimpleNamespace(mode=mode),
+            attempt=attempt,
+            redactor=redactor(password),
+        )
+        try:
+            driver._prepare_inputs(run)
+        except qualify.InputDataError as exc:
+            return source, str(exc)
+    return source, None
+
+
+def flow(name, mode, password, source):
+    steps = []
+
+    def submit(job, code):
+        raise RuntimeError(f"the {job} job was reached")
+
+    upload = folder(name, "upload")
+    with driver._Dir.open(str(source)) as held:
+        sources, history = driver._admitted_sources(
+            held, head, instrumented=mode == "instrumented", owner=f"attempt {name}"
+        )
+    with driver._Dir.open(str(upload)) as upload_dir:
+        worker = SimpleNamespace(
+            check_config=lambda: None,
+            connect=lambda: None,
+            setup=lambda: None,
+            layout=lambda folders: None,
+            remote_attempt=f"/home/synthetic/wpct-g9/{name}",
+            sources=sources,
+            history=history,
+            upload_dir=upload_dir,
+            redactor=redactor(password),
+            role="final",
+            peek=False,
+            upload_files=lambda uploads: steps.append(f"upload {len(uploads)}"),
+            checkpoint=lambda status: steps.append(f"checkpoint {status}"),
+            submit=submit,
+        )
+        worker.remote = lambda relative: f"{worker.remote_attempt}/{relative}"
+        try:
+            driver._WORKER_FLOWS[mode](worker)
+            refusal = None
+        except (qualify.InputDataError, RuntimeError) as exc:
+            refusal = str(exc)
+    return {"refusal": refusal, "written": files(upload), "steps": steps}
+
+
+def transfer(password):
+    steps = []
+    directory = folder("transfer", "transfer")
+    with driver._Dir.open(str(directory)) as held:
+        worker = SimpleNamespace(
+            redactor=redactor(password),
+            transfer=held,
+            scratch=lambda stem: stem,
+            op=lambda name, *args: steps.append(name),
+            uploads=[],
+            facts={},
+            role="control",
+        )
+        uploads = [
+            ("clean file", b"nothing protected\n", "/home/synthetic/clean.txt"),
+            ("held file", f"value {password}\n".encode("ascii"), "/home/synthetic/held.txt"),
+        ]
+        try:
+            driver._Worker.upload_files(worker, uploads)
+            refusal = None
+        except qualify.InputDataError as exc:
+            refusal = str(exc)
+    return {"refusal": refusal, "written": files(directory), "steps": steps}
+
+
+source, refusal = prepare("source", "control", in_program)
+outcomes = {"source": {"refusal": refusal, "written": files(source), "steps": []}}
+nominal, _ = prepare("nominal", "instrumented", absent)
+outcomes["control_copy"] = flow("control-copy", "control", in_program, nominal)
+outcomes["control_nominal"] = flow("control-nominal", "control", absent, nominal)
+outcomes["settings_copy"] = flow("settings-copy", "instrumented", in_launcher, nominal)
+outcomes["settings_nominal"] = flow("settings-nominal", "instrumented", absent, nominal)
+outcomes["transfer_copy"] = transfer("synthetic-shared-value")
+print(json.dumps(outcomes))
+"""
+_REPOSITORY_UPLOADS = 2 + len(qualify.LAUNCHER_MACROS)
+
+
+@pytest.fixture(scope="module")
+def screened_writes(repo_paths: RepoPaths, tmp_path_factory: pytest.TempPathFactory) -> Any:
+    """Every case of ``_SCREENED_WRITES_SCRIPT``, run once in one fresh interpreter."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    top = tmp_path_factory.mktemp("screened-writes")
+    completed = subprocess.run(
+        [sys.executable, "-c", _SCREENED_WRITES_SCRIPT, str(driver), str(top)],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        pytest.param(
+            "source",
+            {
+                "refusal": f"source/whitepapers/WPCT/{PROGRAM_07_02}.sas holds the SODA_PASSWORD "
+                "value and is withheld",
+                "written": [],
+                "steps": [],
+            },
+            id="source",
+        ),
+        pytest.param(
+            "control_copy",
+            {
+                "refusal": f"upload/{PROGRAM_07_02}_control.sas holds the SODA_PASSWORD value and "
+                "is withheld",
+                "written": [],
+                "steps": [],
+            },
+            id="control_copy",
+        ),
+        pytest.param(
+            "settings_copy",
+            {
+                "refusal": f"upload/{PROGRAM_07_02}_capture.sas holds the SODA_PASSWORD value and "
+                "is withheld",
+                "written": [],
+                "steps": [],
+            },
+            id="settings_copy",
+        ),
+        pytest.param(
+            "transfer_copy",
+            {
+                "refusal": "the transfer file of held file holds the SODA_PASSWORD value and is "
+                "withheld",
+                "written": [],
+                "steps": [],
+            },
+            id="transfer_copy",
+        ),
+        pytest.param(
+            "control_nominal",
+            {
+                "refusal": "the control job was reached",
+                "written": [f"{PROGRAM_07_02}_control.sas"],
+                "steps": [f"upload {_REPOSITORY_UPLOADS + 1}", "checkpoint uploaded"],
+            },
+            id="control_nominal",
+        ),
+        pytest.param(
+            "settings_nominal",
+            {
+                "refusal": None,
+                "written": [f"{PROGRAM_07_02}_capture.sas"],
+                "steps": [f"upload {_REPOSITORY_UPLOADS + 1}", "checkpoint uploaded"],
+            },
+            id="settings_nominal",
+        ),
+    ],
+)
+def test_oda_driver_scans_each_raw_copy_for_the_password_before_writing_it(
+    case: str, expected: dict[str, Any], screened_writes: Any
+) -> None:
+    """The raw copies an attempt keeps unredacted (the verified repository copies in ``source/``,
+    the control and settings copies in ``upload/`` and the transfer files saspy sends) are
+    scanned for the ``SODA_PASSWORD`` value before they are written: a hit refuses the attempt
+    (exit 2) with nothing of the set written and nothing uploaded, while copies that hold no form
+    of it are written and uploaded as before (AAP 0.5.5)."""
+    assert screened_writes[case] == expected
+
+
 # --- The ODA driver's worker teardown (AAP 0.5.5) ------------------------------------------------
 
 #: Runs the ODA driver's ``_WorkerTree`` (the driver's path is argv[1]) in a fresh interpreter, so
@@ -17648,6 +18575,1001 @@ def test_oda_driver_worker_teardown_keeps_one_deadline(
     SIGKILL), a stop resumed after an exception keeps it, a cooperative tree ends at once, and the
     members left at the deadline are the survivors."""
     assert worker_teardowns[case] == {"sent": sent, "results": results, "ended": ended}
+
+
+# --- The ODA driver's worker hand-over (AAP 0.5.5, 0.8.3) ----------------------------------------
+
+#: A well-formed job spec of a probe, in the shape the supervising parent sends; no SAS is run.
+_FORGED_PROBE_SPEC = MappingProxyType(
+    {
+        "mode": "probe",
+        "role": "probe",
+        "attempt_id": "probe-01",
+        "revision": None,
+        "control_attempt_id": None,
+        "baseline_attempt_id": None,
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("case", "refusal"),
+    [
+        pytest.param(
+            "two_descriptors",
+            "with four inherited descriptor numbers",
+            id="former_two_descriptor_start",
+        ),
+        pytest.param("spec_file", "is not the read end of a pipe", id="spec_a_regular_file"),
+        pytest.param("one_pipe", "are ends of one pipe", id="spec_and_events_one_pipe"),
+        pytest.param(
+            "spec_open", "the job spec pipe is still open for writing", id="spec_pipe_left_open"
+        ),
+        pytest.param(
+            "no_preflight",
+            "environment variable SODA_USER, SODA_PASSWORD, SODA_IOM_HOST is not set",
+            id="forged_spec_without_preflight",
+        ),
+    ],
+)
+def test_oda_driver_worker_refuses_a_start_without_its_spec_pipe(
+    case: str, refusal: str, tmp_path: Path, repo_paths: RepoPaths
+) -> None:
+    """The internal worker entry runs only on the four descriptors the supervising parent passes:
+    the work root, the attempt directory, the read end of the job spec's pipe, written whole and
+    closed before the start, and the event pipe. The former two-descriptor start, a spec that is
+    a file, a spec pipe that is the event pipe or is still open for writing, and a well-formed
+    spec whose preflight never ran (no SAS OnDemand variable is set) are each refused as the
+    operator sees it: one stderr line, nothing on stdout, exit 2 and nothing written in the
+    attempt directory (AAP 0.5.5)."""
+    root = tmp_path / "wpct-root"
+    attempt = root / _FORGED_PROBE_SPEC["attempt_id"]
+    attempt.mkdir(parents=True)
+    root.chmod(0o700)
+    attempt.chmod(0o700)
+    spec = json.dumps(dict(_FORGED_PROBE_SPEC)).encode("ascii")
+    spec_file = tmp_path / "job.json"
+    spec_file.write_bytes(spec)
+    opened: list[int] = []
+
+    def keep(descriptor: int) -> int:
+        opened.append(descriptor)
+        return descriptor
+
+    try:
+        root_fd = keep(os.open(root, os.O_RDONLY | os.O_DIRECTORY))
+        attempt_fd = keep(os.open(attempt, os.O_RDONLY | os.O_DIRECTORY))
+        spec_read, spec_write = (keep(descriptor) for descriptor in os.pipe())
+        events_read, events_write = (keep(descriptor) for descriptor in os.pipe())
+        os.write(spec_write, spec)
+        if case != "spec_open":
+            opened.remove(spec_write)
+            os.close(spec_write)
+        layouts: dict[str, Callable[[], list[int]]] = {
+            "two_descriptors": lambda: [attempt_fd, events_write],
+            "spec_file": lambda: [
+                root_fd,
+                attempt_fd,
+                keep(os.open(spec_file, os.O_RDONLY)),
+                events_write,
+            ],
+            "one_pipe": lambda: [root_fd, attempt_fd, events_read, events_write],
+            "spec_open": lambda: [root_fd, attempt_fd, spec_read, events_write],
+            "no_preflight": lambda: [root_fd, attempt_fd, spec_read, events_write],
+        }
+        descriptors = layouts[case]()
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "reference/sas_capture/oda_driver.py",
+                "--internal-worker",
+                *(str(descriptor) for descriptor in descriptors),
+            ],
+            cwd=repo_paths.project_dir,
+            env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            pass_fds=tuple(descriptors),
+            timeout=_SUBPROCESS_TIMEOUT,
+            check=False,
+        )
+    finally:
+        for descriptor in opened:
+            os.close(descriptor)
+
+    lines = completed.stderr.splitlines()
+    assert (completed.returncode, completed.stdout, len(lines)) == (_STOP, "", 1), lines
+    assert lines[0].startswith("oda_driver: error: ") and refusal in lines[0], lines[0]
+    assert list(attempt.iterdir()) == []
+
+
+#: The stand-in saspy a driver run in a subprocess imports in its worker: ``sasbase.SASconfig``
+#: gives the configuration ``oda`` the test writes into it, and ``SASsession`` never opens.
+_STAND_IN_SASPY = MappingProxyType(
+    {
+        "__init__.py": (
+            "class SASsession:\n"
+            "    def __init__(self, cfgname='', **options):\n"
+            "        raise RuntimeError('the stand-in saspy opens no SAS session')\n"
+        ),
+        "sasbase.py": (
+            "import types\n\n\n"
+            "class SASconfig:\n"
+            "    def __init__(self, cfgname='', **options):\n"
+            "        self.SAScfg = types.SimpleNamespace(oda={config!r})\n"
+            "        self.cfgopts = {{}}\n"
+        ),
+    }
+)
+_ADMITTED_HOST = "synthetic-iom-01.example.invalid"
+
+
+@pytest.mark.parametrize(
+    ("host", "recorded"),
+    [
+        pytest.param(_ADMITTED_HOST, _ADMITTED_HOST, id="host_admitted_by_the_configuration"),
+        pytest.param(
+            "synthetic-iom-02.example.invalid", None, id="host_outside_the_configuration"
+        ),
+    ],
+)
+def test_oda_driver_hands_over_no_job_spec_file_and_records_only_an_admitted_host(
+    host: str, recorded: str | None, tmp_path: Path, repo_paths: RepoPaths
+) -> None:
+    """A probe run as the operator runs it, whose worker meets a stand-in saspy that opens no
+    session: the parent hands the job over on descriptors only, so the attempt directory ends
+    holding its records and nothing else, no job spec file. ``SODA_IOM_HOST`` is recorded as
+    ``iom_host_configured`` only once the configuration's iomhost entries admit it; a host they
+    refuse ends the run with exit 2 and its text in no file below the work root (AAP 0.5.5,
+    0.8.3)."""
+    site = tmp_path / "site"
+    (site / "saspy").mkdir(parents=True)
+    pin = next(pin for pin in qualify.requirement_pins(repo_paths) if pin.name == "saspy")
+    version = pin.specifier.removeprefix("==") if pin.specifier.startswith("==") else "5.999"
+    assert pin.admits(version)
+    metadata = site / f"saspy-{version}.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: saspy\nVersion: {version}\n", encoding="utf-8"
+    )
+    java = tmp_path / "bin" / "java"
+    java.parent.mkdir()
+    java.write_text("#!/bin/sh\necho 'openjdk version \"17.0.2\" 2022-01-18' >&2\n", encoding="utf-8")
+    java.chmod(0o755)
+    config = {
+        "java": str(java),
+        "iomhost": [_ADMITTED_HOST],
+        "iomport": 8591,
+        "authkey": "oda",
+        "encoding": "utf-8",
+    }
+    for name, text in _STAND_IN_SASPY.items():
+        (site / "saspy" / name).write_text(text.format(config=config), encoding="utf-8")
+    home = tmp_path / "home"
+    home.mkdir()
+    authinfo = home / ".authinfo"
+    authinfo.write_text("synthetic stand-in, never read\n", encoding="utf-8")
+    authinfo.chmod(0o600)
+    root = tmp_path / "wpct-oda-handover"
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "reference/sas_capture/oda_driver.py",
+            "--mode",
+            "probe",
+            "--work-dir",
+            str(root),
+            "--attempt-id",
+            "probe-01",
+        ],
+        cwd=repo_paths.project_dir,
+        env={
+            **_subprocess_env(),
+            "SODA_USER": _SYNTHETIC_USER,
+            "SODA_PASSWORD": _SYNTHETIC_PASSWORD,
+            "SODA_IOM_HOST": host,
+            "HOME": str(home),
+            "PYTHONPATH": str(site),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+
+    assert completed.returncode == _STOP, completed.stdout + completed.stderr
+    written = sorted(path for path in root.rglob("*") if path.is_file())
+    assert [path.relative_to(root).as_posix() for path in written] == [
+        "probe-01/capture_result.json",
+        "probe-01/worker.log",
+        "probe-01/worker_result.json",
+    ]
+    record = json.loads((root / "probe-01" / "capture_result.json").read_text(encoding="utf-8"))
+    assert record["exit_code"] == _STOP
+    assert record["environment"]["iom_host_configured"] == recorded
+    if recorded is None:
+        assert [path.name for path in written if host.encode() in path.read_bytes()] == []
+    else:
+        assert [(op["op"], op["ok"]) for op in record["operations"]] == [("connect", False)]
+
+
+#: Runs one ``_WorkerTree.signal`` per case of argv[2] in a fresh interpreter (the driver's path is
+#: argv[1]), against a stand-in ``/proc`` and stand-in signal calls: nothing real is signalled.
+#: The stand-in worker is pid 4242, spawned with start time 1 and leading group 4242. A case gives
+#: the worker's ``returncode``, what ``os.waitid`` finds (``running``, ``exited`` or ``reaped``),
+#: the rows ``[pid, ppid, pgrp, start]`` of each ``/proc`` scan in turn (ppid 0 is the driver; the
+#: last scan repeats) and the start times ``/proc`` shows at an identity check where they differ
+#: from the last scan. Per case it prints every signal sent and how many scans were made.
+_SIGNAL_SCRIPT = r"""
+import importlib.util, json, os, signal, sys
+from dataclasses import replace
+from types import SimpleNamespace
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+
+real = (driver._processes, driver._process, os.pidfd_open, signal.pidfd_send_signal, os.killpg,
+        os.waitid)
+
+
+def use(processes, process, pidfd_open, pidfd_send_signal, killpg, waitid):
+    driver._processes, driver._process = processes, process
+    os.pidfd_open, signal.pidfd_send_signal = pidfd_open, pidfd_send_signal
+    os.killpg, os.waitid = killpg, waitid
+
+
+outcomes = {}
+for name, case in json.loads(sys.argv[2]).items():
+    tree = driver._WorkerTree()
+    owner = tree.owner
+    tree.process = SimpleNamespace(pid=4242, returncode=case["returncode"])
+    tree.worker = driver._Process(4242, owner, 4242, 1)
+    scans = [
+        {pid: driver._Process(pid, ppid or owner, pgrp, start) for pid, ppid, pgrp, start in rows}
+        for rows in case["scans"]
+    ]
+    now = {int(pid): start for pid, start in case["now"].items()}
+    state = {"scans": 0, "table": scans[0]}
+    sent, handles = [], {}
+
+    def processes():
+        state["table"] = scans[min(state["scans"], len(scans) - 1)]
+        state["scans"] += 1
+        return dict(state["table"])
+
+    def process(pid):
+        found = state["table"].get(pid)
+        if found is None and pid == tree.worker.pid:
+            found = tree.worker
+        if found is not None and pid in now:
+            found = replace(found, start=now[pid])
+        return found
+
+    def pidfd_open(pid):
+        handle = os.open(os.devnull, os.O_RDONLY)
+        handles[handle] = pid
+        return handle
+
+    def pidfd_send_signal(handle, sig, *rest):
+        if sig:
+            sent.append(["pidfd", handles[handle], signal.Signals(sig).name])
+
+    def killpg(group, sig):
+        sent.append(["killpg", group, signal.Signals(sig).name])
+
+    def waitid(idtype, pid, options):
+        if case["waitid"] == "reaped":
+            raise ChildProcessError(10, "No child processes")
+        return None if case["waitid"] == "running" else SimpleNamespace(si_pid=pid)
+
+    use(processes, process, pidfd_open, pidfd_send_signal, killpg, waitid)
+    try:
+        tree.signal(signal.SIGTERM)
+    finally:
+        use(*real)
+    tree.process = None
+    tree.close()
+    outcomes[name] = {"sent": sent, "scans": state["scans"]}
+print(json.dumps(outcomes))
+"""
+_WORKER = [4242, 0, 4242, 1]
+#: saspy's Java client, in a session and process group of its own below the worker.
+_CLIENT = [4343, 4242, 4343, 5]
+#: The client once the worker is gone, re-parented to the driver.
+_ORPHANED_CLIENT = [4343, 0, 4343, 5]
+_SIGNAL_CASES = MappingProxyType(
+    {
+        "worker_running": {
+            "returncode": None,
+            "waitid": "running",
+            "scans": [[_WORKER, _CLIENT]],
+            "now": {},
+        },
+        "worker_exited_unreaped": {
+            "returncode": None,
+            "waitid": "exited",
+            "scans": [[_WORKER, _CLIENT]],
+            "now": {},
+        },
+        "worker_reaped": {
+            "returncode": -15,
+            "waitid": "reaped",
+            "scans": [[_ORPHANED_CLIENT]],
+            "now": {},
+        },
+        "worker_reaped_unseen_by_popen": {
+            "returncode": None,
+            "waitid": "reaped",
+            "scans": [[_ORPHANED_CLIENT]],
+            "now": {},
+        },
+        "worker_pid_names_another_process": {
+            "returncode": None,
+            "waitid": "running",
+            "scans": [[_WORKER, _CLIENT]],
+            "now": {"4242": 2},
+        },
+        "member_pid_reused": {
+            "returncode": None,
+            "waitid": "running",
+            "scans": [[_WORKER, _CLIENT]],
+            "now": {"4343": 6},
+        },
+        "member_started_after_a_scan": {
+            "returncode": None,
+            "waitid": "running",
+            "scans": [[_WORKER], [_WORKER, [4545, 4242, 4242, 9]]],
+            "now": {},
+        },
+        "members_start_on_every_scan": {
+            "returncode": None,
+            "waitid": "running",
+            "scans": [
+                [_WORKER, *([5000 + n, 4242, 4242, 9] for n in range(1, count))]
+                for count in range(1, 7)
+            ],
+            "now": {},
+        },
+    }
+)
+
+
+@pytest.fixture(scope="module")
+def worker_signals(repo_paths: RepoPaths) -> dict[str, Any]:
+    """Every stand-in signal of ``_SIGNAL_CASES``, run once in one fresh interpreter."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    completed = subprocess.run(
+        [sys.executable, "-c", _SIGNAL_SCRIPT, str(driver), json.dumps(dict(_SIGNAL_CASES))],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+@pytest.mark.parametrize(
+    ("case", "sent", "scans"),
+    [
+        pytest.param(
+            "worker_running",
+            [
+                ["killpg", 4242, "SIGTERM"],
+                ["pidfd", 4242, "SIGTERM"],
+                ["pidfd", 4343, "SIGTERM"],
+            ],
+            2,
+            id="worker_running",
+        ),
+        pytest.param(
+            "worker_exited_unreaped",
+            [
+                ["killpg", 4242, "SIGTERM"],
+                ["pidfd", 4242, "SIGTERM"],
+                ["pidfd", 4343, "SIGTERM"],
+            ],
+            2,
+            id="worker_exited_unreaped",
+        ),
+        pytest.param("worker_reaped", [["pidfd", 4343, "SIGTERM"]], 2, id="worker_reaped"),
+        pytest.param(
+            "worker_reaped_unseen_by_popen",
+            [["pidfd", 4343, "SIGTERM"]],
+            2,
+            id="worker_reaped_unseen_by_popen",
+        ),
+        pytest.param(
+            "worker_pid_names_another_process",
+            [["pidfd", 4343, "SIGTERM"]],
+            2,
+            id="worker_pid_names_another_process",
+        ),
+        pytest.param(
+            "member_pid_reused",
+            [["killpg", 4242, "SIGTERM"], ["pidfd", 4242, "SIGTERM"]],
+            2,
+            id="member_pid_reused",
+        ),
+        pytest.param(
+            "member_started_after_a_scan",
+            [
+                ["killpg", 4242, "SIGTERM"],
+                ["pidfd", 4242, "SIGTERM"],
+                ["pidfd", 4545, "SIGTERM"],
+            ],
+            3,
+            id="member_started_after_a_scan",
+        ),
+        pytest.param(
+            "members_start_on_every_scan",
+            [
+                ["killpg", 4242, "SIGTERM"],
+                ["pidfd", 4242, "SIGTERM"],
+                ["pidfd", 5001, "SIGTERM"],
+                ["pidfd", 5002, "SIGTERM"],
+                ["pidfd", 5003, "SIGTERM"],
+            ],
+            4,
+            id="members_start_on_every_scan",
+        ),
+    ],
+)
+def test_oda_driver_signals_only_processes_it_holds(
+    case: str, sent: list[list[Any]], scans: int, worker_signals: dict[str, Any]
+) -> None:
+    """A signal of the worker's tree reaches each member through a pidfd whose process has the
+    member's start time, and one process group, the worker's, only while the worker is the
+    driver's unreaped child, running or exited, and still the process its spawn recorded (AAP
+    0.5.5). A group no such process pins (the Java client's, the worker's once reaped or once its
+    pid names another process) is never signalled, nor is a member whose pid names another
+    process. ``/proc`` is scanned again until a scan finds no member that has not had the signal,
+    four scans at most, so a process started after a scan has it too."""
+    assert worker_signals[case] == {"sent": sent, "scans": scans}
+
+
+#: Runs the ODA driver's ``_watch`` and then the final drain of the worker's output (the driver's
+#: path is argv[1]) in a fresh interpreter, with the gap and connect deadlines set to argv[2]
+#: seconds. Per case of argv[3], the output and the event pipe are each ``silent`` (a pipe that
+#: stays open with nothing written), ``flood`` (``/dev/zero``: a reader that is always ready and
+#: never reaches a newline) or, for the events, ``connect`` (one record starting the connect
+#: operation, then silence). Per case it prints the timed-out operation, the errors, and whether
+#: the watch and the drain each ended within argv[4] seconds of their bounds.
+_WATCH_SCRIPT = r"""
+import importlib.util, json, os, sys, time
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+
+seconds, margin = float(sys.argv[2]), float(sys.argv[4])
+driver._GAP_SECONDS = driver._CONNECT_SECONDS = seconds
+outcomes = {}
+for name, (output_source, event_source) in json.loads(sys.argv[3]).items():
+    opened = []
+
+    def source(kind):
+        if kind == "flood":
+            opened.append(os.open("/dev/zero", os.O_RDONLY))
+            return opened[-1]
+        read, write = os.pipe()
+        opened.extend((read, write))
+        if kind == "connect":
+            os.write(write, b'{"event": "start", "op": "connect"}\n')
+        return read
+
+    output = driver._WorkerOutput(source(output_source))
+    events = source(event_source)
+    seen = driver._Supervision()
+    started = time.monotonic()
+    driver._watch(seen, None, events, output, 3600)
+    late = time.monotonic() - started - seconds
+    started = time.monotonic()
+    output.drain()
+    drained = time.monotonic() - started
+    for descriptor in opened:
+        os.close(descriptor)
+    outcomes[name] = {
+        "timed_out": seen.timed_out,
+        "errors": seen.errors,
+        "on_time": 0 <= late < margin,
+        "drained": drained < driver._DRAIN_SECONDS + margin,
+        "late": round(late, 3),
+        "drain_seconds": round(drained, 3),
+    }
+print(json.dumps(outcomes))
+"""
+#: The stand-in watches: the source of the worker's output and of its events.
+_WATCH_CASES = MappingProxyType(
+    {
+        "output_flood": ("flood", "silent"),
+        "output_flood_during_connect": ("flood", "connect"),
+        "event_record_without_end": ("silent", "flood"),
+        "both_flood": ("flood", "flood"),
+    }
+)
+#: The stand-in gap and connect deadline, and how late past a bound a watch or drain may end.
+_WATCH_SECONDS = 0.5
+_WATCH_MARGIN = 1.0
+
+
+@pytest.fixture(scope="module")
+def worker_watches(repo_paths: RepoPaths) -> dict[str, Any]:
+    """Every stand-in watch of ``_WATCH_CASES``, run once in one fresh interpreter."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _WATCH_SCRIPT,
+            str(driver),
+            str(_WATCH_SECONDS),
+            json.dumps(dict(_WATCH_CASES)),
+            str(_WATCH_MARGIN),
+        ],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+@pytest.mark.parametrize(
+    ("case", "timed_out", "errors"),
+    [
+        pytest.param(
+            "output_flood", "the gap after the start of the worker", [], id="output_flood"
+        ),
+        pytest.param(
+            "output_flood_during_connect", "connect", [], id="output_flood_during_connect"
+        ),
+        pytest.param(
+            "event_record_without_end",
+            "the gap after the start of the worker",
+            ["the worker wrote 1 unreadable event"],
+            id="event_record_without_end",
+        ),
+        pytest.param(
+            "both_flood",
+            "the gap after the start of the worker",
+            ["the worker wrote 1 unreadable event"],
+            id="both_flood",
+        ),
+    ],
+)
+def test_oda_driver_watch_keeps_its_deadline_under_a_flood(
+    case: str, timed_out: str, errors: list[str], worker_watches: dict[str, Any]
+) -> None:
+    """Worker output that never pauses, or an event record that never ends, delays neither the
+    deadline check nor the event reads (AAP 0.5.5): each wakeup of the watch reads a bounded amount
+    of each, the deadline expires on time, an event record past its limit is dropped and counted as
+    one unreadable event instead of being held, and the final drain of the output ends within its
+    bound of time and size although the pipe never empties."""
+    outcome = dict(worker_watches[case])
+    late, drain_seconds = outcome.pop("late"), outcome.pop("drain_seconds")
+    assert outcome == {
+        "timed_out": timed_out,
+        "errors": errors,
+        "on_time": True,
+        "drained": True,
+    }, f"the watch ended {late} s after its deadline and the drain took {drain_seconds} s"
+
+
+#: Runs the ODA driver's ``_prepare_root`` (the driver's path is argv[1]) in a fresh interpreter,
+#: so the test process never imports the driver, under umask 022, once per case of argv[3], each in
+#: its own new directory below argv[2]. A case lays out directories (name to mode), empty files and
+#: links, then asks for its work root; stand-ins can make the ``mkdir`` of one basename fail with
+#: ENOSPC, have a concurrent run make one basename first (``mkdir`` raises EEXIST after making it),
+#: move the level ``a`` to ``moved`` and leave a link ``a`` to ``elsewhere`` just before the
+#: ``mkdir`` of one basename, or give the run another user id. Per case it prints the refusal
+#: (class and message) or "opened", whether the opened descriptor is the directory at the returned
+#: absolute path, the descriptors left open and every entry below the case directory afterwards (a
+#: directory with its permission and sticky bits).
+_WORK_ROOT_SCRIPT = r"""
+import errno, importlib.util, json, os, stat, sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+repo = driver.RepoPaths.checkout()
+real_mkdir, real_getuid = os.mkdir, os.getuid
+os.umask(0o022)
+
+
+def stand_in_mkdir(base, fails, concurrent, swap):
+    def mkdir(name, mode=0o777, *, dir_fd=None):
+        if os.path.basename(name) == swap:
+            os.rename(base / "a", base / "moved")
+            os.symlink("elsewhere", base / "a")
+        if os.path.basename(name) == concurrent:
+            real_mkdir(name, 0o755, dir_fd=dir_fd)
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST))
+        if os.path.basename(name) == fails:
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        real_mkdir(name, mode, dir_fd=dir_fd)
+
+    return mkdir
+
+
+def entries(base):
+    found = {}
+    for top, dirs, files in os.walk(base):
+        for name in dirs + files:
+            path = os.path.join(top, name)
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode):
+                kind = "link"
+            elif stat.S_ISDIR(info.st_mode):
+                kind = f"dir {info.st_mode & 0o1777:o}"
+            else:
+                kind = "file"
+            found[os.path.relpath(path, base)] = kind
+    return found
+
+
+outcomes = {}
+for name, case in json.loads(sys.argv[3]).items():
+    base = Path(sys.argv[2]) / name
+    base.mkdir()
+    for relative, mode in case.get("dirs", {}).items():
+        (base / relative).mkdir()
+        os.chmod(base / relative, int(mode, 8))
+    for relative in case.get("files", ()):
+        (base / relative).write_bytes(b"")
+    for relative, target in case.get("links", {}).items():
+        os.symlink(target, base / relative)
+    asked = str(base / case["root"])
+    before = len(os.listdir("/proc/self/fd"))
+    os.mkdir = stand_in_mkdir(base, case.get("fails"), case.get("concurrent"), case.get("swap"))
+    if case.get("other_user"):
+        os.getuid = lambda: real_getuid() + 1
+    same = None
+    try:
+        root = driver._prepare_root(asked, repo, create=case.get("create", True))
+    except Exception as exc:
+        outcome = f"{type(exc).__name__}: {exc}"
+    else:
+        outcome = "opened"
+        same = root.path == asked and os.path.samestat(os.fstat(root.fd), os.lstat(asked))
+        root.close()
+    finally:
+        os.mkdir, os.getuid = real_mkdir, real_getuid
+    outcomes[name] = {
+        "outcome": outcome,
+        "same": same,
+        "leaked": len(os.listdir("/proc/self/fd")) - before,
+        "entries": entries(base),
+    }
+print(json.dumps(outcomes))
+"""
+#: The work-root cases: the layout each starts from, the root it asks for and its stand-ins.
+_WORK_ROOT_CASES = MappingProxyType(
+    {
+        "nested_levels_made": {"root": "a/b/root"},
+        "existing_root_opened": {"dirs": {"root": "700"}, "root": "root"},
+        "link_above_root": {
+            "dirs": {"target": "755"},
+            "links": {"link": "target"},
+            "root": "link/x/root",
+        },
+        "dangling_link_as_root": {"links": {"root": "absent"}, "root": "root"},
+        "file_above_root": {"files": ["file"], "root": "file/x/root"},
+        "level_replaced_by_a_link": {
+            "dirs": {"a": "755", "elsewhere": "755"},
+            "root": "a/b/root",
+            "swap": "b",
+        },
+        "failed_mkdir": {"dirs": {"kept": "755"}, "root": "kept/n1/n2/root", "fails": "root"},
+        "concurrent_level": {
+            "dirs": {"kept": "755"},
+            "root": "kept/n1/n2/root",
+            "concurrent": "n1",
+            "fails": "root",
+        },
+        "sticky_parent": {"dirs": {"shared": "1777"}, "root": "shared/n1/n2/root", "fails": "root"},
+        "world_writable_parent": {
+            "dirs": {"open": "777"},
+            "root": "open/n1/n2/root",
+            "fails": "root",
+        },
+        "group_writable_parent": {
+            "dirs": {"group": "770"},
+            "root": "group/n1/n2/root",
+            "fails": "root",
+        },
+        "new_root_of_another_user": {"root": "root", "other_user": True},
+        "existing_root_group_writable": {"dirs": {"root": "770"}, "root": "root"},
+        "absent_root_not_made": {"root": "n1/root", "create": False},
+    }
+)
+
+
+@pytest.fixture(scope="module")
+def work_roots(repo_paths: RepoPaths, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """Every case of ``_WORK_ROOT_CASES``, run once in one fresh interpreter."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    base = tmp_path_factory.mktemp("work-roots")
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _WORK_ROOT_SCRIPT,
+            str(driver),
+            str(base),
+            json.dumps(dict(_WORK_ROOT_CASES)),
+        ],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+_NOT_CREATED = "InputDataError: --work-dir cannot be created (No space left on device)"
+
+
+@pytest.mark.parametrize(
+    ("case", "outcome", "entries"),
+    [
+        pytest.param(
+            "nested_levels_made",
+            "opened",
+            {"a": "dir 755", "a/b": "dir 755", "a/b/root": "dir 700"},
+            id="nested_levels_made",
+        ),
+        pytest.param(
+            "existing_root_opened", "opened", {"root": "dir 700"}, id="existing_root_opened"
+        ),
+        pytest.param(
+            "link_above_root",
+            "InputDataError: a component of --work-dir is a symbolic link",
+            {"link": "link", "target": "dir 755"},
+            id="link_above_root",
+        ),
+        pytest.param(
+            "dangling_link_as_root",
+            "InputDataError: a component of --work-dir is a symbolic link",
+            {"root": "link"},
+            id="dangling_link_as_root",
+        ),
+        pytest.param(
+            "file_above_root",
+            "InputDataError: a component of --work-dir is not a directory",
+            {"file": "file"},
+            id="file_above_root",
+        ),
+        pytest.param(
+            "level_replaced_by_a_link",
+            "InputDataError: --work-dir changed while it was verified",
+            {"a": "link", "elsewhere": "dir 755", "moved": "dir 755"},
+            id="level_replaced_by_a_link",
+        ),
+        pytest.param("failed_mkdir", _NOT_CREATED, {"kept": "dir 755"}, id="failed_mkdir"),
+        pytest.param(
+            "concurrent_level",
+            _NOT_CREATED,
+            {"kept": "dir 755", "kept/n1": "dir 755"},
+            id="concurrent_level",
+        ),
+        pytest.param("sticky_parent", _NOT_CREATED, {"shared": "dir 1777"}, id="sticky_parent"),
+        pytest.param(
+            "world_writable_parent",
+            _NOT_CREATED,
+            {"open": "dir 777", "open/n1": "dir 755"},
+            id="world_writable_parent",
+        ),
+        pytest.param(
+            "group_writable_parent",
+            _NOT_CREATED,
+            {"group": "dir 770", "group/n1": "dir 755"},
+            id="group_writable_parent",
+        ),
+        pytest.param(
+            "new_root_of_another_user",
+            "InputDataError: --work-dir is not owned by the current user",
+            {},
+            id="new_root_of_another_user",
+        ),
+        pytest.param(
+            "existing_root_group_writable",
+            "InputDataError: --work-dir is writable by its group or by others",
+            {"root": "dir 770"},
+            id="existing_root_group_writable",
+        ),
+        pytest.param(
+            "absent_root_not_made",
+            "InputDataError: --work-dir does not exist",
+            {},
+            id="absent_root_not_made",
+        ),
+    ],
+)
+def test_oda_driver_makes_the_work_root_through_verified_descriptors(
+    case: str, outcome: str, entries: dict[str, str], work_roots: dict[str, Any]
+) -> None:
+    """The work root is made as ``os.makedirs(root, mode=0o700)`` makes it, each missing level
+    by ``mkdir`` relative to its verified parent, and the root returned is the descriptor the walk
+    opened. A link or a non-directory on the path is refused before anything is made, and a level
+    replaced by a link while the root is made redirects nothing and is refused. A refusal after
+    creation (a failed ``mkdir``, a replaced level, another owner) removes the levels this run made
+    in a parent no other user can change (the user's own without group or other write, or a sticky
+    one) and only those: a level made in a group- or world-writable parent without the sticky bit
+    stays, since another user could have put a directory of theirs in its place, and so does an
+    existing directory, one a concurrent run made and an existing root a refusal finds. No
+    descriptor is left open (AAP 0.5.2)."""
+    result = work_roots[case]
+    assert (result["outcome"], result["entries"], result["leaked"]) == (outcome, entries, 0)
+    assert result["same"] is (True if outcome == "opened" else None)
+
+
+#: Runs the ODA driver's ``_Worker.check_config`` (the driver's path is argv[1]) in a fresh
+#: interpreter, so the test process never imports the driver, with a ``java -version`` deadline of
+#: argv[2] seconds, against a stand-in ``saspy`` whose configuration ``oda`` passes every key check
+#: and names the stand-in java of each case of argv[3]. Per case it prints the refusal's class and
+#: message, the seconds the check took, the events and facts it recorded and whether the process
+#: whose pid the stand-in wrote is still running (null: it wrote none), which it then kills.
+_JAVA_CHECK_SCRIPT = r"""
+import importlib.util, json, os, signal, sys, time
+from types import ModuleType, SimpleNamespace
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+driver._JAVA_SECONDS = int(sys.argv[2])
+sasbase = ModuleType("saspy.sasbase")
+sys.modules.update({"saspy": ModuleType("saspy"), "saspy.sasbase": sasbase})
+
+
+def running(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            state = handle.read().rsplit(b")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return False
+    return state not in (b"Z", b"X")
+
+
+outcomes = {}
+for name, (java, pid_file) in json.loads(sys.argv[3]).items():
+    oda = {
+        "java": java, "iomhost": [os.environ["SODA_IOM_HOST"]], "iomport": 8591,
+        "authkey": "oda", "encoding": "utf-8",
+    }
+    sasbase.SASconfig = lambda cfgname, oda=oda: SimpleNamespace(
+        SAScfg=SimpleNamespace(**{cfgname: oda}), cfgopts={}
+    )
+    events = []
+    worker = SimpleNamespace(facts={}, events=SimpleNamespace(emit=lambda **e: events.append(e)))
+    started = time.monotonic()
+    try:
+        driver._Worker.check_config(worker)
+        outcome = {"class": None, "message": None}
+    except Exception as exc:
+        outcome = {"class": type(exc).__name__, "message": str(exc)}
+    outcome.update(seconds=time.monotonic() - started, events=events, facts=worker.facts)
+    outcome["left"] = None
+    if os.path.exists(pid_file):
+        with open(pid_file, encoding="ascii") as handle:
+            pid = int(handle.read())
+        until = time.monotonic() + 5
+        while running(pid) and time.monotonic() < until:
+            time.sleep(0.05)
+        outcome["left"] = running(pid)
+        if outcome["left"]:
+            os.kill(pid, signal.SIGKILL)
+    outcomes[name] = outcome
+print(json.dumps(outcomes))
+"""
+_JAVA_DEADLINE = 2
+_JAVA_IOM_HOST = "synthetic-host.invalid"
+#: The stand-in java of each case, ``{pid}`` naming the file it writes a pid to: one whose
+#: ``-version`` never ends, one that ends at once leaving a child that holds its output pipes, and
+#: an executable text file without an interpreter line.
+_JAVA_CASES = MappingProxyType(
+    {
+        "hangs": "#!/bin/sh\necho $$ > {pid}\nexec sleep 45\n",
+        "holds_the_pipes": "#!/bin/sh\nsleep 45 &\necho $! > {pid}\n",
+        "cannot_run": "java -version\n",
+    }
+)
+
+
+@pytest.fixture(scope="module")
+def java_checks(repo_paths: RepoPaths, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """Every stand-in java of ``_JAVA_CASES``, checked once in one fresh interpreter."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    folder = tmp_path_factory.mktemp("java-check")
+    cases = {}
+    for name, text in _JAVA_CASES.items():
+        java, pid = folder / name / "java", folder / name / "pid"
+        java.parent.mkdir()
+        java.write_text(text.format(pid=shlex.quote(str(pid))), encoding="ascii")
+        java.chmod(0o755)
+        cases[name] = [str(java), str(pid)]
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _JAVA_CHECK_SCRIPT,
+            str(driver),
+            str(_JAVA_DEADLINE),
+            json.dumps(cases),
+        ],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1", "SODA_IOM_HOST": _JAVA_IOM_HOST},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return {"folder": str(folder), "outcomes": json.loads(completed.stdout)}
+
+
+@pytest.mark.parametrize(
+    ("case", "message", "waited", "left"),
+    [
+        pytest.param(
+            "hangs",
+            f"java -version did not finish within {_JAVA_DEADLINE} seconds",
+            True,
+            False,
+            id="hangs",
+        ),
+        pytest.param(
+            "holds_the_pipes",
+            f"java -version did not finish within {_JAVA_DEADLINE} seconds",
+            True,
+            False,
+            id="holds_the_pipes",
+        ),
+        pytest.param(
+            "cannot_run",
+            f"java -version could not be run: {os.strerror(errno.ENOEXEC)}",
+            False,
+            None,
+            id="cannot_run",
+        ),
+    ],
+)
+def test_oda_driver_refuses_a_java_that_hangs_or_cannot_run(
+    case: str, message: str, waited: bool, left: bool | None, java_checks: dict[str, Any]
+) -> None:
+    """A java whose ``-version`` does not end, or ends leaving a child that holds its output pipes,
+    is refused once the deadline passes, with its whole process group killed, and one the system
+    cannot execute is refused at once. Each refusal is one ``InputDataError`` naming the check and
+    its cause, never the configured path or a Python repr, before any event or fact is recorded
+    (AAP 0.5.5)."""
+    outcome = java_checks["outcomes"][case]
+    assert (outcome["class"], outcome["message"]) == ("InputDataError", message)
+    assert java_checks["folder"] not in outcome["message"]
+    assert (outcome["events"], outcome["facts"], outcome["left"]) == ([], {}, left)
+    assert (_JAVA_DEADLINE if waited else 0) <= outcome["seconds"] < _JAVA_DEADLINE + 10
+
 
 
 # --- Redaction of stdout, stderr, logging and report text (AAP 0.4.5, 0.5.8, 0.6.4) -------------
@@ -17917,6 +19839,917 @@ def test_a_driver_usage_error_never_shows_an_argument_value(
     assert (completed.returncode, completed.stdout, len(lines)) == (_STOP, "", 1), lines
     assert re.fullmatch(f"oda_driver: usage error: {shown}", lines[0]), lines[0]
     _assert_value_free(lines[0], _ESCAPING_SECRET)
+
+
+#: Runs the ODA driver's ``main`` (the driver's path is argv[1]) once per case of argv[2] in one
+#: fresh interpreter, so the test process never imports the driver. Each case sets synthetic
+#: ``SODA_USER`` and ``SODA_PASSWORD`` values and injects its failures into stand-ins, so nothing is
+#: created, connected or written. ``attempt`` fails the run with ``message`` before any attempt
+#: exists. ``record`` ends a stand-in probe attempt ``attempt_id`` with ``status`` and ``code``
+#: (``refused`` raises ``reason``; another status records ``reason`` when one is given), and a
+#: ``message`` fails its record write. ``restage`` refuses a held ``--stage-only`` run with
+#: ``reason``, and a ``message`` fails the record of that outcome. ``subjects`` are the subject
+#: values the run's redactor, or the held capture's (``_attempt_subjects``), holds, and ``home`` the
+#: session home the held capture's setup log states. With ``recorded`` the driver's own
+#: ``_write_record`` writes the record, or the restage outcome, into a stand-in that keeps each
+#: JSON text written. Per case it prints the exit status and the stdout and stderr lines, and with
+#: ``recorded`` the texts written too.
+_DRIVER_LINES_SCRIPT = r"""
+import contextlib, importlib.util, io, json, os, sys
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+originals = dict(vars(driver))
+
+
+class Held:
+    path = "/nonexistent/wpct-driver-lines"
+    role, record = "final", {"status": "accepted"}
+    home, written = None, []
+
+    def __init__(self, *_args):
+        self.directory = self
+        self.redactor = driver._environment_redactor(self.path).with_session(Held.home)
+
+    def replace(self, _name, data, _mode):
+        Held.written.append(data.decode("ascii"))
+
+    def close(self):
+        pass
+
+
+def failing(message, kind=driver.InputDataError):
+    def fail(*_args, **_kwargs):
+        raise kind(message)
+
+    return fail if message is not None else lambda *_args, **_kwargs: None
+
+
+def restage_recorder(directory, outcome, redactor):
+    driver._write_record(directory, driver._CAPTURE_RESULT, {"restages": [outcome]}, redactor)
+
+
+outcomes = {}
+for name, case in json.loads(sys.argv[2]).items():
+    vars(driver).update(originals)
+    os.environ.update(SODA_USER=case["user"], SODA_PASSWORD=case["password"])
+    Held.home, Held.written = case["home"], []
+    subjects = frozenset(case["subjects"])
+    argv = ["--mode", "probe", "--work-dir", Held.path]
+    if case["inject"] == "attempt":
+        driver._run_attempt = failing(case["message"])
+    elif case["inject"] == "record":
+
+        def execute(run, case=case):
+            if case["status"] == "refused":
+                raise driver.InputDataError(case["reason"])
+            run.record["status"] = case["status"]
+            run.record["reasons"].extend([case["reason"]] if case["reason"] else [])
+            return case["code"]
+
+        record = {
+            "role": "probe", "attempt_id": case["attempt_id"], "status": "starting",
+            "reasons": [], "conditions": [], "finished_utc": None, "exit_code": None,
+        }
+        run = driver._Run(
+            args=None, repo=None, root=Held(), attempt=Held(), record=record,
+            redactor=driver._environment_redactor().with_subjects(subjects),
+        )
+        driver._start = lambda *_args, run=run: run
+        driver._create_layout = lambda _attempt: None
+        driver._execute = execute
+        if not case["recorded"]:
+            driver._write_record = failing(case["message"], OSError)
+    else:
+        argv = ["--mode", "instrumented", "--stage-only", "--work-dir", Held.path,
+                "--attempt-id", "capture-01"]
+        driver._require_environment = lambda _names: {}
+        driver._prepare_root = lambda *_args, **_kwargs: Held()
+        driver._Attempt = Held
+        driver._attempt_subjects = lambda _attempt, subjects=subjects: subjects
+        driver._lock_stage = lambda _directory: None
+        driver._recover_stage = failing(case["reason"])
+        driver._record_restage = (
+            restage_recorder if case["recorded"] else failing(case["message"], OSError)
+        )
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = driver.main(argv)
+    outcomes[name] = [code, out.getvalue().splitlines(), err.getvalue().splitlines()]
+    if case["recorded"]:
+        outcomes[name].append(list(Held.written))
+print(json.dumps(outcomes))
+"""
+#: A synthetic password whose escaped form is another string's one-line escape: a message holding
+#: that string, a line break in place of the backslash and ``n``, prints the password itself.
+_ESCAPED_LITERAL_SECRET = "Rk4t\\nPw7z"
+#: A synthetic user value its percent-encoding rewrites, as an e-mail address login is.
+_ENCODED_USER = "syn.user@example.org"
+_DEADLINE = "the operation submit:probe exceeded its deadline"
+_PERCENT_SECRET = urllib.parse.quote(_ESCAPING_SECRET, safe="")
+#: The forms ``_ESCAPING_SECRET`` takes in a diagnostic, each unlike the value as typed.
+_SECRET_FORMS = MappingProxyType(
+    {
+        "literal": _ESCAPING_SECRET,
+        "repr": repr(_ESCAPING_SECRET)[1:-1],
+        "ascii": ascii(_ESCAPING_SECRET)[1:-1],
+        "json": json.dumps(_ESCAPING_SECRET)[1:-1],
+        "json_unicode": json.dumps(_ESCAPING_SECRET, ensure_ascii=False)[1:-1],
+        "unicode_escape": _ESCAPING_SECRET.encode("unicode_escape").decode("ascii"),
+        "bytes_repr": repr(_ESCAPING_SECRET.encode("utf-8"))[2:-1],
+        "latin1_view": _ESCAPING_SECRET.encode("utf-8").decode("latin-1"),
+        "percent": _PERCENT_SECRET,
+        "percent_lower": re.sub("%[0-9A-F]{2}", lambda hit: hit.group().lower(), _PERCENT_SECRET),
+        "percent_plus": urllib.parse.quote_plus(_ESCAPING_SECRET),
+        "shell": shlex.quote(_ESCAPING_SECRET),
+    }
+)
+
+
+#: Synthetic STUDYID and USUBJID values a run holds as its subject values: a plain one, one JSON
+#: escapes, one outside ASCII, and one holding a backslash and an ``n``, as the one-line escape
+#: writes a line break.
+_SYNTHETIC_SUBJECTS = ("SYN-07-0421", 'SYN"07\\0422', "SYN-07-\u00e90423", "SYN\\n0424")
+#: A reason holding a value of ``_SYNTHETIC_SUBJECTS`` in each form a message can give it; the last
+#: holds a line break, which the escaping of the message turns into the value.
+_SUBJECT_FORMS = MappingProxyType(
+    {
+        "plain": _SYNTHETIC_SUBJECTS[0],
+        "json_escaped": json.dumps(_SYNTHETIC_SUBJECTS[1])[1:-1],
+        "json_ascii": json.dumps(_SYNTHETIC_SUBJECTS[2])[1:-1],
+        "latin1_view": _SYNTHETIC_SUBJECTS[2].encode("utf-8").decode("latin-1"),
+        "made_by_the_escaping": "SYN\n0424",
+    }
+)
+#: The session home a held ``--stage-only`` capture's setup log states.
+_LINES_HOME = "/home/u5550123"
+
+
+def _line_case(inject: str, **values: object) -> dict[str, object]:
+    """One case of ``_DRIVER_LINES_SCRIPT``: the synthetic user and escaping password unless
+    ``values`` gives others, probe attempt ``lines-01``, no subject value and no session home, and
+    stand-in record writes."""
+    defaults = {
+        "user": _SYNTHETIC_USER,
+        "password": _ESCAPING_SECRET,
+        "attempt_id": "lines-01",
+        "subjects": [],
+        "home": None,
+        "recorded": False,
+    }
+    keys = ("message", "status", "code", "reason")
+    return {"inject": inject, **defaults, **dict.fromkeys(keys), **values}
+
+
+_DRIVER_LINE_CASES = MappingProxyType(
+    {
+        **{
+            f"form_{name}": _line_case("attempt", message=f"cannot read {form}")
+            for name, form in _SECRET_FORMS.items()
+        },
+        "escaped_literal": _line_case(
+            "attempt", password=_ESCAPED_LITERAL_SECRET, message="cannot read Rk4t\nPw7z"
+        ),
+        "encoded_user": _line_case(
+            "attempt", user=_ENCODED_USER, message="cannot read syn.user%40example.org"
+        ),
+        "banner_attempt_id": _line_case(
+            "record", user="lines-user-01", attempt_id="lines-user-01", status="accepted", code=0
+        ),
+        "write_failure_form": _line_case(
+            "record",
+            status="accepted",
+            code=0,
+            message=f"cannot write {_SECRET_FORMS['json']}",
+        ),
+        "accepted_unwritten": _line_case(
+            "record", status="accepted", code=0, message="synthetic write failure"
+        ),
+        "rejected_unwritten": _line_case(
+            "record", status="rejected", code=1, message="synthetic write failure"
+        ),
+        "refused_unwritten": _line_case(
+            "record",
+            status="refused",
+            reason="synthetic refusal",
+            message="synthetic write failure",
+        ),
+        "timed_out_unwritten": _line_case(
+            "record",
+            status="timed out",
+            code=2,
+            reason=_DEADLINE,
+            message="synthetic write failure",
+        ),
+        "restage_recorded": _line_case("restage", reason="synthetic restage refusal"),
+        "restage_unrecorded": _line_case(
+            "restage", reason="synthetic restage refusal", message="synthetic record failure"
+        ),
+        **{
+            f"subject_{name}": _line_case(
+                "record",
+                status="refused",
+                reason=f"cannot read {form}",
+                subjects=list(_SYNTHETIC_SUBJECTS),
+                recorded=True,
+            )
+            for name, form in _SUBJECT_FORMS.items()
+        },
+        "subject_record_withheld": _line_case(
+            "record",
+            status="failed",
+            code=2,
+            reason=f"the worker read {_SYNTHETIC_SUBJECTS[0]}",
+            subjects=list(_SYNTHETIC_SUBJECTS),
+            recorded=True,
+        ),
+        "restage_subject": _line_case(
+            "restage",
+            reason=f"cannot rebuild {_SYNTHETIC_SUBJECTS[0]}",
+            subjects=list(_SYNTHETIC_SUBJECTS),
+            recorded=True,
+        ),
+        "restage_session_home": _line_case(
+            "restage", reason=f"cannot rebuild {_LINES_HOME}/wpct-oda-lines", home=_LINES_HOME
+        ),
+    }
+)
+
+
+@pytest.fixture(scope="module")
+def driver_lines(repo_paths: RepoPaths) -> dict[str, list[Any]]:
+    """Every case of ``_DRIVER_LINE_CASES``, run once in one fresh interpreter."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _DRIVER_LINES_SCRIPT,
+            str(driver),
+            json.dumps(dict(_DRIVER_LINE_CASES)),
+        ],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+_MASKED_ERROR = "oda_driver: error: InputDataError: cannot read <SODA_PASSWORD>"
+
+
+@pytest.mark.parametrize(
+    ("case", "stdout", "stderr"),
+    [
+        *(
+            pytest.param(f"form_{name}", [], [_MASKED_ERROR], id=f"password_{name}")
+            for name in _SECRET_FORMS
+        ),
+        pytest.param(
+            "escaped_literal",
+            [],
+            ["oda_driver: error: (text not shown: it holds a form of SODA_PASSWORD)"],
+            id="password_made_by_the_escaping",
+        ),
+        pytest.param(
+            "encoded_user",
+            [],
+            ["oda_driver: error: (text not shown: it holds a form of SODA_USER)"],
+            id="user_percent_encoded",
+        ),
+        pytest.param(
+            "write_failure_form",
+            [f"{PROGRAM_07_02} probe attempt lines-01: refused (exit 2)"],
+            [
+                (
+                    "oda_driver: error: capture_result.json is not written: OSError: cannot "
+                    "write <SODA_PASSWORD>; the attempt, accepted with exit 0, is refused"
+                )
+            ],
+            id="password_in_a_record_write_failure",
+        ),
+        pytest.param(
+            "banner_attempt_id",
+            [f"{PROGRAM_07_02} probe attempt <SODA_USER>: accepted (exit 0)"],
+            [],
+            id="user_as_the_attempt_id",
+        ),
+        pytest.param(
+            "restage_session_home",
+            [],
+            ["oda_driver: error: InputDataError: cannot rebuild <ODA_HOME>/wpct-oda-lines"],
+            id="session_home_in_a_stage_only_failure",
+        ),
+    ],
+)
+def test_every_driver_line_masks_or_withholds_a_protected_value(
+    case: str, stdout: list[str], stderr: list[str], driver_lines: dict[str, list[Any]]
+) -> None:
+    """Every line the ODA driver prints passes one guard (AAP 0.5.5, 0.5.8). Each quoted,
+    escaped or encoded form of the password becomes ``<SODA_PASSWORD>`` before the line is
+    escaped. A form the escaping itself makes, or a form of the user the redaction rule leaves, is
+    withheld behind a notice that names the field. The banner's operator-given attempt
+    identifier is redacted like any other text, and a ``--stage-only`` failure line passes the
+    capture's own guard, which knows the session home its setup log states."""
+    code = _STOP if stderr else _PASS
+
+    assert driver_lines[case] == [code, stdout, stderr]
+    for line in stdout + stderr:
+        _assert_no_secret_form(line, _DRIVER_LINE_CASES[case])
+
+
+def _assert_no_secret_form(line: str, case: Mapping[str, object]) -> None:
+    """``line`` holds no form of the case's password or user value (``_value_forms``, including
+    every run of four or more ASCII letters and digits, and the percent-encoding)."""
+    for value in (str(case["password"]), str(case["user"])):
+        forms = _value_forms(value) | {urllib.parse.quote(value, safe="")}
+        assert [form for form in sorted(forms) if form in line] == [], line
+
+
+_UNWRITTEN = "capture_result.json is not written: OSError: synthetic write failure"
+
+
+@pytest.mark.parametrize(
+    ("case", "stdout", "stderr"),
+    [
+        pytest.param(
+            "accepted_unwritten",
+            [f"{PROGRAM_07_02} probe attempt lines-01: refused (exit 2)"],
+            [f"oda_driver: error: {_UNWRITTEN}; the attempt, accepted with exit 0, is refused"],
+            id="accepted",
+        ),
+        pytest.param(
+            "rejected_unwritten",
+            [f"{PROGRAM_07_02} probe attempt lines-01: refused (exit 2)"],
+            [f"oda_driver: error: {_UNWRITTEN}; the attempt, rejected with exit 1, is refused"],
+            id="rejected",
+        ),
+        pytest.param(
+            "refused_unwritten",
+            [f"{PROGRAM_07_02} probe attempt lines-01: refused (exit 2)"],
+            [f"oda_driver: error: InputDataError: synthetic refusal; {_UNWRITTEN}"],
+            id="refused",
+        ),
+        pytest.param(
+            "timed_out_unwritten",
+            [f"{PROGRAM_07_02} probe attempt lines-01: timed out (exit 2)"],
+            [f"oda_driver: error: {_DEADLINE}; {_UNWRITTEN}"],
+            id="timed_out",
+        ),
+        pytest.param(
+            "restage_recorded",
+            [],
+            ["oda_driver: error: InputDataError: synthetic restage refusal"],
+            id="stage_only_recorded",
+        ),
+        pytest.param(
+            "restage_unrecorded",
+            [],
+            [
+                (
+                    "oda_driver: error: InputDataError: the --stage-only outcome is not recorded "
+                    "in capture_result.json (OSError: synthetic record failure) after "
+                    "InputDataError: synthetic restage refusal"
+                )
+            ],
+            id="stage_only_unrecorded",
+        ),
+    ],
+)
+def test_an_unrecorded_outcome_is_refused_with_one_diagnostic(
+    case: str, stdout: list[str], stderr: list[str], driver_lines: dict[str, list[Any]]
+) -> None:
+    """An attempt whose terminal record cannot be written ends with exit 2 and a status that
+    says so: an accepted or rejected outcome becomes ``refused``, and a refused or timed-out one
+    keeps its status. One stderr line names the refusal and the unwritten record (AAP 0.5.5). A
+    refused ``--stage-only`` run prints one line too, and that line also names an outcome its
+    record could not hold."""
+    assert driver_lines[case] == [_STOP, stdout, stderr]
+
+
+_SUBJECT_NOTICE = "(text not shown: it holds a form of a subject value)"
+_SUBJECT_REFUSED = f"{PROGRAM_07_02} probe attempt lines-01: refused (exit 2)"
+
+
+def _written_reasons(text: str) -> list[str]:
+    """The reasons of a capture_result.json text the driver wrote: the attempt's own, or those
+    of its last ``--stage-only`` outcome."""
+    record = json.loads(text)
+    return record["restages"][-1]["reasons"] if "restages" in record else record["reasons"]
+
+
+@pytest.mark.parametrize(
+    ("case", "stdout", "stderr", "reasons"),
+    [
+        *(
+            pytest.param(
+                f"subject_{name}",
+                [_SUBJECT_REFUSED],
+                [f"oda_driver: error: {_SUBJECT_NOTICE}"],
+                [[_SUBJECT_NOTICE]],
+                id=f"refusal_{name}",
+            )
+            for name in _SUBJECT_FORMS
+        ),
+        pytest.param(
+            "subject_record_withheld",
+            [f"{PROGRAM_07_02} probe attempt lines-01: failed (exit 2)"],
+            [
+                (
+                    f"oda_driver: error: {_SUBJECT_NOTICE}; capture_result.json is not written: "
+                    "InputDataError: capture_result.json would hold 1 subject value and is withheld"
+                )
+            ],
+            [],
+            id="record_withheld_for_its_reason",
+        ),
+        pytest.param(
+            "restage_subject",
+            [],
+            [f"oda_driver: error: {_SUBJECT_NOTICE}"],
+            [[_SUBJECT_NOTICE]],
+            id="stage_only_failure",
+        ),
+    ],
+)
+def test_no_driver_line_or_record_shows_a_subject_value(
+    case: str,
+    stdout: list[str],
+    stderr: list[str],
+    reasons: list[list[str]],
+    driver_lines: dict[str, list[Any]],
+) -> None:
+    """A refusal that holds a subject value of the run, plain or in any form qualify seeks (JSON
+    escaped, the Latin-1 view of its UTF-8 bytes, or made by the escaping of the line), is
+    printed and recorded as the notice that names the field, never as its text (AAP 0.5.5,
+    0.5.8). A record withheld for a reason holding one leaves one stderr line that withholds the
+    reason and still names the unwritten record, and a ``--stage-only`` failure line passes the
+    capture's own guard, which holds the capture's subject values."""
+    code, out, err, written = driver_lines[case]
+
+    assert [code, out, err] == [_STOP, stdout, stderr]
+    assert [_written_reasons(text) for text in written] == reasons
+    assert [
+        text
+        for text in [*out, *err, *written]
+        if qualify.holds_protected_value(text, subjects=_SYNTHETIC_SUBJECTS)
+    ] == []
+
+
+#: Runs the ODA driver's ``main`` (the driver's path is argv[1]) once per case of argv[2] in one
+#: fresh interpreter, so the test process never imports the driver. A case's probe attempt
+#: ``ending-01`` runs for real below its own work root argv[3]/<case>, outside the checkout, with
+#: synthetic ``SODA_USER`` and ``SODA_PASSWORD`` values; the environment, authinfo and pin checks
+#: are stand-ins that pass, and no worker starts. ``signal`` names the step (``_check_pins``, before
+#: the attempt exists, or ``_create_layout``, after) that ends by delivering a real SIGINT to the
+#: interpreter, and ``unwritten`` fails every record write. ``session`` replaces the supervision
+#: with a stand-in that announces the session home ``home`` and records its ``exit``, ``errors``
+#: and ``info``; with ``worker`` it leaves the worker's record, holding the probe log ``probe_log``
+#: in download/ when one is given, and with ``raises`` it raises that refusal. In every text
+#: ``{home}`` and ``{account}`` stand for the session home and its last segment. ``restage``
+#: delivers the SIGINT while a held ``--stage-only`` run recovers its stage (stand-ins as in
+#: ``_DRIVER_LINES_SCRIPT``) and, with ``unwritten``, fails the record of that outcome. Per case it
+#: prints the exit status, the stdout and stderr lines, the class of anything ``main`` let escape
+#: and the ``--stage-only`` outcomes recorded.
+_DRIVER_ENDINGS_SCRIPT = r"""
+import contextlib, hashlib, importlib.util, io, json, os, signal, sys, time
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+originals = dict(vars(driver))
+
+
+class Held:
+    path = "/nonexistent/wpct-driver-endings"
+    role, record = "final", {"status": "accepted"}
+
+    def __init__(self, *_args):
+        self.directory, self.redactor = self, driver._environment_redactor(self.path)
+
+    def close(self):
+        pass
+
+
+def interrupting(step):
+    def run(*args, **kwargs):
+        value = step(*args, **kwargs)
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(30)
+        return value
+
+    return run
+
+
+def failing(message):
+    def fail(*_args, **_kwargs):
+        raise OSError(message)
+
+    return fail
+
+
+def supervising(case):
+    home = case["home"]
+    shown = lambda text: text.format(home=home, account=home.rsplit("/", 1)[-1])
+
+    def supervise(root, attempt, spec, job_seconds, redactor, seen):
+        seen.oda_home = home
+        seen.exit_code = case["exit"]
+        seen.errors.extend(shown(error) for error in case["errors"])
+        seen.info.update({key: shown(value) for key, value in case["info"].items()})
+        if case["worker"] is not None:
+            worker = dict(case["worker"], files={})
+            if case["probe_log"] is not None:
+                data = shown(case["probe_log"]).encode("utf-8")
+                with attempt.child(driver._DOWNLOAD) as download:
+                    download.create(driver._PROBE_LOG, data)
+                worker["files"][driver._PROBE_LOG] = {
+                    "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
+                    "origin": "session",
+                }
+            attempt.create(driver._WORKER_RESULT, json.dumps(worker).encode("ascii"))
+        if case["raises"] is not None:
+            raise driver.InputDataError(shown(case["raises"]))
+
+    return supervise
+
+
+outcomes = {}
+for name, case in json.loads(sys.argv[2]).items():
+    vars(driver).update(originals)
+    os.environ.update(SODA_USER=case["user"], SODA_PASSWORD=case["password"])
+    driver._require_environment = lambda _names: {}
+    driver._check_authinfo = lambda: None
+    driver._check_pins = lambda _repo: {"saspy": "5.110.0"}
+    restages = []
+    argv = ["--mode", "probe", "--work-dir", os.path.join(sys.argv[3], name),
+            "--attempt-id", "ending-01"]
+    if case["inject"] == "restage":
+        argv = ["--mode", "instrumented", "--stage-only", "--work-dir", Held.path,
+                "--attempt-id", "capture-01"]
+        driver._prepare_root = lambda *_args, **_kwargs: Held()
+        driver._Attempt = Held
+        driver._lock_stage = lambda _directory: None
+        driver._recover_stage = interrupting(lambda _directory: None)
+
+        def record_restage(_directory, outcome, _redactor, case=case):
+            if case["unwritten"]:
+                raise OSError("synthetic record failure")
+            restages.append({key: outcome[key] for key in ("status", "exit_code", "reasons")})
+
+        driver._record_restage = record_restage
+    elif case["inject"] == "session":
+        driver._supervise = supervising(case)
+    else:
+        setattr(driver, case["signal"], interrupting(getattr(driver, case["signal"])))
+    if case["unwritten"] and case["inject"] != "restage":
+        driver._write_record = failing("synthetic write failure")
+    out, err = io.StringIO(), io.StringIO()
+    code = escaped = None
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = driver.main(argv)
+        except BaseException as exc:
+            escaped = type(exc).__name__
+    outcomes[name] = {
+        "code": code, "escaped": escaped, "stdout": out.getvalue().splitlines(),
+        "stderr": err.getvalue().splitlines(), "restages": restages,
+    }
+print(json.dumps(outcomes))
+"""
+#: The session home a stand-in worker announces, and its account, the home's last segment.
+_SESSION_HOME = "/home/u7654321"
+_SESSION_ACCOUNT = "u7654321"
+#: A probe log that completes and quotes the session home and its account in a warning.
+_SESSION_PROBE_LOG = (
+    "WARNING: synthetic warning on {home}/wpct-oda-endings/probe.txt, Owner Name={account},"
+    "Group Name=oda,\n"
+    "NOTE: (WPCT ODA) Probe GLM Number of Observations Read=2\n"
+    "NOTE: (WPCT ODA) Probe finished with SYSCC=0\n"
+)
+
+
+def _ending_case(inject: str, **values: object) -> dict[str, object]:
+    """One case of ``_DRIVER_ENDINGS_SCRIPT``: the synthetic user and password, and nothing
+    injected but ``inject`` unless ``values`` sets it."""
+    defaults = {"user": _SYNTHETIC_USER, "password": _SYNTHETIC_PASSWORD, "unwritten": False}
+    session = {"home": _SESSION_HOME, "exit": _STOP, "errors": [], "info": {}}
+    keys = ("signal", "worker", "probe_log", "raises")
+    return {"inject": inject, **defaults, **session, **dict.fromkeys(keys), **values}
+
+
+def _stand_in_worker(status: str) -> dict[str, object]:
+    """A worker record of ``_Worker.record``'s shape, as the worker redacts it."""
+    return {
+        "status": status,
+        "oda_home_known": True,
+        "uploads": [],
+        "jobs": {"probe": 1.0},
+        "facts": {"syshostname": "synthetic-host"},
+    }
+
+
+_DRIVER_ENDING_CASES = MappingProxyType(
+    {
+        "sigint_before_attempt": _ending_case("signal", signal="_check_pins"),
+        "sigint_before_worker": _ending_case("signal", signal="_create_layout"),
+        "sigint_unwritten": _ending_case("signal", signal="_create_layout", unwritten=True),
+        "restage_interrupted": _ending_case("restage"),
+        "restage_unrecorded": _ending_case("restage", unwritten=True),
+        "session_accepted": _ending_case(
+            "session",
+            exit=_PASS,
+            worker=_stand_in_worker("completed"),
+            probe_log=_SESSION_PROBE_LOG,
+        ),
+        "session_failed": _ending_case(
+            "session",
+            errors=["the worker could not read {home}/wpct-oda-endings as {account}"],
+            worker=_stand_in_worker("failed"),
+        ),
+        "session_raised": _ending_case(
+            "session", raises="the worker stopped at {home}/wpct-oda-endings for {account}"
+        ),
+        "session_guarded": _ending_case(
+            "session",
+            info={"java_version": "openjdk 17 at {home}/jdk"},
+            worker=_stand_in_worker("failed"),
+        ),
+    }
+)
+
+
+@pytest.fixture(scope="module")
+def driver_endings(
+    repo_paths: RepoPaths, tmp_path_factory: pytest.TempPathFactory
+) -> tuple[Path, dict[str, dict[str, Any]]]:
+    """Every case of ``_DRIVER_ENDING_CASES``, run once in one fresh interpreter, and the
+    directory holding the work root of each."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    base = tmp_path_factory.mktemp("driver-endings")
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _DRIVER_ENDINGS_SCRIPT,
+            str(driver),
+            json.dumps(dict(_DRIVER_ENDING_CASES)),
+            str(base),
+        ],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert (completed.returncode, completed.stderr) == (0, ""), completed.stderr
+    return base, json.loads(completed.stdout)
+
+
+def _ending_record(base: Path, case: str) -> dict[str, Any] | None:
+    """The capture_result.json case ``case`` left for its attempt; None when there is none."""
+    path = base / case / "ending-01" / "capture_result.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+_INTERRUPTED = "the run was interrupted by KeyboardInterrupt"
+_ENDING_BANNER = f"{PROGRAM_07_02} probe attempt ending-01"
+
+
+@pytest.mark.parametrize(
+    ("case", "stdout", "stderr", "recorded"),
+    [
+        pytest.param(
+            "sigint_before_attempt",
+            [],
+            [f"oda_driver: error: {_INTERRUPTED}"],
+            None,
+            id="before_the_attempt_exists",
+        ),
+        pytest.param(
+            "sigint_before_worker",
+            [f"{_ENDING_BANNER}: interrupted (exit 2)"],
+            [f"oda_driver: error: {_INTERRUPTED}"],
+            {"status": "interrupted", "exit_code": _STOP, "reasons": [_INTERRUPTED]},
+            id="before_the_worker_starts",
+        ),
+        pytest.param(
+            "sigint_unwritten",
+            [f"{_ENDING_BANNER}: interrupted (exit 2)"],
+            [f"oda_driver: error: {_INTERRUPTED}; {_UNWRITTEN}"],
+            None,
+            id="record_unwritten",
+        ),
+        pytest.param(
+            "restage_interrupted",
+            [],
+            [f"oda_driver: error: {_INTERRUPTED}"],
+            [{"status": "interrupted", "exit_code": _STOP, "reasons": [_INTERRUPTED]}],
+            id="stage_only",
+        ),
+        pytest.param(
+            "restage_unrecorded",
+            [],
+            [
+                (
+                    "oda_driver: error: InputDataError: the --stage-only outcome is not recorded "
+                    "in capture_result.json (OSError: synthetic record failure) after "
+                    "KeyboardInterrupt"
+                )
+            ],
+            [],
+            id="stage_only_unrecorded",
+        ),
+    ],
+)
+def test_a_driver_sigint_outside_the_worker_run_ends_interrupted_with_one_line(
+    case: str,
+    stdout: list[str],
+    stderr: list[str],
+    recorded: object,
+    driver_endings: tuple[Path, dict[str, dict[str, Any]]],
+) -> None:
+    """A SIGINT the driver takes outside the supervised worker run is an interruption (AAP
+    0.5.5): exit 2 and one stderr line naming it, never a traceback. An attempt that exists ends
+    ``interrupted`` in its record, written once, with its banner; an unwritten record is named on
+    the same line. A ``--stage-only`` run records the interruption as its outcome."""
+    base, outcomes = driver_endings
+    outcome = outcomes[case]
+
+    assert (outcome["code"], outcome["escaped"]) == (_STOP, None)
+    assert (outcome["stdout"], outcome["stderr"]) == (stdout, stderr)
+    if case.startswith("restage"):
+        assert outcome["restages"] == recorded
+        return
+    record = _ending_record(base, case)
+    keys = ("status", "exit_code", "reasons")
+    assert (None if record is None else {key: record[key] for key in keys}) == recorded
+    if record is not None:
+        assert record["finished_utc"] is not None
+
+
+#: Runs the ODA driver's file (argv[1]) as the script it is, in a fresh interpreter, with a SIGINT
+#: delivered while it loads: the import of wpct, its first project module, sends one and waits.
+#: With argv[2] ``ignored`` the interpreter ignores SIGINT from its start, as under ``nohup``. The
+#: run has no ``SODA_*`` variable and names a work root that does not exist, so nothing is written.
+_LOADING_SIGINT_SCRIPT = r"""
+import importlib.abc, os, runpy, signal, sys, time
+
+if sys.argv[2] == "ignored":
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+class Interrupting(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name == "wpct":
+            sys.meta_path.remove(self)
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0.5)
+        return None
+
+
+sys.meta_path.insert(0, Interrupting())
+driver = sys.argv[1]
+sys.argv = [driver, "--mode", "probe", "--work-dir", "/nonexistent/wpct-driver-loading"]
+runpy.run_path(driver, run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize(
+    ("disposition", "stderr"),
+    [
+        pytest.param(
+            "default",
+            "oda_driver: error: the run was interrupted by SIGINT",
+            id="interrupted_while_loading",
+        ),
+        pytest.param(
+            "ignored",
+            (
+                "oda_driver: error: InputDataError: environment variable SODA_USER, "
+                "SODA_PASSWORD, SODA_IOM_HOST is not set"
+            ),
+            id="ignored_sigint_stays_ignored",
+        ),
+    ],
+)
+def test_a_driver_sigint_while_the_script_loads_ends_with_one_line(
+    disposition: str, stderr: str, repo_paths: RepoPaths
+) -> None:
+    """A SIGINT that reaches the driver script while its modules load, before ``main`` can take
+    it, ends the run as an interruption (AAP 0.5.5): exit 2 and one fixed stderr line, never a
+    traceback, and nothing written. A SIGINT the driver was started to ignore stays ignored, and
+    the run goes on to its first refusal."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    completed = subprocess.run(
+        [sys.executable, "-c", _LOADING_SIGINT_SCRIPT, str(driver), disposition],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+
+    assert (completed.returncode, completed.stdout) == (_STOP, "")
+    assert completed.stderr.splitlines() == [stderr]
+
+
+#: What the parent records and prints of the session texts of ``_DRIVER_ENDING_CASES``.
+_SESSION_WARNING = (
+    "WARNING: synthetic warning on <ODA_HOME>/wpct-oda-endings/probe.txt, "
+    "Owner Name=<SODA_USER>,Group Name=oda,"
+)
+_SESSION_ERROR = "the worker could not read <ODA_HOME>/wpct-oda-endings as <SODA_USER>"
+_SESSION_FAILURE = (
+    "InputDataError: the worker stopped at <ODA_HOME>/wpct-oda-endings for <SODA_USER>"
+)
+_SESSION_WITHHELD = (
+    "capture_result.json is not written: InputDataError: capture_result.json would hold the "
+    "session home, the session account and is withheld"
+)
+
+
+@pytest.mark.parametrize(
+    ("case", "code", "stdout", "stderr", "recorded"),
+    [
+        pytest.param(
+            "session_accepted",
+            _PASS,
+            [f"{_ENDING_BANNER}: accepted (exit 0)"],
+            [],
+            {"status": "accepted", "exit_code": _PASS, "warnings": {"probe": [_SESSION_WARNING]}},
+            id="probe_warning_quoted_redacted",
+        ),
+        pytest.param(
+            "session_failed",
+            _STOP,
+            [f"{_ENDING_BANNER}: failed (exit 2)"],
+            [f"oda_driver: error: {_SESSION_ERROR}"],
+            {"status": "failed", "exit_code": _STOP, "reasons": [_SESSION_ERROR]},
+            id="worker_error_redacted",
+        ),
+        pytest.param(
+            "session_raised",
+            _STOP,
+            [f"{_ENDING_BANNER}: refused (exit 2)"],
+            [f"oda_driver: error: {_SESSION_FAILURE}"],
+            {"status": "refused", "exit_code": _STOP, "reasons": [_SESSION_FAILURE]},
+            id="supervision_failure_redacted",
+        ),
+        pytest.param(
+            "session_guarded",
+            _STOP,
+            [f"{_ENDING_BANNER}: failed (exit 2)"],
+            [f"oda_driver: error: {_SESSION_WITHHELD}"],
+            {"status": "running", "exit_code": None},
+            id="record_holding_it_withheld",
+        ),
+    ],
+)
+def test_the_parent_redacts_and_scans_for_the_session_home_the_worker_announced(
+    case: str,
+    code: int,
+    stdout: list[str],
+    stderr: list[str],
+    recorded: dict[str, object],
+    driver_endings: tuple[Path, dict[str, dict[str, Any]]],
+) -> None:
+    """Once supervision ends, returning or raising, the session home the worker announced and its
+    account guard the parent as they guard the worker (AAP 0.5.8): the probe log's warnings, the
+    worker's errors and a supervision failure are recorded and printed with ``<ODA_HOME>`` and
+    ``<SODA_USER>``, a terminal record that would still hold the home is withheld (exit 2, its
+    running checkpoint kept), and a completed probe whose records hold only the tokens is written
+    and accepted. No record below the work root and no line holds either value."""
+    base, outcomes = driver_endings
+    outcome = outcomes[case]
+
+    assert (outcome["code"], outcome["escaped"]) == (code, None)
+    assert (outcome["stdout"], outcome["stderr"]) == (stdout, stderr)
+    record = _ending_record(base, case)
+    assert record is not None
+    assert {key: record[key] for key in recorded} == recorded
+    records = [
+        path.relative_to(base / case).as_posix()
+        for path in sorted((base / case).rglob("*.json"))
+        if _SESSION_HOME.encode() in path.read_bytes()
+        or _SESSION_ACCOUNT.encode() in path.read_bytes()
+    ]
+    assert records == []
+    for line in outcome["stdout"] + outcome["stderr"]:
+        assert _SESSION_ACCOUNT not in line, line
 
 
 def test_an_error_line_masks_the_password_in_a_failing_path(
@@ -18575,12 +21408,451 @@ def test_oda_driver_quotes_no_record_holding_a_protected_value(
     assert offending_records[case] == expected
 
 
+#: Runs the ODA driver's acceptance and record writing (the driver's path is argv[1]) in a fresh
+#: interpreter, so the test process never imports the driver, with the work root argv[2]. Each
+#: attempt case of argv[3] is started by ``_start``, with the ``~/.authinfo`` and pin checks stood
+#: in and the HEAD binding of the code files given the resolved HEAD, so a working tree whose code
+#: is not yet committed still runs; ``_prepare_inputs`` still verifies every uploaded file, advs.xpt
+#: included, against its blob. The case's synthetic logs become its downloads, and ``_decide`` and
+#: ``_Run.write`` record it. ``unscreened`` leaves its subject values unestablished: git gives a
+#: probe no advs.xpt blob, and a control's record states another digest for its snapshot. Each
+#: withheld case writes a record through ``_write_record`` with a redactor holding the subject
+#: values of the checkout's advs.xpt. Each transfer case fails a download through
+#: ``_Worker.transfer_failed`` on a worker with no session, whose redactor holds those subject
+#: values when the case is ``screened``, with the case's saspy ``log`` or ``error``. It prints each
+#: attempt's exit status, refusal, written capture_result.json, warnings, error count and the
+#: reasons that quote a log line, by condition, each withheld case's refusal and the files its
+#: folder holds, and each transfer case's diagnostic and the files its download folder keeps.
+_SUBJECT_SINK_SCRIPT = r"""
+import importlib.util, json, sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+qualify = driver.qualify
+repo = driver.RepoPaths.checkout()
+head, _ = qualify.resolve_head(repo.repo_root)
+driver._check_authinfo = lambda: None
+driver._check_pins = lambda repo: {}
+driver._bind_to_head = lambda repo: head
+root = sys.argv[2]
+cases = json.loads(sys.argv[3])
+advs = str(repo.repo_root / driver._advs_relative(repo))
+program = qualify.read_contained(repo.repo_root, driver._PROGRAM_SAS)
+launcher = qualify.read_contained(repo.repo_root, driver._LAUNCHER)
+revision_blob = qualify.revision_blob
+
+
+def lines_bytes(lines):
+    return "".join(f"{line}\n" for line in lines).encode("utf-8")
+
+
+def decided(name, case):
+    argv = ["--mode", case["mode"], "--work-dir", root, "--attempt-id", name]
+    if case["mode"] != "probe":
+        argv[2:2] = ["--input", advs]
+    if case.get("control"):
+        argv += ["--control-attempt-id", case["control"]]
+    run = driver._start(driver._parser().parse_args(argv), argv, repo)
+    try:
+        driver._create_layout(run.attempt)
+        if case["mode"] != "probe":
+            driver._prepare_inputs(run)
+        downloads = {getattr(driver, key): lines_bytes(text) for key, text in case["logs"].items()}
+        uploads = {}
+        if case["mode"] == "control":
+            uploads[driver._CONTROL_SAS] = program
+        if case["mode"] == "instrumented":
+            downloads[driver._STAGED_SAS] = program
+            uploads[driver._SETTINGS_SAS] = launcher
+        with run.attempt.child(driver._DOWNLOAD) as download:
+            for file, data in downloads.items():
+                download.create(file, data)
+                run.record["files"][file] = {
+                    "sha256": driver._sha256(data), "bytes": len(data), "origin": "downloaded"
+                }
+        with run.attempt.child(driver._UPLOAD) as upload:
+            for file, data in uploads.items():
+                upload.create(file, data)
+        if case.get("unscreened"):
+            if case["mode"] == "probe":
+                qualify.revision_blob = lambda *_args, **_kwargs: None
+            else:
+                run.record["inputs"]["advs_xpt_sha256"] = "0" * 64
+        if case.get("control"):
+            run.control = driver._Attempt(run.root, case["control"])
+        try:
+            code = driver._decide(run)
+            run.write()
+            refusal = None
+        except driver.InputDataError as exc:
+            code, refusal = None, str(exc)
+        finally:
+            qualify.revision_blob = revision_blob
+            if run.control is not None:
+                run.control.close()
+    finally:
+        run.attempt.close()
+        run.root.close()
+    written = Path(root, name, driver._CAPTURE_RESULT).read_text(encoding="ascii")
+    record = json.loads(written)
+    return {
+        "code": code,
+        "refusal": refusal,
+        "written": written,
+        "warnings": record["warnings"],
+        "error_count": record["error_count"],
+        "quoted": {
+            condition["name"]: [reason for reason in condition["reasons"] if "log, line " in reason]
+            for condition in record["conditions"]
+            if any("log, line " in reason for reason in condition["reasons"])
+        },
+    }
+
+
+def withheld(name, reasons):
+    folder = Path(root, f"withheld-{name}")
+    folder.mkdir(mode=0o700)
+    with open(advs, "rb") as handle:
+        subjects = driver._xpt_subjects(handle.read())
+    redactor = driver._environment_redactor(root).with_subjects(subjects)
+    with driver._Dir.open(str(folder)) as directory:
+        try:
+            driver._write_record(directory, driver._CAPTURE_RESULT, {"reasons": reasons}, redactor)
+            refusal = None
+        except driver.InputDataError as exc:
+            refusal = str(exc)
+    return {"refusal": refusal, "files": sorted(path.name for path in folder.iterdir())}
+
+
+def transferred(name, case):
+    folder = Path(root, f"transfer-{name}")
+    folder.mkdir(mode=0o700)
+    subjects = ()
+    if case["screened"]:
+        with open(advs, "rb") as handle:
+            subjects = driver._xpt_subjects(handle.read())
+    worker = driver._Worker.__new__(driver._Worker)
+    worker.redactor = driver._environment_redactor(root).with_subjects(subjects)
+    worker.counter, worker.files = 0, {}
+    result = None if case["log"] is None else {"Success": False, "LOG": case["log"]}
+    error = None if case["error"] is None else OSError(case["error"])
+    with driver._Dir.open(str(folder)) as download:
+        worker.download = download
+        diagnostic = worker.transfer_failed(f"download:{name}", result, error)
+    kept = {path.name: path.read_text(encoding="utf-8") for path in folder.iterdir()}
+    return {"diagnostic": diagnostic, "kept": kept}
+
+
+outcomes = {
+    "attempts": {name: decided(name, case) for name, case in cases["attempts"].items()},
+    "withheld": {name: withheld(name, reasons) for name, reasons in cases["withheld"].items()},
+    "transfers": {name: transferred(name, case) for name, case in cases["transfers"].items()},
+}
+print(json.dumps(outcomes))
+"""
+_NOT_SCREENED = "(not quoted: no subject values were established to screen it)"
+#: Each attempt case of ``_SUBJECT_SINK_SCRIPT``, by attempt identifier: its mode, whether its
+#: subject values are left unestablished and the control it is bound to. The control is decided
+#: before the baseline bound to it.
+_SINK_ATTEMPTS = MappingProxyType(
+    {
+        "sink-probe": ("probe", False, None),
+        "sink-probe-unscreened": ("probe", True, None),
+        "sink-control": ("control", False, None),
+        "sink-control-unscreened": ("control", True, None),
+        "sink-baseline": ("instrumented", False, "sink-control"),
+    }
+)
+
+
+def _sink_logs(mode: str, usubjid: str, studyid: str) -> dict[str, list[str]]:
+    """The synthetic logs of a ``mode`` attempt, by the driver's name of each file: WARNING and
+    ERROR lines holding a subject value of the real advs.xpt beside lines that hold none."""
+    if mode == "probe":
+        return {
+            "_PROBE_LOG": [
+                "NOTE: (WPCT ODA) Probe finished with SYSCC=0",
+                "WARNING: synthetic clean probe warning",
+                f"WARNING: synthetic probe warning on subject {usubjid}",
+                f"ERROR: synthetic probe error on subject {usubjid}",
+                "ERROR: synthetic clean probe error",
+            ]
+        }
+    if mode == "control":
+        return {
+            "_CONTROL_SESSION_LOG": [
+                f"WARNING: synthetic control session warning on study {studyid}",
+                f"ERROR: synthetic control session error on subject {usubjid}",
+                "NOTE: (WPCT ODA) Control finished with SYSCC=0.",
+            ],
+            "_CONTROL_LOG": [
+                "WARNING: synthetic clean control program warning",
+                "ERROR: synthetic clean control program error",
+                f"WARNING: synthetic control program warning on subject {usubjid}",
+            ],
+            "_CONTROL_LST": ["synthetic listing"],
+        }
+    return {
+        "_SETUP_LOG": ["NOTE: (WPCT ODA) PEEKCLONG=3ff0000000000000 RB8=3ff0000000000000"],
+        "_SESSION_LOG": [f"WARNING: synthetic session warning on subject {usubjid}"],
+        "_CAPTURE_LOG": [
+            f"WARNING: (WPCT CAPTURE) {studyid} has 3 rows, but the shipped SAS log reports 4",
+            "WARNING: synthetic clean program warning",
+            f"ERROR: synthetic program error on study {studyid}",
+            "ERROR: synthetic clean program error",
+        ],
+        "_CAPTURE_LST": ["synthetic listing"],
+        "_HEX16_LOG": [f"WARNING: synthetic HEX16 warning on subject {usubjid}"],
+    }
+
+
+def _transfer_cases(usubjid: str) -> dict[str, tuple[bool, str | None, str | None]]:
+    """Each transfer case of ``_SUBJECT_SINK_SCRIPT``: whether the worker's subject values are
+    established, the LOG saspy returns beside ``Success`` false, and the message of the exception
+    it raises instead; ``usubjid`` is a USUBJID value of the real advs.xpt."""
+    clean = "NOTE: synthetic transfer note\nERROR: synthetic clean transfer error\n"
+    held = f"NOTE: synthetic transfer note\nERROR: synthetic transfer error on subject {usubjid}\n"
+    return {
+        "log_subject": (True, held, None),
+        "log_clean": (True, clean, None),
+        "log_unscreened": (False, clean, None),
+        "error_subject": (True, None, f"cannot download {usubjid}.csv"),
+    }
+
+
+
+@pytest.fixture(scope="module")
+def subject_sinks(
+    repo_paths: RepoPaths,
+    advs_07_02_raw: pd.DataFrame,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> dict[str, Any]:
+    """Every case of ``_SUBJECT_SINK_SCRIPT``, run once in one fresh interpreter, with the first
+    USUBJID and the STUDYID of the checkout's advs.xpt; it returns the script's outcomes and
+    those two values."""
+    usubjid = min(str(value) for value in advs_07_02_raw["USUBJID"])
+    studyid = min(str(value) for value in advs_07_02_raw["STUDYID"])
+    attempts = {
+        name: {"mode": mode, "unscreened": unscreened, "control": control}
+        | {"logs": _sink_logs(mode, usubjid, studyid)}
+        for name, (mode, unscreened, control) in _SINK_ATTEMPTS.items()
+    }
+    withheld = {
+        "clean": ["a reason holding no subject value"],
+        "usubjid": [f"a reason naming {usubjid}"],
+        "studyid_and_usubjid": [f"{studyid} {usubjid}"],
+    }
+    transfers = {
+        name: {"screened": screened, "log": log, "error": error}
+        for name, (screened, log, error) in _transfer_cases(usubjid).items()
+    }
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    root = tmp_path_factory.mktemp("subject-sinks") / "root"
+    cases = {"attempts": attempts, "withheld": withheld, "transfers": transfers}
+    completed = subprocess.run(
+        [sys.executable, "-c", _SUBJECT_SINK_SCRIPT, str(driver), str(root), json.dumps(cases)],
+        cwd=repo_paths.project_dir,
+        env={
+            **_subprocess_env(),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "SODA_USER": _SYNTHETIC_USER,
+            "SODA_PASSWORD": _SYNTHETIC_PASSWORD,
+            "SODA_IOM_HOST": "odaws01-synthetic.example.com",
+        },
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return {"outcomes": json.loads(completed.stdout), "values": (usubjid, studyid)}
+
+
+@pytest.mark.parametrize(
+    ("case", "warnings", "quoted"),
+    [
+        pytest.param(
+            "sink-probe",
+            {
+                "probe": [
+                    "WARNING: synthetic clean probe warning",
+                    f"the probe log, line 3: {_NOT_QUOTED}",
+                ]
+            },
+            {
+                "no ERROR lines": [
+                    f"the probe log, line 4: {_NOT_QUOTED}",
+                    "the probe log, line 5: ERROR: synthetic clean probe error",
+                ]
+            },
+            id="probe",
+        ),
+        pytest.param(
+            "sink-probe-unscreened",
+            {"probe": [f"the probe log, line {n}: {_NOT_SCREENED}" for n in (2, 3)]},
+            {"no ERROR lines": [f"the probe log, line {n}: {_NOT_SCREENED}" for n in (4, 5)]},
+            id="probe_unscreened",
+        ),
+        pytest.param(
+            "sink-control",
+            {
+                "control session": [f"the control session log, line 1: {_NOT_QUOTED}"],
+                "control program": [
+                    "WARNING: synthetic clean control program warning",
+                    f"the control program log, line 3: {_NOT_QUOTED}",
+                ],
+            },
+            {
+                "control acceptance": [
+                    f"the control session log, line 2: {_NOT_QUOTED}",
+                    "the control program log, line 2: ERROR: synthetic clean control program error",
+                ]
+            },
+            id="control",
+        ),
+        pytest.param(
+            "sink-control-unscreened",
+            {
+                "control session": [f"the control session log, line 1: {_NOT_SCREENED}"],
+                "control program": [
+                    f"the control program log, line {n}: {_NOT_SCREENED}" for n in (1, 3)
+                ],
+            },
+            {
+                "control acceptance": [
+                    f"the control session log, line 2: {_NOT_SCREENED}",
+                    f"the control program log, line 2: {_NOT_SCREENED}",
+                ]
+            },
+            id="control_unscreened",
+        ),
+        pytest.param(
+            "sink-baseline",
+            {
+                "expected": [],
+                "unexpected": [
+                    f"the session log, line 1: {_NOT_QUOTED}",
+                    "WARNING: synthetic clean program warning",
+                    f"the HEX16 log, line 1: {_NOT_QUOTED}",
+                ],
+                "rejecting": [f"the program log, line 1: {_NOT_QUOTED}"],
+            },
+            {
+                "no ERROR lines": [
+                    f"the program log, line 3: {_NOT_QUOTED}",
+                    "the program log, line 4: ERROR: synthetic clean program error",
+                ],
+                "no row-count warnings": [f"the program log, line 1: {_NOT_QUOTED}"],
+            },
+            id="instrumented",
+        ),
+    ],
+)
+def test_oda_driver_records_no_sas_line_holding_a_subject_value(
+    case: str,
+    warnings: dict[str, list[str]],
+    quoted: dict[str, list[str]],
+    subject_sinks: dict[str, Any],
+) -> None:
+    """capture_result.json keeps every WARNING line of a probe, a control or an instrumented run
+    and quotes its offending ERROR and row-count records, but a line holding a STUDYID or USUBJID
+    value of the real advs.xpt (the HEAD blob for a probe, the attempt's verified ``source/``
+    snapshot otherwise) stands as its log and line number with a note, still counted; while those
+    values cannot be established, no line of the attempt's logs is quoted. The written record
+    holds neither value in any byte form qualify checks (AAP 0.5.5, 0.5.8)."""
+    outcome = subject_sinks["outcomes"]["attempts"][case]
+    assert (outcome["code"], outcome["refusal"]) == (1, None)
+    assert outcome["warnings"] == warnings
+    assert outcome["quoted"] == quoted
+    assert outcome["error_count"] == 2
+    written = outcome["written"].encode("ascii")
+    assert not [
+        form
+        for value in subject_sinks["values"]
+        for form in qualify.protected_value_forms(value)
+        if form in written
+    ]
+
+
+@pytest.mark.parametrize(
+    ("case", "refusal", "files"),
+    [
+        pytest.param("clean", None, ["capture_result.json"], id="clean"),
+        pytest.param(
+            "usubjid",
+            "capture_result.json would hold 1 subject value and is withheld",
+            [],
+            id="usubjid",
+        ),
+        pytest.param(
+            "studyid_and_usubjid",
+            "capture_result.json would hold 2 subject values and is withheld",
+            [],
+            id="studyid_and_usubjid",
+        ),
+    ],
+)
+def test_oda_driver_withholds_a_record_holding_a_subject_value(
+    case: str, refusal: str | None, files: list[str], subject_sinks: dict[str, Any]
+) -> None:
+    """The driver's record writer is the last guard behind that screening: a record that still
+    holds a subject value of the run's verified advs.xpt is refused, counting the values without
+    naming one, and nothing is written; a record holding none is written (AAP 0.5.8)."""
+    assert subject_sinks["outcomes"]["withheld"][case] == {"refusal": refusal, "files": files}
+
+
+_TRANSFER_FAILURE_LOG = f"001-{PROGRAM_07_02}_transfer_failure.log"
+
+
+@pytest.mark.parametrize(
+    ("case", "cause"),
+    [
+        pytest.param("log_subject", _SUBJECT_NOTICE, id="log_error_line_with_a_subject_value"),
+        pytest.param(
+            "log_clean", "ERROR: synthetic clean transfer error", id="log_error_line_without_one"
+        ),
+        pytest.param(
+            "log_unscreened",
+            "its cause is not quoted, as no subject values were established to screen it",
+            id="subject_values_not_established",
+        ),
+        pytest.param("error_subject", _SUBJECT_NOTICE, id="exception_with_a_subject_value"),
+    ],
+)
+def test_oda_driver_quotes_no_transfer_failure_holding_a_subject_value(
+    case: str, cause: str, subject_sinks: dict[str, Any]
+) -> None:
+    """A failed transfer's diagnostic, which the worker relays into the attempt's reasons and the
+    console, quotes saspy's first ERROR line, or the exception that stood for its LOG, only when
+    it holds no subject value of the verified advs.xpt, and quotes nothing of saspy's text while
+    those values are not established; it always names where the redacted LOG is kept, and the
+    worker's private ``download/`` keeps that LOG, or the exception's text, whole (AAP 0.5.5,
+    0.5.8)."""
+    outcome = subject_sinks["outcomes"]["transfers"][case]
+    kept = f"saspy's LOG is kept, redacted, as download/{_TRANSFER_FAILURE_LOG}"
+    _screened, log, error = _transfer_cases(subject_sinks["values"][0])[case]
+    held = log if log is not None else f"OSError: {error}\n"
+
+    assert outcome["diagnostic"] == f"{cause}; {kept}"
+    assert not qualify.holds_protected_value(
+        outcome["diagnostic"], subjects=subject_sinks["values"]
+    )
+    assert list(outcome["kept"]) == [_TRANSFER_FAILURE_LOG]
+    assert outcome["kept"][_TRANSFER_FAILURE_LOG] == f"download:{case} failed\n{held}"
+
+
+
 #: Runs the ODA driver's ``_instrumented_conditions`` (the driver's path is argv[1]) for a baseline
 #: attempt in a fresh interpreter, so the test process never imports the driver. The JSON file at
 #: argv[2] gives each case's baseline tables: each native file's columns, frame and markers, read
 #: as ``qualify._read_native`` returns them, and its HEX16 text. The stand-in attempt holds those
 #: and empty logs beside a capability probe record of two agreeing byte readers, so every condition
-#: is judged; it prints each case's conditions with their problems.
+#: is judged, and reads the pinned row counts from the checkout's shipped log; it prints each
+#: case's conditions with their problems.
 _BASELINE_CONDITIONS_SCRIPT = r"""
 import importlib.util, json, math, sys
 
@@ -18591,6 +21863,12 @@ driver = importlib.util.module_from_spec(spec)
 sys.modules["oda_driver"] = driver
 spec.loader.exec_module(driver)
 qualify = driver.qualify
+checkout = driver.RepoPaths.checkout()
+log, listing = (
+    qualify.read_contained(checkout.repo_root, relative)
+    for relative in driver._historical_relatives(checkout)
+)
+history = qualify.HistoricalReferences(log=log, listing=listing)
 
 
 class Attempt:
@@ -18608,6 +21886,9 @@ class Attempt:
 
     def upload(self, name):
         return None
+
+    def history(self):
+        return history
 
 
 def native(entry):
@@ -18823,19 +22104,29 @@ class Attempt:
     def text(self, name):
         return ""
 
+    def history(self):
+        return HISTORY
+
 
 def table_entry(binding, attempt, final):
     path = f"{binding.run}/{binding.table}{binding.stratum}.{binding.format}"
     return driver._Entry(binding, attempt.attempt_id, path, b"")
 
 
+def bridge(program, listing, *, history):
+    # The bridge parses the final's verified shipped log and listing, the only 2016 text given.
+    if history is not HISTORY:
+        raise SystemExit("the bridge is not given the final's verified shipped log and listing")
+    return types.SimpleNamespace(as_manifest=dict), ()
+
+
+HISTORY = qualify.HistoricalReferences(log=b"synthetic log\n", listing=b"synthetic listing\n")
 driver._table_entry = table_entry
 driver._verified_settings_copy = lambda final: b"synthetic settings copy\n"
 driver._environment = lambda text: collections.defaultdict(str)
 driver._warnings = lambda capture, control: types.SimpleNamespace(expected=())
-driver._performed_commands = lambda final, current: []
 driver._hostname = lambda text: "synthetic-host"
-qualify.compute_bridge = lambda program, listing, paths: (types.SimpleNamespace(as_manifest=dict), ())
+qualify.compute_bridge = bridge
 qualify.completion_record = lambda text: types.SimpleNamespace(syscc=0)
 qualify.validate_manifest = lambda manifest: ()
 
@@ -18906,6 +22197,2597 @@ def test_oda_driver_declares_the_manifest_columns_of_metadata_csvs_as_admission_
     for path, staged in declared.items():
         assert staged["columns"] == qualify.metadata_csv_columns(staged["data"].encode("ascii")), path
         assert any(column["length"] < len(column["name"]) for column in staged["columns"]), path
+
+
+# --- Recorded driver commands, their provenance and the external stage (AAP 0.5.5, 0.5.8) -------
+
+_DRIVER_LINE = "python reference/sas_capture/oda_driver.py"
+
+#: Records the driver command of a probe attempt with the ODA driver's ``_start`` (the driver's path
+#: is argv[1]) in a fresh interpreter, so the test process never imports the driver. The setup checks
+#: that read ``~/.authinfo`` and the installed pins are stood in; each case of argv[2] gives a work
+#: root, made for real, and the probe's arguments. Per case it prints the recorded ``command``, the
+#: line ``_command`` and ``_shell_command`` give for a control run whose ``--input`` lies below the
+#: root, and whether ``shlex.split`` gives that line's elements back.
+_RECORDED_COMMAND_SCRIPT = r"""
+import importlib.util, json, shlex, sys
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+
+driver._check_authinfo = lambda: None
+driver._check_pins = lambda repo: {}
+repo = driver.RepoPaths.checkout()
+outcomes = {}
+for name, (root, argv) in json.loads(sys.argv[2]).items():
+    run = driver._start(driver._parser().parse_args(argv), argv, repo)
+    try:
+        below = ["--mode", "control", "--input", f"{root}/in put/advs.xpt", "--work-dir", root]
+        elements = driver._command(below, run.root.path, run.redactor)
+        line = driver._shell_command(elements)
+        outcomes[name] = {
+            "command": run.record["command"],
+            "below": line,
+            "splits_back": shlex.split(line) == elements,
+        }
+    finally:
+        run.attempt.close()
+        run.root.close()
+print(json.dumps(outcomes))
+"""
+#: Parents of the work root whose names hold shell metacharacters, and a plain one.
+_ROOT_PARENTS = MappingProxyType(
+    {
+        "single_quote": "rp-quo'te",
+        "space": "rp sp",
+        "double_quote": 'rp"dq',
+        "dollar": "rp$x",
+        "semicolon": "rp;x",
+        "plain": "rp-plain",
+    }
+)
+#: Each spelling of ``--work-dir`` as the probe is given it, and as its recorded command shows it.
+_WORK_DIR_FORMS = MappingProxyType(
+    {
+        "separate": (("--work-dir", "{root}"), "--work-dir <WORK_ROOT>"),
+        "equals": (("--work-dir={root}",), "--work-dir=<WORK_ROOT>"),
+        "respelled": (("--work-dir", "{root}/../qa-oda-rp2/./"), "--work-dir <WORK_ROOT>"),
+        "abbreviated": (("--work={root}",), "--work=<WORK_ROOT>"),
+    }
+)
+
+
+@pytest.fixture(scope="module")
+def recorded_commands(
+    repo_paths: RepoPaths, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Any]:
+    """Every root and ``--work-dir`` spelling of ``_RECORDED_COMMAND_SCRIPT``, run once."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    top = tmp_path_factory.mktemp("recorded-command")
+    cases = {}
+    for parent_id, parent in _ROOT_PARENTS.items():
+        for form_id, (given, _shown) in _WORK_DIR_FORMS.items():
+            root = str(top / f"{parent_id}-{form_id}" / parent / "qa-oda-rp2")
+            work_dir = [element.format(root=root) for element in given]
+            argv = ["--mode", "probe", *work_dir, "--attempt-id", "qa-redact-2"]
+            cases[f"{parent_id}-{form_id}"] = [root, argv]
+    completed = subprocess.run(
+        [sys.executable, "-c", _RECORDED_COMMAND_SCRIPT, str(driver), json.dumps(cases)],
+        cwd=repo_paths.project_dir,
+        env={
+            **_subprocess_env(),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "SODA_USER": _SYNTHETIC_USER,
+            "SODA_PASSWORD": _SYNTHETIC_PASSWORD,
+            "SODA_IOM_HOST": "odaws01-synthetic.example.com",
+        },
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+@pytest.mark.parametrize("form", list(_WORK_DIR_FORMS))
+@pytest.mark.parametrize("parent", list(_ROOT_PARENTS))
+def test_oda_driver_records_the_work_root_as_one_token_whatever_its_spelling(
+    parent: str, form: str, recorded_commands: dict[str, Any]
+) -> None:
+    """The recorded driver command shows the local work root as ``<WORK_ROOT>``, unquoted and the
+    same for every root path and every spelling of ``--work-dir``, a path below the root as
+    ``<WORK_ROOT>/<rest>``: each element is redacted before it is quoted, so a quote, a space,
+    ``"``, ``$`` or ``;`` in the root's parent never keeps the literal path (AAP 0.5.8)."""
+    shown = _WORK_DIR_FORMS[form][1]
+    assert recorded_commands[f"{parent}-{form}"] == {
+        "command": f"{_DRIVER_LINE} --mode probe {shown} --attempt-id qa-redact-2",
+        "below": (
+            f"{_DRIVER_LINE} --mode control --input <WORK_ROOT>/'in put/advs.xpt' "
+            "--work-dir <WORK_ROOT>"
+        ),
+        "splits_back": True,
+    }
+
+
+#: Checks recorded commands with the ODA driver's ``_verified_command`` (the driver's path is
+#: argv[1]) in a fresh interpreter, so the test process never imports the driver. Each case of
+#: argv[2] gives the command, the attempt record it is held to (its role, its identifier, control
+#: and baseline, and the job deadline it records, or none) and whether it is a rebuild; it prints
+#: what each case gives (the line, or null) and everything the checks printed.
+_VERIFIED_COMMAND_SCRIPT = r"""
+import contextlib, importlib.util, io, json, sys
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+
+records = {
+    "probe": ("probe", "probe-01", None, None, 3600),
+    "control": ("control", "control-01", None, None, 3600),
+    "baseline": ("baseline", "baseline-01", "control-01", None, 3600),
+    "final": ("final", "capture-01", "control-01", "baseline-01", 3600),
+    "control_timed_60": ("control", "control-01", None, None, 60),
+    "control_untimed": ("control", "control-01", None, None, None),
+    "control_boolean_timeout": ("control", "control-01", None, None, True),
+}
+redactor = driver._Redactor("synthetic-user-q14", "synthetic-pass-q14", "/home/synthetic", "/srv/w")
+results, printed = {}, io.StringIO()
+with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+    for name, (command, held_to, stage_only) in json.loads(sys.argv[2]).items():
+        role, attempt_id, control, baseline, timeout = records[held_to]
+        record = {
+            "role": role,
+            "attempt_id": attempt_id,
+            "control_attempt_id": control,
+            "baseline_attempt_id": baseline,
+        }
+        if timeout is not None:
+            record["timeout_seconds"] = timeout
+        results[name] = driver._verified_command(command, record, redactor, stage_only=stage_only)
+print(json.dumps({"results": results, "printed": printed.getvalue()}))
+"""
+_INPUT = "--input ../../data/adam/cdisc/advs.xpt"
+_CONTROL_LINE = f"{_DRIVER_LINE} --mode control {_INPUT} --work-dir <WORK_ROOT> --attempt-id control-01"
+_BASELINE_LINE = (
+    f"{_DRIVER_LINE} --mode instrumented {_INPUT} --work-dir <WORK_ROOT> --attempt-id baseline-01 "
+    "--control-attempt-id control-01"
+)
+_FINAL_LINE = (
+    f"{_DRIVER_LINE} --mode instrumented {_INPUT} --work-dir <WORK_ROOT> --attempt-id capture-01 "
+    "--control-attempt-id control-01 --baseline-attempt-id baseline-01"
+)
+_STAGE_LINE = (
+    f"{_DRIVER_LINE} --mode instrumented --stage-only --work-dir <WORK_ROOT> --attempt-id capture-01"
+)
+#: Each case: the recorded command, the record it is held to (a key of the script's ``records``),
+#: whether it is a rebuild, and the line the manifest lists (``None``: it is not listed).
+_VERIFIED_CASES = MappingProxyType(
+    {
+        "control": (_CONTROL_LINE, "control", False, _CONTROL_LINE),
+        "recorded_timeout": (
+            f"{_CONTROL_LINE} --timeout-seconds 60",
+            "control_timed_60",
+            False,
+            f"{_CONTROL_LINE} --timeout-seconds 60",
+        ),
+        "other_timeout": (f"{_CONTROL_LINE} --timeout-seconds 60", "control", False, None),
+        "default_timeout_not_recorded": (_CONTROL_LINE, "control_timed_60", False, None),
+        "record_without_timeout": (_CONTROL_LINE, "control_untimed", False, None),
+        "boolean_timeout": (
+            f"{_CONTROL_LINE} --timeout-seconds 1",
+            "control_boolean_timeout",
+            False,
+            None,
+        ),
+        "secret_value": (
+            _CONTROL_LINE.replace(_INPUT, "--input /data/synthetic-pass-q14.xpt"),
+            "control",
+            False,
+            None,
+        ),
+        "baseline": (_BASELINE_LINE, "baseline", False, _BASELINE_LINE),
+        "final": (_FINAL_LINE, "final", False, _FINAL_LINE),
+        "rebuild": (_STAGE_LINE, "final", True, _STAGE_LINE),
+        "quoted_token": (
+            _CONTROL_LINE.replace("<WORK_ROOT>", "'<WORK_ROOT>'"),
+            "control",
+            False,
+            _CONTROL_LINE,
+        ),
+        "default_identifier": (
+            _CONTROL_LINE.removesuffix(" --attempt-id control-01"),
+            "control",
+            False,
+            _CONTROL_LINE.removesuffix(" --attempt-id control-01"),
+        ),
+        "redacted_again": (
+            _CONTROL_LINE.replace(_INPUT, "--input /home/synthetic/advs.xpt"),
+            "control",
+            False,
+            _CONTROL_LINE.replace(_INPUT, "--input <HOME>/advs.xpt"),
+        ),
+        "literal_root": (_CONTROL_LINE.replace("<WORK_ROOT>", "/srv/w"), "control", False, None),
+        "other_attempt": (_FINAL_LINE.replace("capture-01", "capture-02"), "final", False, None),
+        "other_control": (_FINAL_LINE.replace("control-01", "control-02"), "final", False, None),
+        "other_role": (_FINAL_LINE, "baseline", False, None),
+        "not_the_driver": ("echo injected-text", "control", False, None),
+        "other_script": (_CONTROL_LINE.replace("oda_driver.py", "other.py"), "control", False, None),
+        "unknown_option": (f"{_CONTROL_LINE} --bogus 1", "control", False, None),
+        "help": (f"{_DRIVER_LINE} --help", "control", False, None),
+        "short_option": (f"{_DRIVER_LINE} -h", "control", False, None),
+        "invalid_invocation": (
+            f"{_DRIVER_LINE} --mode probe {_INPUT} --work-dir <WORK_ROOT> --attempt-id probe-01",
+            "probe",
+            False,
+            None,
+        ),
+        "unbalanced_quote": (f"{_CONTROL_LINE} '", "control", False, None),
+        "control_character": (f"{_CONTROL_LINE}\n", "control", False, None),
+        "not_a_string": (None, "control", False, None),
+        "rebuild_of_another_attempt": (
+            _STAGE_LINE.replace("capture-01", "capture-02"),
+            "final",
+            True,
+            None,
+        ),
+        "rebuild_outside_a_rebuild": (_STAGE_LINE, "final", False, None),
+        "run_as_a_rebuild": (_FINAL_LINE, "final", True, None),
+    }
+)
+
+
+@pytest.fixture(scope="module")
+def verified_commands(repo_paths: RepoPaths) -> dict[str, Any]:
+    """Every case of ``_VERIFIED_CASES``, run once in one fresh interpreter."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    cases = {name: list(case[:3]) for name, case in _VERIFIED_CASES.items()}
+    completed = subprocess.run(
+        [sys.executable, "-c", _VERIFIED_COMMAND_SCRIPT, str(driver), json.dumps(cases)],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+@pytest.mark.parametrize("case", list(_VERIFIED_CASES))
+def test_oda_driver_lists_a_recorded_command_only_as_an_invocation_of_its_attempt(
+    case: str, verified_commands: dict[str, Any]
+) -> None:
+    """A recorded command is listed in the manifest only when it runs this driver with a valid
+    invocation for its own attempt (its role, identifier, control and baseline, ``--stage-only``
+    exactly for a rebuild, and outside a rebuild the job deadline, given or the default, its
+    record holds as an integer) and names the work root only as ``<WORK_ROOT>``; it is then
+    written again from its elements, each redacted once more, never copied as text, and a line
+    that would hold the ``SODA_PASSWORD`` value is not listed. Checking prints nothing,
+    ``--help`` included (AAP 0.5.8)."""
+    assert verified_commands["results"][case] == _VERIFIED_CASES[case][3]
+    assert verified_commands["printed"] == ""
+
+
+#: Lists the performed commands with the ODA driver's ``_performed_commands`` (the driver's path is
+#: argv[1]) in a fresh interpreter, so the test process never imports the driver, over the work
+#: root at argv[2], opened as the driver holds it. The record of the root's attempt ``big-01`` is
+#: first padded with blanks to one byte past the driver's ``_METADATA_LIMIT``, so it would still
+#: parse if it were read. Each case of argv[3] gives the records of the stand-in control,
+#: baseline and final attempts, whose css_anadata holds the subject values of
+#: ``_PERFORMED_SUBJECTS``, and the invocation now staging; it prints the commands, what the
+#: manifest's scan (``_withheld_metadata``, with the subject values the stage gives it) withholds
+#: of them and whether a second listing gives the same, or the refusal.
+_PERFORMED_SCRIPT = r"""
+import importlib.util, json, os, sys
+from types import SimpleNamespace
+
+import pandas
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+
+with open(os.path.join(sys.argv[2], "big-01", "capture_result.json"), "r+b") as big:
+    size = big.seek(0, os.SEEK_END)
+    big.write(b" " * (driver._METADATA_LIMIT + 1 - size))
+redactor = driver._Redactor("synthetic-user-q14", "synthetic-pass-q14", "/home/synthetic", sys.argv[2])
+css_anadata = SimpleNamespace(frame=pandas.DataFrame(json.loads(sys.argv[4])))
+outcomes = {}
+with driver._Dir.open(sys.argv[2]) as root:
+    for name, case in json.loads(sys.argv[3]).items():
+        control, baseline, final = (
+            SimpleNamespace(
+                attempt_id=record["attempt_id"],
+                role=record["role"],
+                record=record,
+                redactor=redactor,
+                native={"css_anadata": css_anadata}.get,
+            )
+            for record in case["records"]
+        )
+        try:
+            commands = driver._performed_commands(root, final, control, baseline, case["current"])
+        except driver.InputDataError as exc:
+            outcomes[name] = {"refused": str(exc)}
+            continue
+        manifest = driver._json_bytes({"commands": commands})
+        stage = redactor.with_subjects(driver._subject_values(final))
+        outcomes[name] = {
+            "commands": commands,
+            "withheld": [
+                reason.text
+                for reason in driver._withheld_metadata(stage, manifest, "manifest.json")
+            ],
+            "repeatable": commands
+            == driver._performed_commands(root, final, control, baseline, case["current"]),
+        }
+print(json.dumps(outcomes))
+"""
+_PERFORMED = "  # performed by the driver"
+_UNCHECKED = "no driver command that checks, so none is listed"
+_UNTIMED = "does not show when it started and finished, so its command is not listed"
+_UNBOUND = "of the work root, not bound to this capture: its capture_result.json"
+_UNREADABLE = (
+    "cannot be read as a private JSON record within its size limit, so its command is not listed"
+)
+_PROBE_LINE = f"{_DRIVER_LINE} --mode probe --work-dir <WORK_ROOT> --attempt-id probe-01"
+_NO_OUTCOME = (
+    "does not show an outcome the driver recorded for a run after the capture finished, so its "
+    "command is not listed"
+)
+_UNSHOWN = (
+    "# an invocation of the work root is not listed: its entry would hold a secret, an identity "
+    "or subject values"
+)
+#: The STUDYID and USUBJID columns of the stand-in final css_anadata.
+_PERFORMED_SUBJECTS = MappingProxyType(
+    {"STUDYID": ["SYNTHSTUDYQ14", "SYNTHSTUDYQ14"], "USUBJID": ["SYNTH-Q14-0001", "SYNTH-Q14-0002"]}
+)
+
+
+def _performed_record(
+    role: str,
+    attempt_id: str,
+    command: str,
+    started: str,
+    finished: str | None,
+    **bound: Any,
+) -> dict[str, Any]:
+    """An attempt record as ``_start`` writes it, with the fields the commands are checked by;
+    ``timeout`` is the job deadline it records (default 3600, the driver's default)."""
+    return {
+        "role": role,
+        "attempt_id": attempt_id,
+        "command": command,
+        "started_utc": started,
+        "finished_utc": finished,
+        "timeout_seconds": bound.get("timeout", 3600),
+        "control_attempt_id": bound.get("control"),
+        "baseline_attempt_id": bound.get("baseline"),
+    }
+
+
+def _rebuild(status: object, code: object, started: str, finished: str) -> dict[str, Any]:
+    """A ``--stage-only`` outcome as ``_record_restage`` appends it under ``restages``."""
+    return {
+        "command": _STAGE_LINE,
+        "started_utc": started,
+        "status": status,
+        "exit_code": code,
+        "reasons": [],
+        "finished_utc": finished,
+    }
+
+
+def _performed_cases() -> dict[str, dict[str, Any]]:
+    """The bound attempts of a capture, the same with attempts whose records do not show their
+    runs, then with a final record naming another control.
+
+    The control's command keeps a literal local path (the form a quoted root once gave), the
+    baseline's the quoted token of earlier records. The final capture finished at 03:50. Its
+    rebuilds: 1, rebuilt (exit 0) at 05:00; 2 and 3, free text and no record at all; 4, a command
+    alone; 5, a status the driver never records; 6, a refusal recorded with exit 0; 7, a rebuild
+    that started before the capture finished; 8, one that finished before it started; 9, a
+    refusal (exit 2) at 06:00; 10, exit ``False`` for 0; 11, a start that is no UTC instant; 12,
+    a rebuild timed to fractions of a second at 05:30; 13, one at 05:40 whose end, ``.45``, is
+    before its start, ``.5``.
+    """
+    day = "2026-01-01T"
+    control = _performed_record(
+        "control",
+        "control-01",
+        _CONTROL_LINE.replace("<WORK_ROOT>", "'/srv/rp-quo'\"'\"'te/w'"),
+        f"{day}01:00:00Z",
+        f"{day}01:20:00Z",
+    )
+    baseline = _performed_record(
+        "baseline",
+        "baseline-01",
+        _BASELINE_LINE.replace("<WORK_ROOT>", "'<WORK_ROOT>'"),
+        f"{day}02:00:00Z",
+        f"{day}02:40:00Z",
+        control="control-01",
+    )
+    final = _performed_record(
+        "final",
+        "capture-01",
+        _FINAL_LINE,
+        f"{day}03:00:00Z",
+        f"{day}03:50:00Z",
+        control="control-01",
+        baseline="baseline-01",
+    )
+    rebuilds = final["restages"] = [
+        _rebuild("stage rebuilt", 0, f"{day}05:00:00Z", f"{day}05:01:00Z"),
+        {"command": "echo injected-restage-text"},
+        [],
+        {"command": _STAGE_LINE},
+        _rebuild("running", None, f"{day}04:00:00Z", f"{day}04:01:00Z"),
+        _rebuild("refused", 0, f"{day}04:30:00Z", f"{day}04:31:00Z"),
+        _rebuild("stage rebuilt", 0, f"{day}03:10:00Z", f"{day}03:11:00Z"),
+        _rebuild("stage rebuilt", 0, f"{day}07:00:00Z", f"{day}06:59:00Z"),
+        _rebuild("refused", 2, f"{day}06:00:00Z", f"{day}06:01:00Z"),
+        _rebuild("stage rebuilt", False, f"{day}06:30:00Z", f"{day}06:31:00Z"),
+        _rebuild("stage rebuilt", 0, f"{day}06:40:00", f"{day}06:41:00Z"),
+        _rebuild("stage rebuilt", 0, f"{day}05:30:00.25Z", f"{day}05:30:00.5Z"),
+        _rebuild("stage rebuilt", 0, f"{day}05:40:00.5Z", f"{day}05:40:00.45Z"),
+    ]
+    assert len(rebuilds) == 13
+    unproven = [
+        {**control, "command": f"{_CONTROL_LINE} --timeout-seconds 60"},
+        {**baseline, "finished_utc": f"{day}01:59:00Z"},
+        {**final, "restages": []},
+    ]
+    other = {**final, "control_attempt_id": "control-02"}
+    return {
+        "bound": {"records": [control, baseline, final], "current": [_STAGE_LINE]},
+        "unproven": {"records": unproven, "current": []},
+        "unbound_control": {"records": [control, baseline, other], "current": [_STAGE_LINE]},
+    }
+
+
+def _probe_record(
+    attempt_id: str, started: str, finished: str | None, **fields: Any
+) -> dict[str, Any]:
+    """The record of a probe attempt ``attempt_id`` that ``_start`` would write, with ``fields``."""
+    command = _PROBE_LINE.replace("probe-01", attempt_id)
+    record = _performed_record("probe", attempt_id, command, started, finished)
+    return {**record, "status": "refused", "exit_code": 2, **fields}
+
+
+#: The attempts of the work root the capture does not bind: each its record (``None``: none),
+#: the directory's mode, the record's mode, and the line the manifest lists for it, in the order
+#: of the listing (``None`` for the record of ``big-01``, padded past its limit by the script).
+_UNBOUND_ATTEMPTS = MappingProxyType(
+    {
+        "probe-01": (
+            _probe_record("probe-01", "2026-01-01T00:30:00Z", "2026-01-01T00:31:00Z"),
+            0o700,
+            0o600,
+            f"{_PROBE_LINE}  # recorded by attempt probe-01, not bound to this capture",
+        ),
+        "SYNTH-Q14-0001": (
+            _probe_record("SYNTH-Q14-0001", "2026-01-01T00:35:00Z", "2026-01-01T00:36:00Z"),
+            0o700,
+            0o600,
+            _UNSHOWN,
+        ),
+        "synthetic-pass-q14": (
+            _probe_record("synthetic-pass-q14", "2026-01-01T00:37:00Z", "2026-01-01T00:38:00Z"),
+            0o700,
+            0o600,
+            _UNSHOWN,
+        ),
+        "control-02": (
+            {
+                **_performed_record(
+                    "control",
+                    "control-02",
+                    _CONTROL_LINE.replace("control-01", "control-02"),
+                    "2026-01-01T01:30:00Z",
+                    "2026-01-01T01:31:00Z",
+                ),
+                "status": "refused",
+                "exit_code": 2,
+            },
+            0o700,
+            0o600,
+            (
+                f"{_CONTROL_LINE.replace('control-01', 'control-02')}  # recorded by attempt "
+                "control-02, not bound to this capture"
+            ),
+        ),
+        "leak-01": (
+            _performed_record(
+                "control",
+                "leak-01",
+                _CONTROL_LINE.replace("control-01", "leak-01").replace(
+                    _INPUT, "--input /data/synthetic-pass-q14.xpt"
+                ),
+                "2026-01-01T01:45:00Z",
+                "2026-01-01T01:46:00Z",
+            ),
+            0o700,
+            0o600,
+            f"# attempt leak-01 {_UNBOUND} gives {_UNCHECKED}",
+        ),
+        "text-01": (
+            {**_probe_record("text-01", "2026-01-01T02:30:00Z", None), "command": "echo injected"},
+            0o700,
+            0o600,
+            f"# attempt text-01 {_UNBOUND} gives {_UNCHECKED}",
+        ),
+        "slow-01": (
+            _probe_record(
+                "slow-01", "2026-01-01T02:45:00Z", "2026-01-01T02:46:00Z", timeout_seconds=60
+            ),
+            0o700,
+            0o600,
+            f"# attempt slow-01 {_UNBOUND} gives {_UNCHECKED}",
+        ),
+        "probe-02": (
+            _probe_record("probe-02", "2026-01-02T00:00:00Z", None, status="running"),
+            0o700,
+            0o600,
+            (
+                f"{_PROBE_LINE.replace('probe-01', 'probe-02')}  # recorded by attempt probe-02, "
+                "not bound to this capture"
+            ),
+        ),
+        "big-01": (
+            _probe_record("big-01", "2026-01-01T00:10:00Z", "2026-01-01T00:11:00Z"),
+            0o700,
+            0o600,
+            f"# attempt big-01 {_UNBOUND} {_UNREADABLE}",
+        ),
+        "empty-01": (None, 0o700, 0o600, f"# attempt empty-01 {_UNBOUND} {_UNREADABLE}"),
+        "open-01": (
+            _probe_record("open-01", "2026-01-01T00:20:00Z", "2026-01-01T00:21:00Z"),
+            0o755,
+            0o600,
+            f"# attempt open-01 {_UNBOUND} {_UNREADABLE}",
+        ),
+        "other-01": (
+            _probe_record("probe-01", "2026-01-01T00:40:00Z", "2026-01-01T00:41:00Z"),
+            0o700,
+            0o600,
+            f"# attempt other-01 {_UNBOUND} gives {_UNCHECKED}",
+        ),
+        "rogue-01": (
+            {**_probe_record("rogue-01", "2026-01-01T00:50:00Z", None), "command": "echo injected"},
+            0o700,
+            0o644,
+            f"# attempt rogue-01 {_UNBOUND} {_UNREADABLE}",
+        ),
+        "timed-01": (
+            _probe_record("timed-01", "2026-02-30T00:00:00Z", "2026-03-01T00:00:00Z"),
+            0o700,
+            0o600,
+            f"# attempt timed-01 {_UNBOUND} {_UNTIMED}",
+        ),
+    }
+)
+
+
+def _unbound(*names: str) -> list[str]:
+    """The lines the manifest lists for the unbound attempts ``names``, in that order."""
+    return [_UNBOUND_ATTEMPTS[name][3] for name in names]
+
+
+@pytest.fixture(scope="module")
+def performed_commands(
+    repo_paths: RepoPaths, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Any]:
+    """Every case of ``_performed_cases`` over one work root, run once in one fresh interpreter.
+
+    Beside the three bound attempts the root holds the attempts of ``_UNBOUND_ATTEMPTS`` (a probe,
+    a refused control retry and a probe still running; probes whose identifiers are a subject
+    value and the ``SODA_PASSWORD`` value; a record holding that value, free text, another
+    deadline, another attempt's identifier or no real start; a record that is not private, over
+    its size limit or missing, and an attempt directory that is not private), a file and a link
+    of the attempt pattern, and the token file.
+    """
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    root = tmp_path_factory.mktemp("performed") / "work"
+    root.mkdir(mode=0o700)
+    for name in ("control-01", "baseline-01", "capture-01"):
+        (root / name).mkdir(mode=0o700)
+    for name, (record, directory_mode, record_mode, _) in _UNBOUND_ATTEMPTS.items():
+        (root / name).mkdir()
+        if record is not None:
+            path = root / name / "capture_result.json"
+            path.write_text(json.dumps(record), encoding="ascii")
+            path.chmod(record_mode)
+        (root / name).chmod(directory_mode)
+    (root / "file-01").write_text("", encoding="ascii")
+    (root / "link-01").symlink_to("probe-01")
+    (root / ".sas_parent_token").write_text("", encoding="ascii")
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _PERFORMED_SCRIPT,
+            str(driver),
+            str(root),
+            json.dumps(_performed_cases()),
+            json.dumps(dict(_PERFORMED_SUBJECTS)),
+        ],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        pytest.param(
+            "bound",
+            {
+                "commands": [
+                    *_unbound("probe-01", "SYNTH-Q14-0001", "synthetic-pass-q14"),
+                    f"# the control attempt control-01: its capture_result.json gives {_UNCHECKED}",
+                    *_unbound("control-02", "leak-01"),
+                    f"{_BASELINE_LINE}{_PERFORMED}",
+                    *_unbound("text-01", "slow-01"),
+                    f"{_FINAL_LINE}{_PERFORMED}",
+                    f"# --stage-only run 7 of attempt capture-01: its record {_NO_OUTCOME}",
+                    f"# --stage-only run 5 of attempt capture-01: its record {_NO_OUTCOME}",
+                    f"# --stage-only run 6 of attempt capture-01: its record {_NO_OUTCOME}",
+                    f"{_STAGE_LINE}{_PERFORMED}",
+                    f"{_STAGE_LINE}{_PERFORMED}",
+                    f"# --stage-only run 13 of attempt capture-01: its record {_NO_OUTCOME}",
+                    f"{_STAGE_LINE}{_PERFORMED}",
+                    f"# --stage-only run 10 of attempt capture-01: its record {_NO_OUTCOME}",
+                    f"# --stage-only run 8 of attempt capture-01: its record {_NO_OUTCOME}",
+                    *_unbound("probe-02", "big-01"),
+                    f"# --stage-only run 2 of attempt capture-01: its record gives {_UNCHECKED}",
+                    f"# --stage-only run 3 of attempt capture-01: its record gives {_UNCHECKED}",
+                    f"# --stage-only run 4 of attempt capture-01: its record {_NO_OUTCOME}",
+                    f"# --stage-only run 11 of attempt capture-01: its record {_NO_OUTCOME}",
+                    *_unbound("empty-01", "open-01", "other-01", "rogue-01", "timed-01"),
+                    f"{_STAGE_LINE}{_PERFORMED}",
+                ],
+                "withheld": [],
+                "repeatable": True,
+            },
+            id="bound",
+        ),
+        pytest.param(
+            "unproven",
+            {
+                "commands": [
+                    *_unbound("probe-01", "SYNTH-Q14-0001", "synthetic-pass-q14"),
+                    f"# the control attempt control-01: its capture_result.json gives {_UNCHECKED}",
+                    *_unbound("control-02", "leak-01"),
+                    f"# the baseline attempt baseline-01: its capture_result.json {_UNTIMED}",
+                    *_unbound("text-01", "slow-01"),
+                    f"{_FINAL_LINE}{_PERFORMED}",
+                    *_unbound("probe-02", "big-01", "empty-01", "open-01", "other-01"),
+                    *_unbound("rogue-01", "timed-01"),
+                ],
+                "withheld": [],
+                "repeatable": True,
+            },
+            id="unproven",
+        ),
+        pytest.param(
+            "unbound_control",
+            {"refused": "attempt control-01 is not the control the final capture's record names"},
+            id="unbound_control",
+        ),
+    ],
+)
+def test_oda_driver_marks_as_performed_only_the_commands_the_capture_is_bound_to(
+    case: str, expected: dict[str, Any], performed_commands: dict[str, Any]
+) -> None:
+    """The manifest lists every driver command of the work root, in the order the invocations
+    started, each written again from its checked elements, and marks as performed only those of
+    the control, baseline and final attempts the capture binds, of its recorded rebuilds and of
+    the one now staging, whose records show the run: an attempt's real UTC start and end in
+    order and the deadline its command gives; a rebuild's outcome and exit status as the driver
+    records them, run after the capture finished. The command of every other attempt (a probe, a
+    refused retry, a probe still running) is read from its own private record within its size
+    limit and listed as recorded by that attempt, never as performed. Any other invocation is
+    named without its text: a command that does not check, holds the ``SODA_PASSWORD`` value or
+    names another attempt; a record that does not show the run, or that is not private, over its
+    limit or missing, or whose attempt directory is not private. An entry that would hold the
+    ``SODA_PASSWORD`` value or a subject value, as an attempt identifier can, names no attempt. A
+    file or link of the attempt pattern is no attempt; the list passes the manifest's scans with
+    the stage's subject values and repeats exactly; and a final record that names another control
+    is refused (AAP 0.5.8)."""
+    assert performed_commands[case] == expected
+    shown = json.dumps(performed_commands[case])
+    hidden = (
+        "injected",
+        "/srv/rp-quo",
+        "synthetic-pass-q14",
+        "SYNTH-Q14",
+        "SYNTHSTUDYQ14",
+        "link-01",
+        "file-01",
+    )
+    assert not [text for text in hidden if text in shown]
+
+
+#: Builds a stage with the ODA driver's ``_build_stage`` (the driver's path is argv[1]) in a fresh
+#: interpreter, so the test process never imports the driver, then promotes its external half
+#: with the manifest's own promotion commands in bash. The work root is argv[2]; each case of
+#: argv[3] gives whether the external store exists beforehand (mode 755), whether the driver's
+#: directory mode is lowered to 755 (umask 022), and optionally the destination the copy command
+#: is to refuse: then the case gets an area of its own holding a scratch git checkout to run from
+#: and a folder outside it, and ``destination`` names the store laid out there (another owner,
+#: given by the superuser only; a link; holding a file or a link; inside the checkout, directly,
+#: through a link or by a ``..`` component; around the checkout). The entries, their scans, the
+#: performed commands, the manifest and admission are stood in. Per case it prints the stage's
+#: file modes and what qualify's reader gives back, the promotion commands, and the store's modes
+#: after promotion; or the refusal and what external/ then holds; or, for a destination case,
+#: whether the copy command failed and its area before and after it.
+_EXTERNAL_STAGE_SCRIPT = r"""
+import importlib.util, json, os, shlex, subprocess, sys
+from types import SimpleNamespace
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+qualify = driver.qualify
+
+
+def modes(top):
+    # The permission bits only: a set-group-ID bit the temporary parent passes down is not judged.
+    found = {".": f"{os.lstat(top).st_mode & 0o777:04o}"}
+    for directory, dirs, files in os.walk(top):
+        for name in [*dirs, *files]:
+            path = os.path.join(directory, name)
+            found[os.path.relpath(path, top)] = f"{os.lstat(path).st_mode & 0o777:04o}"
+    return found
+
+
+def writable(top):
+    for directory, _dirs, files in os.walk(top):
+        os.chmod(directory, 0o700)
+        for name in files:
+            os.chmod(os.path.join(directory, name), 0o600)
+
+
+def entry(path):
+    # A link's target, else the permission bits, with a file's bytes.
+    if os.path.islink(path):
+        return f"link to {os.readlink(path)}"
+    mode = f"{os.lstat(path).st_mode & 0o777:04o}"
+    if os.path.isdir(path):
+        return mode
+    with open(path, "rb") as handle:
+        return f"{mode} {handle.read().decode('ascii')!r}"
+
+
+def tree(top):
+    # Every entry of top, following no link; a checkout's .git/ is left out.
+    found = {".": entry(top)}
+    for directory, dirs, files in os.walk(top):
+        dirs[:] = [name for name in dirs if name != ".git"]
+        for name in [*dirs, *files]:
+            path = os.path.join(directory, name)
+            found[os.path.relpath(path, top)] = entry(path)
+    return found
+
+
+def create(path, data, mode):
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb") as handle:
+        handle.write(data)
+    os.chmod(path, mode)
+
+
+def destination(area, case):
+    # Lays out the case's area: a scratch git checkout, whose python/wpct/ the copy command runs
+    # from, beside a folder outside it. Gives the store to promote into and the folder to run from.
+    checkout = os.path.join(area, "checkout")
+    outside = os.path.join(area, "outside")
+    os.makedirs(os.path.join(checkout, "python", "wpct"), 0o700)
+    subprocess.run(
+        ["git", "init", "-q", checkout], stdin=subprocess.DEVNULL, capture_output=True, check=True
+    )
+    os.mkdir(outside, 0o700)
+    store = os.path.join(outside, "WPCT-F.07.02")
+    kind = case["destination"]
+    if kind == "foreign":
+        os.mkdir(store, 0o755)
+        os.chown(store, case["owner"], -1)
+    elif kind == "link":
+        os.mkdir(os.path.join(outside, "target"), 0o700)
+        os.symlink("target", store)
+    elif kind == "file":
+        os.mkdir(store, 0o700)
+        create(os.path.join(store, "notes.txt"), b"kept\n", 0o644)
+    elif kind == "inner_link":
+        # cp -R writes through a link that already stands where it copies a file.
+        os.mkdir(store, 0o700)
+        create(os.path.join(outside, "victim.csv"), b"victim\n", 0o600)
+        os.symlink(os.path.join("..", "victim.csv"), os.path.join(store, "subject_level.csv"))
+    elif kind == "inside":
+        store = os.path.join(checkout, "evidence", "WPCT-F.07.02")
+    elif kind == "inside_existing":
+        store = os.path.join(checkout, "evidence")
+        os.mkdir(store, 0o700)
+    elif kind == "through_link":
+        os.symlink(os.path.join("..", "checkout", "python"), os.path.join(outside, "door"))
+        store = os.path.join(outside, "door", "WPCT-F.07.02")
+    elif kind == "parent_component":
+        store = os.path.join(outside, "new", "..", "..", "checkout", "evidence")
+    elif kind == "around":
+        store = area
+    else:
+        raise ValueError(f"unknown destination {kind}")
+    return store, os.path.join(checkout, "python", "wpct")
+
+
+def binding(committed, fmt):
+    return next(b for b in qualify.REQUIRED_EVIDENCE if b.committed is committed and b.format == fmt)
+
+
+driver._read_history = lambda read, revision: (
+    qualify.HistoricalReferences(log=b"", listing=b""), []
+)
+driver._subject_values = lambda final: []
+driver._scan_entries = lambda entries, redactor: ([], [])
+driver._performed_commands = lambda root, final, control, baseline, current: []
+driver._manifest = lambda final, control, entries, index, performed: ({"schema_version": 1}, [])
+qualify.admit_references = lambda *args, **kwargs: SimpleNamespace(reasons=())
+redactor = driver._Redactor("synthetic-user-q14", "synthetic-pass-q14", "/home/synthetic", sys.argv[2])
+final = SimpleNamespace(
+    attempt_id="capture-01", record={"git_sha_tested": None}, redactor=redactor, role="final"
+)
+outcomes = {}
+for name, case in json.loads(sys.argv[3]).items():
+    entries = [
+        driver._Entry(binding(True, "csv"), "capture-01", "tables/aggregate.csv", b"a\n1\n"),
+        driver._Entry(binding(False, "csv"), "capture-01", "subject_level.csv", b"USUBJID\nS-1\n"),
+        driver._Entry(binding(True, "text"), "capture-01", "logs/session.log", b"shown\n", b"raw\n"),
+    ]
+    driver._stage_entries = lambda final, control, baseline, triage: entries
+    driver._DIR_MODE = case["dir_mode"]
+    os.umask(0o022)
+    root_path = os.path.join(sys.argv[2], name)
+    os.mkdir(root_path, 0o700)
+    os.mkdir(os.path.join(root_path, "capture-01"), 0o700)
+    with driver._Dir.open(root_path) as root, root.child("capture-01") as attempt:
+        try:
+            candidate, reasons = driver._build_stage(root, attempt, final, final, final, None)
+        except driver.InputDataError as exc:
+            [held] = [n for n in os.listdir(attempt.path) if n.startswith("stage.candidate-")]
+            outcomes[name] = {
+                "refused": str(exc),
+                "external": os.listdir(os.path.join(attempt.path, held, "external")),
+            }
+            continue
+        attempt.rename(candidate, "stage")
+        external = os.path.join(attempt.path, "stage", "external")
+        read_back = {
+            relative: qualify.read_contained(external, relative).decode("ascii")
+            for relative in qualify.list_contained(external)
+        }
+    commands = list(driver._promotion_commands("capture-01"))
+    if case.get("destination") is not None:
+        # The copy command alone: it must fail and leave the case's area as it was.
+        if case["destination"] == "foreign" and os.getuid() != 0:
+            # Only the superuser can give the store another owner.
+            outcomes[name] = {"skipped": True}
+            continue
+        area = os.path.join(sys.argv[2], f"{name}-area")
+        os.mkdir(area, 0o700)
+        store, run_from = destination(area, case)
+        before = tree(area)
+        copied = subprocess.run(
+            ["bash", "-c", commands[1].replace("<WORK_ROOT>", shlex.quote(root_path))],
+            cwd=run_from,
+            env={**os.environ, "WPCT_EXTERNAL_EVIDENCE": store},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+        )
+        outcomes[name] = {"failed": copied.returncode != 0, "before": before, "after": tree(area)}
+        continue
+    store = os.path.join(sys.argv[2], f"{name}-evidence", "WPCT-F.07.02")
+    if case["existing"]:
+        os.makedirs(store, mode=0o755)
+    environment = {**os.environ, "WPCT_EXTERNAL_EVIDENCE": store}
+    for command in commands[1:3]:
+        subprocess.run(
+            ["bash", "-c", command.replace("<WORK_ROOT>", shlex.quote(root_path))],
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            check=True,
+        )
+    promoted = {
+        relative: qualify.read_contained(store, relative).decode("ascii")
+        for relative in qualify.list_contained(store)
+    }
+    outcomes[name] = {
+        "stage": modes(os.path.join(root_path, "capture-01", "stage")),
+        "read_back": read_back,
+        "commands": commands,
+        "store": modes(store),
+        "store_parent": None if case["existing"] else modes(os.path.dirname(store))["."],
+        "promoted": promoted,
+    }
+    writable(os.path.dirname(store))
+print(json.dumps(outcomes))
+"""
+_PROMOTION_COMMANDS = [
+    (
+        "mkdir -p reference/sas_exports/golden && cp -R <WORK_ROOT>/capture-01/stage/golden "
+        "reference/sas_exports/golden/WPCT-F.07.02"
+    ),
+    (
+        '(umask 077 && unset CDPATH && test -n "$WPCT_EXTERNAL_EVIDENCE" '
+        '&& case "/$WPCT_EXTERNAL_EVIDENCE/" in */../*) false ;; esac '
+        '&& top=$(git rev-parse --show-toplevel) && checkout=$(cd "$top" && pwd -P) '
+        '&& nearest="$WPCT_EXTERNAL_EVIDENCE" '
+        '&& while test ! -e "$nearest" && test ! -L "$nearest"; '
+        'do nearest=$(dirname "$nearest"); done '
+        '&& nearest=$(cd "$nearest" && pwd -P) '
+        '&& case "$nearest/" in "${checkout%/}"/*) false ;; esac '
+        '&& mkdir -p "$WPCT_EXTERNAL_EVIDENCE" && test ! -L "$WPCT_EXTERNAL_EVIDENCE" '
+        '&& test -O "$WPCT_EXTERNAL_EVIDENCE" '
+        '&& store=$(cd "$WPCT_EXTERNAL_EVIDENCE" && pwd -P) '
+        '&& case "$store/" in "${checkout%/}"/*) false ;; esac '
+        '&& case "$checkout/" in "${store%/}"/*) false ;; esac '
+        '&& chmod 700 "$WPCT_EXTERNAL_EVIDENCE" '
+        '&& held=$(ls -A "$WPCT_EXTERNAL_EVIDENCE") && test -z "$held" '
+        '&& cp -R <WORK_ROOT>/capture-01/stage/external/. "$WPCT_EXTERNAL_EVIDENCE"/)'
+    ),
+    'chmod -R a-w,go-rwx "$WPCT_EXTERNAL_EVIDENCE"',
+    (
+        "python -m wpct qualify --program WPCT-F.07.02 --references "
+        'reference/sas_exports/golden/WPCT-F.07.02 --external-evidence "$WPCT_EXTERNAL_EVIDENCE"'
+    ),
+]
+_EXTERNAL_STAGE_CASES = MappingProxyType(
+    {
+        "new_store": {"existing": False, "dir_mode": 0o700},
+        "existing_store": {"existing": True, "dir_mode": 0o700},
+        "foreign_store": {"dir_mode": 0o700, "destination": "foreign", "owner": 65534},
+        "linked_store": {"dir_mode": 0o700, "destination": "link"},
+        "store_holding_a_file": {"dir_mode": 0o700, "destination": "file"},
+        "store_holding_a_link": {"dir_mode": 0o700, "destination": "inner_link"},
+        "store_in_the_checkout": {"dir_mode": 0o700, "destination": "inside"},
+        "existing_store_in_the_checkout": {"dir_mode": 0o700, "destination": "inside_existing"},
+        "store_through_a_link_into_the_checkout": {
+            "dir_mode": 0o700,
+            "destination": "through_link",
+        },
+        "store_by_a_parent_component": {"dir_mode": 0o700, "destination": "parent_component"},
+        "store_around_the_checkout": {"dir_mode": 0o700, "destination": "around"},
+        "public_folder": {"existing": False, "dir_mode": 0o755},
+    }
+)
+
+
+@pytest.fixture(scope="module")
+def external_stages(
+    repo_paths: RepoPaths, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Any]:
+    """Every case of ``_EXTERNAL_STAGE_CASES``, run once in one fresh interpreter."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    top = tmp_path_factory.mktemp("external-stage")
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _EXTERNAL_STAGE_SCRIPT,
+            str(driver),
+            str(top),
+            json.dumps(dict(_EXTERNAL_STAGE_CASES)),
+        ],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+@pytest.mark.parametrize(("case", "parent"), [("new_store", "0700"), ("existing_store", None)])
+def test_oda_driver_keeps_the_external_stage_and_store_owner_only(
+    case: str, parent: str | None, external_stages: dict[str, Any]
+) -> None:
+    """The stage writes its subject-level files and raw copies owner-only (files 600, folders
+    700) and its committed files as before (644); qualify's reader reads them back. The
+    manifest's promotion commands keep the AAP's mkdir, copy and ``chmod -R a-w`` steps, run from
+    ``python/wpct/`` of this checkout into a store outside it, absent or empty: they make or hold
+    the store at 700 under umask 077 (an existing empty 755 store included) and leave it read-only
+    to its owner alone: files 400, folders 500 (AAP 0.5.8)."""
+    outcome = external_stages[case]
+    assert outcome["stage"] == {
+        ".": "0700",
+        "golden": "0700",
+        "golden/tables": "0700",
+        "golden/tables/aggregate.csv": "0644",
+        "golden/logs": "0700",
+        "golden/logs/session.log": "0644",
+        "golden/evidence_index.csv": "0644",
+        "golden/manifest.json": "0644",
+        "external": "0700",
+        "external/subject_level.csv": "0600",
+        "external/raw": "0700",
+        "external/raw/logs": "0700",
+        "external/raw/logs/session.log": "0600",
+    }
+    held = {"subject_level.csv": "USUBJID\nS-1\n", "raw/logs/session.log": "raw\n"}
+    assert outcome["read_back"] == held
+    assert outcome["commands"] == _PROMOTION_COMMANDS
+    assert outcome["store"] == {
+        ".": "0500",
+        "subject_level.csv": "0400",
+        "raw": "0500",
+        "raw/logs": "0500",
+        "raw/logs/session.log": "0400",
+    }
+    assert outcome["store_parent"] == parent
+    assert outcome["promoted"] == held
+
+
+def test_oda_driver_refuses_an_external_stage_folder_that_is_not_private(
+    external_stages: dict[str, Any],
+) -> None:
+    """A stage whose external/ folder has group or other permission bits is refused before any
+    subject-level file is written to it (AAP 0.5.5, 0.5.8)."""
+    outcome = external_stages["public_folder"]
+    assert "its stage's external/ folder" in outcome["refused"], outcome["refused"]
+    assert outcome["external"] == []
+
+
+@pytest.mark.parametrize(
+    "case", [name for name, case in _EXTERNAL_STAGE_CASES.items() if "destination" in case]
+)
+def test_oda_driver_promotes_the_external_stage_only_into_a_store_its_operator_owns(
+    case: str, external_stages: dict[str, Any]
+) -> None:
+    """The promotion command copies only into a store that is the operator's own folder, absent
+    or empty, named without a ``..`` component and not itself a symbolic link, lying physically
+    outside the checkout it runs from, with that checkout outside it. Run from ``python/wpct/``
+    of a scratch checkout, it fails and leaves everything as it was for a store another user
+    owns, a link to an empty folder of the operator's, a store holding a 644 file or a link cp
+    would write through, and a store inside the checkout (directly, through a linked folder or by
+    a ``..`` component) or around it (AAP 0.5.8)."""
+    outcome = external_stages[case]
+    if outcome.get("skipped"):
+        pytest.skip("only the superuser can give the store another owner")
+    assert outcome["failed"], outcome
+    assert outcome["after"] == outcome["before"]
+
+
+#: Runs the ODA driver's ``_hex16_job_code`` (the driver's path is argv[1]) in a fresh interpreter,
+#: so the test process never imports the driver. It prints the HEX16 job of a final and of a
+#: baseline run, then the driver's refusal to generate a final job once ``REFERENCE_TABLES``
+#: declares a ``css_stats`` column under the name argv[2].
+_HEX16_JOB_SCRIPT = r"""
+import dataclasses, importlib.util, json, sys, types
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+qualify = driver.qualify
+
+
+def job(role):
+    return driver._hex16_job_code(
+        "/home/synthetic/wpct-oda/capture-01",
+        role,
+        cardinality=qualify.pinned_cardinality(driver.RepoPaths.checkout()),
+        sha256=driver._HASHING_PARTS,
+    )
+
+
+outcome = {role: job(role) for role in ("final", "baseline")}
+stats = qualify.REFERENCE_TABLES["css_stats"]
+renamed = tuple(
+    qualify.ColumnSpec(sys.argv[2], column.type) if column.name == "pval" else column
+    for column in stats.columns
+)
+qualify.REFERENCE_TABLES = types.MappingProxyType(
+    {**qualify.REFERENCE_TABLES, "css_stats": dataclasses.replace(stats, columns=renamed)}
+)
+try:
+    job("final")
+except driver.InputDataError as exc:
+    outcome["refused"] = str(exc)
+print(json.dumps(outcome))
+"""
+#: A ``css_stats`` column name no V7 rule admits: named in generated code, it would end the
+#: statement and run a macro statement.
+_HOSTILE_COLUMN = "pval;%put WPCT_INJECTED"
+#: One call of a column-naming macro of the HEX16 job, on a line of its own: the macro and its
+#: ``name=value`` arguments.
+_HEX16_JOB_CALL = re.compile(r"^%wpct_oda_(hex16|csv)\((.*)\)$", re.MULTILINE)
+
+
+@pytest.fixture(scope="module")
+def hex16_jobs(repo_paths: RepoPaths) -> dict[str, str]:
+    """``_HEX16_JOB_SCRIPT``'s two jobs and its refusal, run once in one fresh interpreter."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    completed = subprocess.run(
+        [sys.executable, "-c", _HEX16_JOB_SCRIPT, str(driver), _HOSTILE_COLUMN],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+def _hex16_job_tables(run: str) -> list[str]:
+    """The tables whose HEX16 files a run's HEX16 job writes: the run's HEX16 evidence bindings."""
+    return [
+        binding.table
+        for binding in qualify.REQUIRED_EVIDENCE
+        if binding.run == run and binding.format == "hex16"
+    ]
+
+
+def _declared_arguments(table: str) -> dict[str, str]:
+    """The ``keys=``, ``names=``, ``types=`` and ``extra=`` of a table's ``REFERENCE_TABLES``
+    entry, as the HEX16 job's calls must spell them."""
+    spec = qualify.REFERENCE_TABLES["glm_input" if table.startswith("glm_input_") else table]
+    return {
+        "keys": " ".join(spec.key),
+        "names": " ".join(column.name for column in spec.columns),
+        "types": " ".join("N" if column.type == "num" else "C" for column in spec.columns),
+        "extra": str(int(spec.extra_numeric)),
+    }
+
+
+@pytest.mark.parametrize("run", ["final", "baseline"])
+def test_oda_driver_hex16_job_names_only_declared_columns(
+    run: str, hex16_jobs: dict[str, str]
+) -> None:
+    """Every column the HEX16 job's HEX16 and CSV calls name is a declared column of the table's
+    ``REFERENCE_TABLES`` entry, passed as a literal list with its declared types; only XPX and
+    InvXPX take their design columns from the table (``extra=1``). No column name reaches macro
+    text from SAS metadata: ``dictionary.columns`` is read only into the WORK tables of the
+    admission and the column catalog, never ``INTO`` a macro variable, and ``VARNAME`` is called
+    once, in ``%wpct_oda_names`` for those design columns (AAP 0.5.4, 0.5.7)."""
+    code = hex16_jobs[run]
+    calls = [
+        (macro, dict(argument.split("=", 1) for argument in arguments.split(", ")))
+        for macro, arguments in _HEX16_JOB_CALL.findall(code)
+    ]
+    hex16 = [arguments for macro, arguments in calls if macro == "hex16"]
+    csvs = [arguments for macro, arguments in calls if macro == "csv"]
+    exported = [
+        name
+        for name, spec in qualify.REFERENCE_TABLES.items()
+        if spec.committed and name not in qualify.LAUNCHER_CSV_COLUMNS
+    ]
+
+    tables = _hex16_job_tables(run)
+    assert [arguments["data"] for arguments in hex16] == [f"wpctcap.{t}" for t in tables]
+    for table, arguments in zip(tables, hex16, strict=True):
+        assert {name: arguments[name] for name in ("keys", "names", "types", "extra")} == (
+            _declared_arguments(table)
+        ), table
+    assert [arguments["table"] for arguments in csvs] == (exported if run == "final" else [])
+    for arguments in csvs:
+        declared = _declared_arguments(arguments["table"])
+        del declared["keys"]
+        assert {name: arguments[name] for name in declared} == declared, arguments["table"]
+    reads = re.findall(r"create table (work\.\w+) as\s+select [\w, ]+ from dictionary\.columns", code)
+    assert reads == ["work._wpct_admit", "work._wpct_columns"][: 2 if run == "final" else 1]
+    assert code.count("dictionary.columns") == len(reads)
+    assert re.search(r"\binto\s*:", code, re.IGNORECASE) is None
+    names = code[code.index("%macro wpct_oda_names(") : code.index("%mend wpct_oda_names;")]
+    assert code.count("varname(") == names.count("%qsysfunc(varname(") == 1
+
+
+@pytest.mark.parametrize("run", ["final", "baseline"])
+def test_oda_driver_hex16_job_halts_before_it_names_a_column_metadata_gives(
+    run: str, hex16_jobs: dict[str, str]
+) -> None:
+    """Before any macro names a column, the HEX16 job's admission reads every column name of every
+    table it writes from ``dictionary.columns`` as data and checks it with NVALID: only when none
+    fails does it set ``WPCT_ODA_ADMIT``, which starts at 0. ``%wpct_oda_hex16`` and
+    ``%wpct_oda_csv`` first return unless it is 1, ``%wpct_oda_end`` reports the halt with SYSCC
+    raised to at least 8 before its completion record, and a design column ``%wpct_oda_names``
+    reads from a table ends that table at the first that is no V7 name, before the name is used
+    (AAP 0.5.7)."""
+    code = hex16_jobs[run]
+    admission = code.index("create table work._wpct_admit")
+    first_call = re.search(r"^%wpct_oda_hex16\(", code, re.MULTILINE)
+    assert first_call is not None
+    assert code.index("%let wpct_oda_admit = 0;") < admission < first_call.start()
+    if run == "final":
+        assert code.rindex("%wpct_oda_replica(paramcd=") < admission
+        assert code.index("data wpctcap.decoder_check;") < admission
+    members = re.search(r"memname in \(([^)]*)\)", code[admission:])
+    assert members is not None
+    assert members[1] == ", ".join(f"'{table.upper()}'" for table in _hex16_job_tables(run))
+    step = code[admission : code.index("\nrun;", admission)]
+    assert "if not nvalid(name, 'v7') then do;" in step
+    assert "if _wpct_bad = 0 then call symputx('wpct_oda_admit', '1', 'G');" in step
+    assert code.count("symputx('wpct_oda_admit'") == code.count("%let wpct_oda_admit") == 1
+    for macro in ("wpct_oda_hex16", "wpct_oda_csv"):
+        body = code[code.index(f"%macro {macro}(") : code.index(f"%mend {macro};")]
+        statements = [line.strip() for line in body.splitlines()[1:]]
+        assert next(line for line in statements if not line.startswith("%local ")) == (
+            "%if &wpct_oda_admit ne 1 %then %return;"
+        ), macro
+    end = code[code.index("%macro wpct_oda_end;") : code.index("%mend wpct_oda_end;")]
+    halt = end[end.index("%if &wpct_oda_admit ne 1 %then %do;") : end.index("%end;")]
+    assert "%if &syscc < 8 %then %let syscc = 8;" in halt
+    assert end.index("%end;") < end.index("%put NOTE: (WPCT ODA) HEX16 job finished with SYSCC=")
+    names = code[code.index("%macro wpct_oda_names(") : code.index("%mend wpct_oda_names;")]
+    checked = (
+        r"%let name = %qsysfunc\(varname\(&dsid, &j\)\);\n\s*"
+        r"%if not %sysfunc\(nvalid\(&name, v7\)\) %then %do;\n(?:[^\n]*\n){0,2}\s*%return;"
+    )
+    assert re.search(checked, names) is not None
+
+
+def test_oda_driver_hex16_job_refuses_a_declared_column_sas_code_cannot_name(
+    hex16_jobs: dict[str, str],
+) -> None:
+    """A ``REFERENCE_TABLES`` column whose name is no V7 SAS name gives no HEX16 job: the driver
+    refuses to generate one, naming the table and never the column (AAP 0.5.5)."""
+    assert hex16_jobs["refused"] == (
+        "REFERENCE_TABLES declares css_stats columns the generated SAS code cannot name"
+    )
+
+
+# --- Binding an existing attempt: privacy and size limits (AAP 0.5.2, 0.5.5) ---------------------
+
+#: Binds synthetic attempts with the ODA driver's ``_Attempt`` (the driver's path is argv[1]) in a
+#: fresh interpreter, so the test process never imports the driver. argv[2] maps each case to its
+#: work root, the driver constants it lowers and the uid offset it gives ``os.getuid`` (standing in
+#: for another owner). Per case it prints the binding's outcome (the download names it holds, or
+#: the refusal), the files qualify's reader opened while binding, and what ``upload`` and
+#: ``source`` then give (a byte count, or the refusal).
+_ATTEMPT_BINDING_SCRIPT = r"""
+import importlib.util, json, os, sys
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+qualify = driver.qualify
+real_read, real_getuid = qualify.read_contained_at, os.getuid
+opened = []
+
+
+def spy(directory, name, **options):
+    opened.append(name)
+    return real_read(directory, name, **options)
+
+
+def outcome(call):
+    try:
+        return call()
+    except qualify.InputDataError as exc:
+        return f"refused: {exc}"
+
+
+qualify.read_contained_at = spy
+outcomes = {}
+for case, setup in json.loads(sys.argv[2]).items():
+    defaults = {name: getattr(driver, name) for name in setup["limits"]}
+    for name, value in setup["limits"].items():
+        setattr(driver, name, value)
+    os.getuid = lambda: real_getuid() + setup["uid_offset"]
+    opened.clear()
+    root = driver._Dir.open(setup["root"])
+    try:
+        bound = outcome(lambda: driver._Attempt(root, setup["attempt"]))
+        result = {"opened": list(opened)}
+        if isinstance(bound, str):
+            result["bind"] = bound
+        else:
+            result["bind"] = sorted(bound.raw)
+            result["upload"] = outcome(lambda: len(bound.upload(setup["upload"]) or b""))
+            result["source"] = outcome(lambda: len(bound.source(setup["source"])))
+            bound.close()
+    finally:
+        root.close()
+        os.getuid = real_getuid
+        for name, value in defaults.items():
+            setattr(driver, name, value)
+    outcomes[case] = result
+print(json.dumps(outcomes))
+"""
+_BOUND_ATTEMPT = "bound-01"
+_BOUND_LOG = f"{PROGRAM_07_02}_probe.log"
+_BOUND_LOG_BYTES = b"NOTE: (WPCT ODA) synthetic probe log\n"
+_BOUND_UPLOAD = f"{PROGRAM_07_02}_capture.sas"
+_BOUND_UPLOAD_BYTES = b"%put synthetic settings copy;\n"
+_BOUND_SOURCE_BYTES = b"* synthetic program;\n"
+_BOUND_TRIAGE = ("recomputation_evidence.json", "triage_findings.csv")
+#: Each binding case: the attempt-relative item whose mode it sets (``stage`` is made for it),
+#: the mode, the uid offset, the driver limits it lowers, and the byte counts it records or gives
+#: download/ files in place of their own (a larger file is extended sparsely).
+_BINDING_CASES: Mapping[str, dict[str, Any]] = MappingProxyType(
+    {
+        "nominal": {},
+        "attempt_group_readable": {"chmod": ("", 0o750)},
+        "attempt_other_accessible": {"chmod": ("", 0o755)},
+        "attempt_of_another_user": {"uid_offset": 1},
+        "record_readable": {"chmod": ("capture_result.json", 0o644)},
+        "download_folder_shared": {"chmod": ("download", 0o770)},
+        "download_file_readable": {"chmod": (f"download/{_BOUND_LOG}", 0o604)},
+        "source_folder_shared": {"chmod": ("source", 0o711)},
+        "upload_folder_shared": {"chmod": ("upload", 0o701)},
+        "triage_folder_shared": {"chmod": ("triage", 0o750)},
+        "triage_file_writable": {"chmod": (f"triage/{_BOUND_TRIAGE[1]}", 0o664)},
+        "stage_readable": {"chmod": ("stage", 0o755)},
+        "stage_writable": {"chmod": ("stage", 0o775)},
+        "upload_file_readable": {"chmod": (f"upload/{_BOUND_UPLOAD}", 0o640)},
+        "source_subfolder_shared": {"chmod": ("source/whitepapers", 0o755)},
+        "source_file_readable": {"chmod": (f"source/{_PROGRAM_RELATIVE}", 0o644)},
+        "recorded_over_kind_limit": {
+            "recorded": {_BOUND_LOG: (64 << 20) + 1},
+            "sizes": {_BOUND_LOG: (64 << 20) + 1},
+        },
+        "file_larger_than_record": {"sizes": {_BOUND_LOG: 1 << 20}},
+        "files_over_attempt_limit": {"limits": {"_ATTEMPT_LIMIT": len(_BOUND_LOG_BYTES) - 1}},
+        "record_over_metadata_limit": {"limits": {"_METADATA_LIMIT": 64}},
+    }
+)
+
+
+def _bound_files() -> dict[str, dict[str, Any]]:
+    """The ``files`` of the synthetic attempt's record: its one download, the probe log."""
+    return {_BOUND_LOG: {"sha256": _sha256(_BOUND_LOG_BYTES), "bytes": len(_BOUND_LOG_BYTES)}}
+
+
+def _bound_record(files: Mapping[str, Mapping[str, Any]]) -> bytes:
+    """The synthetic attempt's capture_result.json, a refused probe recording ``files``."""
+    record = {
+        "attempt_id": _BOUND_ATTEMPT,
+        "role": "probe",
+        "status": "refused",
+        "command": "oda_driver.py --mode probe",
+        "control_attempt_id": None,
+        "baseline_attempt_id": None,
+        "git_sha_tested": None,
+        "started_utc": _STARTED,
+        "finished_utc": None,
+        "inputs": None,
+        "environment": {},
+        "dependencies": {},
+        "uploads": [],
+        "files": files,
+    }
+    return json.dumps(record).encode("ascii")
+
+
+def _owner_only(path: Path, data: bytes | None = None, mode: int = 0o600) -> None:
+    """Make the folder ``path`` (``data`` None) or write the file ``path``, then set ``mode``
+    exactly, whatever the umask."""
+    if data is None:
+        path.mkdir(exist_ok=True)
+    else:
+        path.write_bytes(data)
+    path.chmod(mode)
+
+
+def _synthetic_attempt(work: Path, case: Mapping[str, Any]) -> None:
+    """A probe attempt ``_BOUND_ATTEMPT`` below the new work root ``work``, laid out as the driver
+    makes one (folders 0700, records, downloads and snapshots 0600, and the triage outputs 0644 as
+    ``qualify.write_triage_outputs`` creates them), then changed as ``case`` says."""
+    attempt = work / _BOUND_ATTEMPT
+    work.mkdir(parents=True)
+    for folder in (
+        "",
+        "source",
+        "source/whitepapers",
+        "source/whitepapers/WPCT",
+        "upload",
+        "transfer",
+        "download",
+        "triage",
+    ):
+        _owner_only(attempt / folder, mode=0o700)
+    _owner_only(attempt / "download" / _BOUND_LOG, _BOUND_LOG_BYTES)
+    _owner_only(attempt / "upload" / _BOUND_UPLOAD, _BOUND_UPLOAD_BYTES)
+    _owner_only(attempt / "source" / _PROGRAM_RELATIVE, _BOUND_SOURCE_BYTES)
+    for name in _BOUND_TRIAGE:
+        _owner_only(attempt / "triage" / name, b"[]\n", 0o644)
+    for name, size in case.get("sizes", {}).items():
+        with (attempt / "download" / name).open("r+b") as handle:
+            handle.truncate(size)
+    files = _bound_files()
+    for name, size in case.get("recorded", {}).items():
+        files.setdefault(name, {"sha256": "0" * 64})["bytes"] = size
+    _owner_only(attempt / "capture_result.json", _bound_record(files))
+    if "chmod" in case:
+        relative, mode = case["chmod"]
+        if relative == "stage":
+            _owner_only(attempt / "stage", mode=0o700)
+        (attempt / relative).chmod(mode)
+
+
+@pytest.fixture(scope="module")
+def attempt_bindings(
+    repo_paths: RepoPaths, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Any]:
+    """Every case of ``_BINDING_CASES``, bound once in one fresh interpreter (a recorded size over
+    a limit is backed by a sparse file, so nothing that large is written)."""
+    base = tmp_path_factory.mktemp("attempt-bindings")
+    setups = {}
+    for case, change in _BINDING_CASES.items():
+        _synthetic_attempt(base / case, change)
+        setups[case] = {
+            "root": str(base / case),
+            "attempt": _BOUND_ATTEMPT,
+            "limits": change.get("limits", {}),
+            "uid_offset": change.get("uid_offset", 0),
+            "upload": _BOUND_UPLOAD,
+            "source": _PROGRAM_RELATIVE,
+        }
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    completed = subprocess.run(
+        [sys.executable, "-c", _ATTEMPT_BINDING_SCRIPT, str(driver), json.dumps(setups)],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+_NOT_PRIVATE = f"refused: attempt {_BOUND_ATTEMPT} is not private to the current user:"
+_SHARED_ATTEMPT = f"{_NOT_PRIVATE} its directory has group or other permission bits"
+_BOUND_READS = ["capture_result.json", _BOUND_LOG]
+_BOUND_GIVES = {"upload": len(_BOUND_UPLOAD_BYTES), "source": len(_BOUND_SOURCE_BYTES)}
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        pytest.param("nominal", {"bind": [_BOUND_LOG], **_BOUND_GIVES}, id="nominal"),
+        pytest.param(
+            "attempt_group_readable",
+            {"bind": f"{_SHARED_ATTEMPT} (mode 0750)"},
+            id="attempt_group_readable",
+        ),
+        pytest.param(
+            "attempt_other_accessible",
+            {"bind": f"{_SHARED_ATTEMPT} (mode 0755)"},
+            id="attempt_other_accessible",
+        ),
+        pytest.param(
+            "attempt_of_another_user",
+            {"bind": f"{_NOT_PRIVATE} its directory is owned by another user"},
+            id="attempt_of_another_user",
+        ),
+        pytest.param(
+            "record_readable",
+            {
+                "bind": (
+                    f"refused: the capture_result.json of attempt {_BOUND_ATTEMPT}: has group or "
+                    "other permission bits (mode 0644)"
+                ),
+                "reads": ["capture_result.json"],
+            },
+            id="record_readable",
+        ),
+        pytest.param(
+            "download_folder_shared",
+            {
+                "bind": (
+                    f"{_NOT_PRIVATE} its download/ folder has group or other permission bits "
+                    "(mode 0770)"
+                ),
+                "reads": ["capture_result.json"],
+            },
+            id="download_folder_shared",
+        ),
+        pytest.param(
+            "download_file_readable",
+            {
+                "bind": (
+                    f"refused: {_BOUND_LOG} of attempt {_BOUND_ATTEMPT}: has group or other "
+                    "permission bits (mode 0604)"
+                ),
+                "reads": _BOUND_READS,
+            },
+            id="download_file_readable",
+        ),
+        pytest.param(
+            "source_folder_shared",
+            {
+                "bind": (
+                    f"{_NOT_PRIVATE} its source/ folder has group or other permission bits "
+                    "(mode 0711)"
+                ),
+                "reads": ["capture_result.json"],
+            },
+            id="source_folder_shared",
+        ),
+        pytest.param(
+            "upload_folder_shared",
+            {
+                "bind": (
+                    f"{_NOT_PRIVATE} its upload/ folder has group or other permission bits "
+                    "(mode 0701)"
+                ),
+                "reads": ["capture_result.json"],
+            },
+            id="upload_folder_shared",
+        ),
+        pytest.param(
+            "triage_folder_shared",
+            {
+                "bind": (
+                    f"{_NOT_PRIVATE} its triage/ folder has group or other permission bits "
+                    "(mode 0750)"
+                ),
+                "reads": ["capture_result.json"],
+            },
+            id="triage_folder_shared",
+        ),
+        pytest.param(
+            "triage_file_writable",
+            {
+                "bind": (
+                    f"{_NOT_PRIVATE} its triage/ file {_BOUND_TRIAGE[1]} is writable by its "
+                    "group or others (mode 0664)"
+                ),
+                "reads": ["capture_result.json"],
+            },
+            id="triage_file_writable",
+        ),
+        pytest.param("stage_readable", {"bind": [_BOUND_LOG], **_BOUND_GIVES}, id="stage_readable"),
+        pytest.param(
+            "stage_writable",
+            {
+                "bind": (
+                    f"{_NOT_PRIVATE} its stage/ folder is writable by its group or others "
+                    "(mode 0775)"
+                ),
+                "reads": ["capture_result.json"],
+            },
+            id="stage_writable",
+        ),
+        pytest.param(
+            "upload_file_readable",
+            {
+                "bind": [_BOUND_LOG],
+                "upload": (
+                    f"refused: upload/{_BOUND_UPLOAD} of attempt {_BOUND_ATTEMPT}: has group or "
+                    "other permission bits (mode 0640)"
+                ),
+                "source": len(_BOUND_SOURCE_BYTES),
+            },
+            id="upload_file_readable",
+        ),
+        pytest.param(
+            "source_subfolder_shared",
+            {
+                "bind": [_BOUND_LOG],
+                "upload": len(_BOUND_UPLOAD_BYTES),
+                "source": (
+                    f"{_NOT_PRIVATE} a folder of its source/ snapshot has group or other "
+                    "permission bits (mode 0755)"
+                ),
+            },
+            id="source_subfolder_shared",
+        ),
+        pytest.param(
+            "source_file_readable",
+            {
+                "bind": [_BOUND_LOG],
+                "upload": len(_BOUND_UPLOAD_BYTES),
+                "source": (
+                    f"refused: source/{_PROGRAM_RELATIVE} of attempt {_BOUND_ATTEMPT}: has group "
+                    "or other permission bits (mode 0644)"
+                ),
+            },
+            id="source_file_readable",
+        ),
+        pytest.param(
+            "recorded_over_kind_limit",
+            {
+                "bind": (
+                    f"refused: attempt {_BOUND_ATTEMPT} records files over their size limits, so "
+                    f"none is read: {_BOUND_LOG} (67108865 bytes, limit 67108864)"
+                ),
+                "reads": ["capture_result.json"],
+            },
+            id="recorded_over_kind_limit",
+        ),
+        pytest.param(
+            "file_larger_than_record",
+            {
+                "bind": (
+                    f"refused: {_BOUND_LOG} of attempt {_BOUND_ATTEMPT}: holds 1048576 bytes, more "
+                    f"than its limit of {len(_BOUND_LOG_BYTES)}"
+                ),
+                "reads": _BOUND_READS,
+            },
+            id="file_larger_than_record",
+        ),
+        pytest.param(
+            "files_over_attempt_limit",
+            {
+                "bind": (
+                    f"refused: attempt {_BOUND_ATTEMPT} records {len(_BOUND_LOG_BYTES)} bytes of "
+                    f"files, more than its limit of {len(_BOUND_LOG_BYTES) - 1}, so none is read"
+                ),
+                "reads": ["capture_result.json"],
+            },
+            id="files_over_attempt_limit",
+        ),
+        pytest.param(
+            "record_over_metadata_limit",
+            {
+                "bind": (
+                    f"refused: the capture_result.json of attempt {_BOUND_ATTEMPT}: holds "
+                    f"{len(_bound_record(_bound_files()))} bytes, more than its limit of 64"
+                ),
+                "reads": ["capture_result.json"],
+            },
+            id="record_over_metadata_limit",
+        ),
+    ],
+)
+def test_oda_driver_binds_only_a_private_attempt_within_its_size_limits(
+    case: str, expected: dict[str, Any], attempt_bindings: dict[str, Any]
+) -> None:
+    """An existing attempt is bound (control, baseline, ``--stage-only`` and the run's own
+    verification) only when its directory, each folder read and each file read are the current
+    user's and private, as the driver makes them: folders 0700, records, downloads and snapshots
+    0600. A group or other permission bit, or another owner, refuses the binding before the item
+    is trusted, naming the attempt and the item, never a path; triage outputs (0644 as qualify
+    creates them) and stage/ may be readable by others but never writable. Sizes are admitted
+    before reading too: a capture_result.json over the metadata limit, a recorded file over its
+    kind's limit or recorded files over the attempt's limit refuse the binding before any
+    download is opened, and a file larger than its record is refused before a byte is read
+    (AAP 0.5.2, 0.5.5)."""
+    expected = dict(expected)
+    reads = expected.pop("reads", _BOUND_READS if isinstance(expected["bind"], list) else [])
+
+    assert attempt_bindings[case] == {"opened": reads, **expected}
+
+
+#: Runs the ODA driver's ``_Worker.fetch``, ``_Worker.upload_files`` and
+#: ``_Worker.download_files`` (the driver's path is argv[1]) in a fresh interpreter, so the test
+#: process never imports the driver, on a worker with no session. Its stand-in saspy ``download``
+#: writes as saspy 5.110.0's IOM ``download`` does, from this process: a test string, a reopening
+#: that truncates, then each case's bytes in 8192-byte writes that raise any failure; it notes the
+#: file-size limit and SIGXFSZ disposition it ran under, the largest size the file reached and the
+#: error a write got. ``upload`` succeeds; the SAS-side sizes and digests of ``upload_files`` are
+#: the uploaded bytes', and for ``download_files`` they and ``fetch`` itself are stand-ins that log
+#: their calls. Each case runs with SIGXFSZ caught and, where it says so, a lowered soft file-size
+#: limit. argv[2] maps each case to its call and the driver limits it lowers; argv[3] is the
+#: download folder. Per case it prints the outcome (the bytes, names or uploads returned, or the
+#: refusal), the saspy transfers and stand-in calls made, the byte counts asked of a file, and
+#: whether the case's file-size limit and SIGXFSZ handler stood again once the call returned.
+_TRANSFER_BUDGET_SCRIPT = r"""
+import errno, hashlib, importlib.util, json, os, resource, signal, sys
+from types import SimpleNamespace
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+real_read = os.read
+asked = []
+SAS_TEST_WRITE = b"write can fail even if open worked, as it turns out"
+
+
+def counted(descriptor, size):
+    asked.append(size)
+    return real_read(descriptor, size)
+
+
+def caught(signum, frame):
+    pass
+
+
+def disposition():
+    handler = signal.getsignal(signal.SIGXFSZ)
+    if handler is caught:
+        return "caught"
+    return getattr(handler, "name", repr(handler))
+
+
+outcomes = {}
+for case, setup in json.loads(sys.argv[2]).items():
+    defaults = {name: getattr(driver, name) for name in setup["limits"]}
+    for name, value in setup["limits"].items():
+        setattr(driver, name, value)
+    written = setup["written"].encode("ascii")
+    uploaded = setup["uploaded"].encode("ascii")
+    worker = driver._Worker.__new__(driver._Worker)
+    worker.events = SimpleNamespace(emit=lambda **event: None)
+    worker.redactor = driver._Redactor("", "", "/home/synthetic")
+    worker.jobs, worker.counter, worker.sas_sha256 = {}, 0, driver._HASHING_FILE
+    worker.files = {"WPCT-F.07.02_session.log": {"bytes": setup["saved"]}}
+    worker.download = driver._Dir.open(os.path.join(sys.argv[3], case))
+    worker.transfer = worker.download.mkdir("transfer")
+    worker.uploads, worker.facts = [], {"capabilities": {"sas_sha256": driver._HASHING_PARTS}}
+    calls = []
+
+    def download(local, remote):
+        seen = [
+            "saspy download",
+            resource.getrlimit(resource.RLIMIT_FSIZE)[0],
+            disposition(),
+            0,
+            None,
+        ]
+        calls.append(seen)
+        with open(local, "wb") as handle:
+            handle.write(SAS_TEST_WRITE)
+        with open(local, "wb") as handle:
+            try:
+                for start in range(0, len(written), 8192):
+                    handle.write(written[start : start + 8192])
+                    seen[3] = max(seen[3], os.fstat(handle.fileno()).st_size)
+                handle.flush()
+            except OSError as exc:
+                seen[4] = errno.errorcode[exc.errno]
+                raise
+            finally:
+                seen[3] = max(seen[3], os.fstat(handle.fileno()).st_size)
+        return {"Success": True, "LOG": ""}
+
+    def upload(local, remote, overwrite):
+        calls.append("saspy upload")
+        return {"Success": True, "LOG": ""}
+
+    worker.sas = SimpleNamespace(download=download, upload=upload)
+    if setup["transfer_extra"]:
+        create = worker.transfer.create
+        worker.transfer.create = lambda name, data: create(
+            name, data + setup["transfer_extra"].encode("ascii")
+        )
+    original = resource.getrlimit(resource.RLIMIT_FSIZE)
+    if setup["soft"] is not None:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (setup["soft"], original[1]))
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    signal.signal(signal.SIGXFSZ, caught)
+    asked.clear()
+    try:
+        if setup["call"] == "fetch":
+            os.read = counted
+            try:
+                value = worker.fetch(setup["remote"], setup["label"], expected=setup["expected"])
+            finally:
+                os.read = real_read
+            result = value.decode("ascii")
+        elif setup["call"] == "upload_files":
+            worker.sas_sha256 = driver._HASHING_PARTS
+            worker.remote_digests = lambda remotes: [
+                hashlib.sha256(uploaded).hexdigest() for _ in remotes
+            ]
+            worker.remote_sizes = lambda remotes: [len(uploaded) for _ in remotes]
+            os.read = counted
+            try:
+                worker.upload_files([(setup["label"], uploaded, setup["remote"])])
+            finally:
+                os.read = real_read
+            result = [
+                [item.name, item.method, item.downloaded_sha256 == item.sha256]
+                for item in worker.uploads
+            ]
+        else:
+            worker.remote_sizes = lambda remotes: list(setup["sizes"])
+            worker.remote_digests = lambda remotes: calls.append("digests") or [
+                hashlib.sha256(written).hexdigest() for _ in remotes
+            ]
+            worker.fetch = lambda remote, label, expected=None: calls.append(
+                ["fetch", label, expected]
+            ) or written
+            result = worker.download_files([tuple(item) for item in setup["wanted"]])
+    except driver.InputDataError as exc:
+        result = f"refused: {exc}"
+    except OSError as exc:
+        result = f"{type(exc).__name__}: {exc}"
+    finally:
+        restored = (
+            resource.getrlimit(resource.RLIMIT_FSIZE) == limits
+            and signal.getsignal(signal.SIGXFSZ) is caught
+        )
+        resource.setrlimit(resource.RLIMIT_FSIZE, original)
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        worker.transfer.close()
+        worker.download.close()
+        for name, value in defaults.items():
+            setattr(driver, name, value)
+    outcomes[case] = {
+        "result": result, "calls": calls, "asked": list(asked), "restored": restored
+    }
+print(json.dumps(outcomes))
+"""
+_CAPTURE_LOG_NAME = f"{PROGRAM_07_02}_capture.log"
+_STATS_CSV_NAME = f"{PROGRAM_07_02}_css_stats.csv"
+#: The least file-size limit the driver writes a download under (its ``_DOWNLOAD_WRITE_FLOOR``).
+_DOWNLOAD_FLOOR = 4096
+#: Each transfer case: the call, the bytes the stand-in download writes (and, for an upload, the
+#: bytes uploaded and any bytes the transfer file gains), its arguments and the soft file-size
+#: limit it runs under, where it lowers it.
+_TRANSFER_CASES: Mapping[str, dict[str, Any]] = MappingProxyType(
+    {
+        "fetch_within_size": {
+            "call": "fetch",
+            "written": "12345678",
+            "remote": f"/sas/work/csv/{_STATS_CSV_NAME}",
+            "expected": 8,
+        },
+        "fetch_larger_than_size": {
+            "call": "fetch",
+            "written": "123456789",
+            "remote": f"/sas/work/csv/{_STATS_CSV_NAME}",
+            "expected": 8,
+        },
+        "fetch_unsized_over_kind_limit": {
+            "call": "fetch",
+            "written": "123456789",
+            "remote": f"/sas/work/{_CAPTURE_LOG_NAME}",
+            "expected": None,
+            "limits": {"_TEXT_LIMIT": 8},
+        },
+        "fetch_size_over_kind_limit": {
+            "call": "fetch",
+            "written": "123456789",
+            "remote": f"/sas/work/csv/{_STATS_CSV_NAME}",
+            "expected": 9,
+            "limits": {"_CSV_LIMIT": 8},
+        },
+        "fetch_grows_past_size": {
+            "call": "fetch",
+            "written": "w" * 12000,
+            "remote": f"/sas/work/csv/{_STATS_CSV_NAME}",
+            "expected": 5000,
+        },
+        "fetch_under_lower_process_limit": {
+            "call": "fetch",
+            "written": "w" * 12000,
+            "remote": f"/sas/work/csv/{_STATS_CSV_NAME}",
+            "expected": 5000,
+            "soft": 4500,
+        },
+        "upload_read_back_within_length": {
+            "call": "upload_files",
+            "uploaded": "u" * 5000,
+            "written": "u" * 5000,
+            "remote": "/sas/attempt/repo/data/adam/cdisc/advs.xpt",
+        },
+        "upload_read_back_over_length": {
+            "call": "upload_files",
+            "uploaded": "u" * 5000,
+            "written": "u" * 5000 + "v" * 3000,
+            "remote": "/sas/attempt/repo/data/adam/cdisc/advs.xpt",
+        },
+        "upload_transfer_file_over_length": {
+            "call": "upload_files",
+            "uploaded": "u" * 5000,
+            "transfer_extra": "xyz",
+            "remote": "/sas/attempt/repo/data/adam/cdisc/advs.xpt",
+        },
+        "download_admitted": {
+            "call": "download_files",
+            "written": "12345678",
+            "wanted": [[_CAPTURE_LOG_NAME, f"/sas/work/{_CAPTURE_LOG_NAME}"]],
+            "sizes": [8],
+        },
+        "download_over_kind_limit": {
+            "call": "download_files",
+            "written": "12345678",
+            "wanted": [["css_anadata.sas7bdat", "/sas/work/capture/css_anadata.sas7bdat"]],
+            "sizes": [(256 << 20) + 1],
+        },
+        "download_over_attempt_limit": {
+            "call": "download_files",
+            "written": "12345678",
+            "wanted": [[_CAPTURE_LOG_NAME, f"/sas/work/{_CAPTURE_LOG_NAME}"]],
+            "sizes": [60],
+            "saved": 100,
+            "limits": {"_ATTEMPT_LIMIT": 150},
+        },
+    }
+)
+
+
+@pytest.fixture(scope="module")
+def transfer_budgets(
+    repo_paths: RepoPaths, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Any]:
+    """Every case of ``_TRANSFER_CASES``, run once in one fresh interpreter."""
+    folders = tmp_path_factory.mktemp("transfer-budgets")
+    setups = {}
+    for case, setup in _TRANSFER_CASES.items():
+        (folders / case).mkdir(mode=0o700)
+        setups[case] = {
+            "label": Path(setup.get("remote", "")).name,
+            "limits": {},
+            "saved": 0,
+            "expected": None,
+            "sizes": [],
+            "wanted": [],
+            "written": "",
+            "uploaded": "",
+            "transfer_extra": "",
+            "soft": None,
+            **setup,
+        }
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _TRANSFER_BUDGET_SCRIPT,
+            str(driver),
+            json.dumps(setups),
+            str(folders),
+        ],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        pytest.param(
+            "fetch_within_size",
+            {
+                "result": "12345678",
+                "calls": [["saspy download", _DOWNLOAD_FLOOR, "SIG_IGN", 8, None]],
+                "asked": [9, 1],
+            },
+            id="fetch_within_size",
+        ),
+        pytest.param(
+            "fetch_larger_than_size",
+            {
+                "result": (
+                    f"refused: the download of {_STATS_CSV_NAME} holds 9 bytes, more than its "
+                    "SAS-side size of 8"
+                ),
+                "calls": [["saspy download", _DOWNLOAD_FLOOR, "SIG_IGN", 9, None]],
+                "asked": [],
+            },
+            id="fetch_larger_than_size",
+        ),
+        pytest.param(
+            "fetch_unsized_over_kind_limit",
+            {
+                "result": (
+                    f"refused: the download of {_CAPTURE_LOG_NAME} holds 9 bytes, more than its "
+                    "size limit of 8"
+                ),
+                "calls": [["saspy download", _DOWNLOAD_FLOOR, "SIG_IGN", 9, None]],
+                "asked": [],
+            },
+            id="fetch_unsized_over_kind_limit",
+        ),
+        pytest.param(
+            "fetch_size_over_kind_limit",
+            {
+                "result": (
+                    f"refused: the SAS-side file of {_STATS_CSV_NAME} holds 9 bytes, more than its "
+                    "size limit of 8, so it is not downloaded"
+                ),
+                "calls": [],
+                "asked": [],
+            },
+            id="fetch_size_over_kind_limit",
+        ),
+        pytest.param(
+            "fetch_grows_past_size",
+            {
+                "result": (
+                    f"refused: the download of {_STATS_CSV_NAME} was stopped at its write limit "
+                    "of 5000 bytes"
+                ),
+                "calls": [["saspy download", 5000, "SIG_IGN", 5000, "EFBIG"]],
+                "asked": [],
+            },
+            id="fetch_grows_past_size",
+        ),
+        pytest.param(
+            "fetch_under_lower_process_limit",
+            {
+                "result": (
+                    f"refused: the download of {_STATS_CSV_NAME} was stopped at its write limit "
+                    "of 4500 bytes"
+                ),
+                "calls": [["saspy download", 4500, "SIG_IGN", 4500, "EFBIG"]],
+                "asked": [],
+            },
+            id="fetch_under_lower_process_limit",
+        ),
+        pytest.param(
+            "upload_read_back_within_length",
+            {
+                "result": [["advs.xpt", "HASHING_INIT/PART/TERM", True]],
+                "calls": ["saspy upload", ["saspy download", 5000, "SIG_IGN", 5000, None]],
+                "asked": [5001, 1, 5001, 1],
+            },
+            id="upload_read_back_within_length",
+        ),
+        pytest.param(
+            "upload_read_back_over_length",
+            {
+                "result": (
+                    "refused: the download of verify:advs.xpt was stopped at its write limit of "
+                    "5000 bytes"
+                ),
+                "calls": ["saspy upload", ["saspy download", 5000, "SIG_IGN", 5000, "EFBIG"]],
+                "asked": [5001, 1],
+            },
+            id="upload_read_back_over_length",
+        ),
+        pytest.param(
+            "upload_transfer_file_over_length",
+            {
+                "result": (
+                    "refused: the transfer file of advs.xpt: holds 5003 bytes, more than its limit "
+                    "of 5000"
+                ),
+                "calls": [],
+                "asked": [],
+            },
+            id="upload_transfer_file_over_length",
+        ),
+        pytest.param(
+            "download_admitted",
+            {"result": [], "calls": ["digests", ["fetch", _CAPTURE_LOG_NAME, 8]], "asked": []},
+            id="download_admitted",
+        ),
+        pytest.param(
+            "download_over_kind_limit",
+            {
+                "result": (
+                    "refused: nothing is downloaded, as SAS-side files exceed their size limits: "
+                    "css_anadata.sas7bdat (268435457 bytes, limit 268435456)"
+                ),
+                "calls": [],
+                "asked": [],
+            },
+            id="download_over_kind_limit",
+        ),
+        pytest.param(
+            "download_over_attempt_limit",
+            {
+                "result": (
+                    "refused: the downloads would bring the attempt's files to 160 bytes, more "
+                    "than its limit of 150, so nothing is downloaded"
+                ),
+                "calls": [],
+                "asked": [],
+            },
+            id="download_over_attempt_limit",
+        ),
+    ],
+)
+def test_oda_driver_downloads_only_within_their_size_limits(
+    case: str, expected: dict[str, Any], transfer_budgets: dict[str, Any]
+) -> None:
+    """Downloads are admitted by size before any is made: a SAS-side file over its kind's limit,
+    or files that would take the attempt's recorded files past its limit, refuse every download
+    before a digest is formed or a byte fetched, and each admitted download is bounded by its
+    SAS-side size. ``fetch`` refuses a size over its kind's limit before transferring. While saspy
+    writes the memory file, the process's soft file-size limit is its bound (never below the
+    floor saspy's test write needs, never above the limit already in force) and SIGXFSZ is
+    ignored, so a download that grows past it stops there with EFBIG and is refused naming the
+    file and the limit; the limit and the SIGXFSZ handler stand again afterwards. ``fetch`` then
+    takes the memory file's size before reading it, so a download larger than its bound is
+    refused without a byte being read; at most one byte past the bound is ever asked for. An
+    upload's read-backs are bounded by the length uploaded: its transfer file is refused before
+    a byte is read when it holds more, and its SAS-side copy downloaded back stops at that length
+    (AAP 0.5.2, 0.5.5)."""
+    assert transfer_budgets[case] == {**expected, "restored": True}
+
+
+#: Runs the ODA driver's ``main`` on ``--stage-only`` (the driver's path is argv[1]) once per case
+#: in a fresh interpreter, so the test process never imports the driver. Each case's work root,
+#: below argv[2], holds an accepted final capture ``capture-01`` with its triage/ outputs and its
+#: stage's external/ files. The binding, the acceptance recomputation and the stage build are
+#: stood in: the capture's record is taken as accepted, and reaching the stage build refuses the
+#: run. argv[3] maps each case to the driver limits it lowers. Per case it prints the exit status,
+#: the stdout and stderr lines, the restage outcomes recorded, and every file qualify's reader was
+#: asked for: the name it shows, the limit it was given and the bytes it read.
+_RESTAGE_READS_SCRIPT = r"""
+import contextlib, importlib.util, io, json, os, sys
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+qualify = driver.qualify
+real_read_at, real_read = qualify.read_contained_at, os.read
+reads = []
+
+
+def spy(directory, name, **options):
+    entry = [options.get("shown") or name, options.get("limit"), 0]
+    reads.append(entry)
+
+    def counted(descriptor, size):
+        chunk = real_read(descriptor, size)
+        entry[2] += len(chunk)
+        return chunk
+
+    os.read = counted
+    try:
+        return real_read_at(directory, name, **options)
+    finally:
+        os.read = real_read
+
+
+class Final:
+    role = "final"
+
+    def __init__(self, root, attempt_id):
+        self.attempt_id, self.directory = attempt_id, root.child(attempt_id)
+        self.record = {
+            "status": "accepted", "inputs": {}, "git_sha_tested": "0" * 40,
+            "control_attempt_id": "control-01", "baseline_attempt_id": "baseline-01",
+        }
+        self.redactor = driver._environment_redactor(root.path)
+
+    def close(self):
+        self.directory.close()
+
+
+class Bound:
+    def close(self):
+        pass
+
+
+def build(*_args, **_kwargs):
+    raise driver.InputDataError("the stand-in stage build was reached")
+
+
+recorded = []
+qualify.read_contained_at = spy
+os.environ.update(SODA_USER="restage-user-q9", SODA_PASSWORD="restage-pass-q9")
+driver._prepare_root = lambda work_dir, repo, create: driver._Dir.open(work_dir)
+driver._Attempt = Final
+driver._lock_stage = driver._recover_stage = lambda directory: None
+driver._attempt_subjects = lambda final: None
+driver._bind_control = lambda root, control_id, inputs: Bound()
+driver._bind_baseline = lambda *args: (Bound(), None)
+driver._instrumented_conditions = lambda final, control, baseline: []
+driver._build_stage = build
+driver._record_restage = lambda directory, outcome, redactor: recorded.append(
+    [outcome["status"], list(outcome["reasons"])]
+)
+outcomes = {}
+for case, limits in json.loads(sys.argv[3]).items():
+    defaults = {name: getattr(driver, name) for name in limits}
+    for name, value in limits.items():
+        setattr(driver, name, value)
+    reads.clear()
+    recorded.clear()
+    argv = ["--mode", "instrumented", "--stage-only", "--work-dir",
+            os.path.join(sys.argv[2], case), "--attempt-id", "capture-01"]
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = driver.main(argv)
+    finally:
+        for name, value in defaults.items():
+            setattr(driver, name, value)
+    outcomes[case] = {
+        "exit": code,
+        "stdout": out.getvalue().splitlines(),
+        "stderr": err.getvalue().splitlines(),
+        "restage": list(recorded),
+        "reads": [list(entry) for entry in reads],
+    }
+print(json.dumps(outcomes))
+"""
+#: The sizes of the synthetic capture's triage outputs and of its stage's external/ files.
+_RESTAGE_TRIAGE = MappingProxyType({"recomputation_evidence.json": 3, "triage_findings.csv": 4})
+_RESTAGE_EXTERNAL = MappingProxyType({"raw/logs/session.log": 6, "subject_level.csv": 5})
+#: Each ``--stage-only`` read case: the driver limits it lowers.
+_RESTAGE_LIMITS = MappingProxyType(
+    {
+        "nominal": {},
+        "triage_text_over_limit": {"_TEXT_LIMIT": 2},
+        "triage_csv_over_limit": {"_CSV_LIMIT": 3},
+        "external_over_kind_limit": {"_CSV_LIMIT": 4},
+        "external_over_attempt_limit": {"_ATTEMPT_LIMIT": 10},
+    }
+)
+#: Each ``--stage-only`` privacy case: the objects below its capture it changes once the capture
+#: is laid out, each to a mode or, as ``"foreign"``, to the owner uid 65534, which only the
+#: superuser can give; without the superuser those cases are not run.
+_RESTAGE_CHANGES = MappingProxyType(
+    {
+        "triage_folder_shared": {"triage": 0o755},
+        "triage_file_group_writable": {"triage/recomputation_evidence.json": 0o664},
+        "triage_file_other_writable": {"triage/triage_findings.csv": 0o646},
+        "triage_file_foreign": {"triage/triage_findings.csv": "foreign"},
+        "external_folder_shared": {"stage/external": 0o755},
+        "external_subfolder_shared": {"stage/external/raw/logs": 0o755},
+        "external_subfolder_foreign": {"stage/external/raw": "foreign"},
+        "external_file_shared": {"stage/external/subject_level.csv": 0o644},
+        "external_file_foreign": {"stage/external/raw/logs/session.log": "foreign"},
+    }
+)
+
+
+@pytest.fixture(scope="module")
+def restage_reads(repo_paths: RepoPaths, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """Every case of ``_RESTAGE_LIMITS`` and ``_RESTAGE_CHANGES``, run once in one fresh
+    interpreter, each over its own capture laid out as the driver and qualify make one: folders
+    0700, the triage outputs 0644 and the external/ files 0600, then changed as the case says."""
+    top = tmp_path_factory.mktemp("restage-reads")
+    cases = {
+        **_RESTAGE_LIMITS,
+        **{
+            case: {}
+            for case, changes in _RESTAGE_CHANGES.items()
+            if os.geteuid() == 0 or "foreign" not in changes.values()
+        },
+    }
+    for case in cases:
+        attempt = top / case / "capture-01"
+        _owner_only(top / case, mode=0o700)
+        for folder in ("", "triage", "stage", "stage/external", "stage/external/raw"):
+            _owner_only(attempt / folder, mode=0o700)
+        _owner_only(attempt / "stage/external/raw/logs", mode=0o700)
+        for name, size in _RESTAGE_TRIAGE.items():
+            _owner_only(attempt / "triage" / name, b"t" * size, 0o644)
+        for relative, size in _RESTAGE_EXTERNAL.items():
+            _owner_only(attempt / "stage/external" / relative, b"e" * size)
+        for relative, change in _RESTAGE_CHANGES.get(case, {}).items():
+            if change == "foreign":
+                os.chown(attempt / relative, 65534, -1)
+            else:
+                (attempt / relative).chmod(change)
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _RESTAGE_READS_SCRIPT,
+            str(driver),
+            str(top),
+            json.dumps(cases),
+        ],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+_EVIDENCE_READ = "triage/recomputation_evidence.json of attempt capture-01"
+_FINDINGS_READ = "triage/triage_findings.csv of attempt capture-01"
+_TRIAGE_READS = [[_EVIDENCE_READ, 64 << 20, 3], [_FINDINGS_READ, 64 << 20, 4]]
+
+
+@pytest.mark.parametrize(
+    ("case", "refusal", "reads"),
+    [
+        pytest.param(
+            "nominal",
+            "the stand-in stage build was reached",
+            [*_TRIAGE_READS, ["raw/logs/session.log", 6, 6], ["subject_level.csv", 5, 5]],
+            id="nominal",
+        ),
+        pytest.param(
+            "triage_text_over_limit",
+            f"{_EVIDENCE_READ}: holds 3 bytes, more than its limit of 2",
+            [[_EVIDENCE_READ, 2, 0]],
+            id="triage_text_over_limit",
+        ),
+        pytest.param(
+            "triage_csv_over_limit",
+            f"{_FINDINGS_READ}: holds 4 bytes, more than its limit of 3",
+            [_TRIAGE_READS[0], [_FINDINGS_READ, 3, 0]],
+            id="triage_csv_over_limit",
+        ),
+        pytest.param(
+            "external_over_kind_limit",
+            (
+                "stage/external/ holds files over their size limits, so none is read: "
+                "subject_level.csv (5 bytes, limit 4)"
+            ),
+            [_TRIAGE_READS[0], [_FINDINGS_READ, 4, 4]],
+            id="external_over_kind_limit",
+        ),
+        pytest.param(
+            "external_over_attempt_limit",
+            "stage/external/ holds 11 bytes of files, more than its limit of 10, so none is read",
+            _TRIAGE_READS,
+            id="external_over_attempt_limit",
+        ),
+    ],
+)
+def test_oda_driver_restages_only_triage_and_external_files_within_their_size_limits(
+    case: str, refusal: str, reads: list[list[Any]], restage_reads: dict[str, Any]
+) -> None:
+    """``--stage-only`` reads the capture's triage outputs within their kinds' size limits (a JSON
+    text, a CSV), refusing one past its limit before a byte of it is read. It sizes the stage's
+    external/ files before opening any: a file over its kind's limit, or files past the attempt's
+    limit together, refuse every external/ read, and an admitted file is read no further than its
+    size. Each refusal is the run's one stderr line and its recorded restage outcome, with exit 2
+    (AAP 0.5.5, 0.5.8)."""
+    line = f"InputDataError: {refusal}"
+    assert restage_reads[case] == {
+        "exit": 2,
+        "stdout": [],
+        "stderr": [f"oda_driver: error: {line}"],
+        "restage": [["refused", [line]]],
+        "reads": reads,
+    }
+
+
+_UNSHARED_EXTERNAL = (
+    "stage/external/ is not private to the current user, so none of its files is read: "
+)
+
+
+@pytest.mark.parametrize(
+    ("case", "refusal", "reads"),
+    [
+        pytest.param(
+            "triage_folder_shared",
+            (
+                "attempt capture-01 is not private to the current user: its triage/ folder has "
+                "group or other permission bits (mode 0755)"
+            ),
+            [],
+            id="triage_folder_shared",
+        ),
+        pytest.param(
+            "triage_file_group_writable",
+            f"{_EVIDENCE_READ}: is writable by its group or others (mode 0664)",
+            [[_EVIDENCE_READ, 64 << 20, 0]],
+            id="triage_file_group_writable",
+        ),
+        pytest.param(
+            "triage_file_other_writable",
+            f"{_FINDINGS_READ}: is writable by its group or others (mode 0646)",
+            [_TRIAGE_READS[0], [_FINDINGS_READ, 64 << 20, 0]],
+            id="triage_file_other_writable",
+        ),
+        pytest.param(
+            "triage_file_foreign",
+            f"{_FINDINGS_READ}: is owned by another user",
+            [_TRIAGE_READS[0], [_FINDINGS_READ, 64 << 20, 0]],
+            id="triage_file_foreign",
+        ),
+        pytest.param(
+            "external_folder_shared",
+            f"{_UNSHARED_EXTERNAL}the folder itself has group or other permission bits (mode 0755)",
+            _TRIAGE_READS,
+            id="external_folder_shared",
+        ),
+        pytest.param(
+            "external_subfolder_shared",
+            f"{_UNSHARED_EXTERNAL}raw/logs/ has group or other permission bits (mode 0755)",
+            _TRIAGE_READS,
+            id="external_subfolder_shared",
+        ),
+        pytest.param(
+            "external_subfolder_foreign",
+            f"{_UNSHARED_EXTERNAL}raw/ is owned by another user",
+            _TRIAGE_READS,
+            id="external_subfolder_foreign",
+        ),
+        pytest.param(
+            "external_file_shared",
+            f"{_UNSHARED_EXTERNAL}subject_level.csv has group or other permission bits (mode 0644)",
+            _TRIAGE_READS,
+            id="external_file_shared",
+        ),
+        pytest.param(
+            "external_file_foreign",
+            f"{_UNSHARED_EXTERNAL}raw/logs/session.log is owned by another user",
+            _TRIAGE_READS,
+            id="external_file_foreign",
+        ),
+    ],
+)
+def test_oda_driver_restages_only_triage_and_external_files_private_to_the_user(
+    case: str, refusal: str, reads: list[list[Any]], restage_reads: dict[str, Any]
+) -> None:
+    """``--stage-only`` trusts the capture's triage outputs and its stage's external/ files only on
+    the objects it reads, never on the names binding checked. triage/ must be private on its held
+    descriptor, and each output, judged on its open descriptor before a byte is read, the current
+    user's with no group or other write bit; outputs of mode 0644, as qualify creates them, are read
+    (``nominal`` above). Every external/ folder, on its held descriptor, and every file must be the
+    current user's with no group or other permission bit: one that is not refuses every external/
+    read, naming its path and the problem. Each refusal is the run's one stderr line and its
+    recorded restage outcome, with exit 2 (AAP 0.5.5, 0.5.8)."""
+    if case not in restage_reads:
+        pytest.skip("only the superuser can give a file of the synthetic capture another owner")
+    line = f"InputDataError: {refusal}"
+    assert restage_reads[case] == {
+        "exit": 2,
+        "stdout": [],
+        "stderr": [f"oda_driver: error: {line}"],
+        "restage": [["refused", [line]]],
+        "reads": reads,
+    }
+
+
+
+@pytest.mark.parametrize(
+    ("mode", "uid_offset", "grow", "options", "refusal", "asked"),
+    [
+        pytest.param(0o644, 0, 0, {}, None, None, id="default_reads_a_shared_file"),
+        pytest.param(0o600, 0, 0, {"private": True}, None, None, id="private_owner_only"),
+        pytest.param(
+            0o640,
+            0,
+            0,
+            {"private": True},
+            "shown name: has group or other permission bits (mode 0640)",
+            [],
+            id="private_group_readable",
+        ),
+        pytest.param(
+            0o602,
+            0,
+            0,
+            {"private": True},
+            "shown name: has group or other permission bits (mode 0602)",
+            [],
+            id="private_other_writable",
+        ),
+        pytest.param(
+            0o600,
+            1,
+            0,
+            {"private": True},
+            "shown name: is owned by another user",
+            [],
+            id="private_owner",
+        ),
+        pytest.param(0o644, 0, 0, {"owned": True}, None, None, id="owned_shared_readable"),
+        pytest.param(
+            0o664,
+            0,
+            0,
+            {"owned": True},
+            "shown name: is writable by its group or others (mode 0664)",
+            [],
+            id="owned_group_writable",
+        ),
+        pytest.param(
+            0o646,
+            0,
+            0,
+            {"owned": True},
+            "shown name: is writable by its group or others (mode 0646)",
+            [],
+            id="owned_other_writable",
+        ),
+        pytest.param(
+            0o644,
+            1,
+            0,
+            {"owned": True},
+            "shown name: is owned by another user",
+            [],
+            id="owned_owner",
+        ),
+        pytest.param(0o600, 0, 0, {"limit": 16}, None, [17, 1], id="limit_exact"),
+        pytest.param(
+            0o600,
+            0,
+            0,
+            {"limit": 15},
+            "shown name: holds 16 bytes, more than its limit of 15",
+            [],
+            id="limit_below_size",
+        ),
+        pytest.param(
+            0o600,
+            0,
+            4,
+            {"limit": 16},
+            "shown name: grew past its limit of 16 bytes while it was read",
+            [17],
+            id="limit_grown_while_read",
+        ),
+        pytest.param(
+            0o600,
+            0,
+            0,
+            {"limit": -1},
+            "a read limit must be at least 0 bytes",
+            [],
+            id="limit_negative",
+        ),
+    ],
+)
+def test_read_contained_at_options_refuse_before_reading(
+    mode: int,
+    uid_offset: int,
+    grow: int,
+    options: dict[str, Any],
+    refusal: str | None,
+    asked: list[int] | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``read_contained_at``'s keyword options are judged on the open descriptor before any byte
+    is read: with ``private``, a file owned by another user or with a group or other permission
+    bit is refused; with ``owned``, a file owned by another user or with a group or other write
+    bit, while a file others may only read is read; and with ``limit`` a file of more than
+    ``limit`` bytes, naming ``shown``; at
+    most ``limit + 1`` bytes are ever asked for, so a file that grows while it is read is refused
+    without its excess being held. A negative limit is the caller's error (``ValueError``), and
+    without options a contained file reads as before."""
+    data = b"contained bytes\n"
+    path = tmp_path / "file"
+    path.write_bytes(data)
+    path.chmod(mode)
+    real_getuid = os.getuid
+    monkeypatch.setattr(qualify.os, "getuid", lambda: real_getuid() + uid_offset)
+    reads: list[int] = []
+    real_read = os.read
+
+    def counted(descriptor: int, size: int) -> bytes:
+        if grow and not reads:
+            with path.open("ab") as handle:
+                handle.write(b"+" * grow)
+        reads.append(size)
+        return real_read(descriptor, size)
+
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(qualify.os, "read", counted)
+            if refusal is None:
+                assert qualify.read_contained_at(directory, "file", **options) == data
+            else:
+                error = ValueError if options.get("limit", 0) < 0 else qualify.InputDataError
+                with pytest.raises(error) as raised:
+                    qualify.read_contained_at(directory, "file", shown="shown name", **options)
+                assert str(raised.value) == refusal
+        if asked is not None:
+            assert reads == asked
+    finally:
+        os.close(directory)
 
 
 # --- Committed references (AAP 0.7.2) ------------------------------------------------------------

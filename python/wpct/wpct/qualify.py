@@ -136,6 +136,7 @@ __all__ = [
     "EvidenceBinding",
     "GitRun",
     "HexTable",
+    "HistoricalReferences",
     "NativeColumn",
     "NativeTable",
     "ProtectedValues",
@@ -162,6 +163,7 @@ __all__ = [
     "check_csv_bytes",
     "check_staged_diff",
     "check_table_csv",
+    "classified_warnings",
     "classify",
     "classify_warnings",
     "completion_record",
@@ -226,6 +228,7 @@ __all__ = [
     "tolerance_result",
     "ulp_distance",
     "unified_diff",
+    "utc_instant",
     "validate_manifest",
     "validate_references",
     "validate_run_record",
@@ -410,25 +413,61 @@ class Cardinality:
         return sum(self.per_stratum[name].values())
 
 
+@dataclass(frozen=True)
+class HistoricalReferences:
+    """The bytes of the shipped 2016 WPCT-F.07.02 log and listing, as a caller verified them.
+
+    The ODA driver holds its copies of ``whitepapers/WPCT/outputs_sas/WPCT-F.07.02.log`` and
+    ``.lst`` to their blobs at the capture revision (AAP 0.4.3, 0.6.6). Given as ``history`` to
+    :func:`pinned_cardinality`, :func:`control_accepted`, :func:`compute_bridge` and
+    :func:`admit_references`, these bytes are the only 2016 log and listing parsed: no file is
+    opened for them and no path-keyed cache answers for them, so what is parsed is exactly what
+    was hashed.
+    """
+
+    log: bytes = field(repr=False)
+    listing: bytes = field(repr=False)
+
+
 _CARDINALITY_CACHE: dict[Path, Cardinality] = {}
 
 
-def pinned_cardinality(paths: RepoPaths | None = None) -> Cardinality:
+def pinned_cardinality(
+    paths: RepoPaths | None = None, *, history: HistoricalReferences | None = None
+) -> Cardinality:
     """Parse the shipped WPCT-F.07.02 log at its pinned lines and return the row counts.
 
     The counts come from ``sas_reference.parse_log_checkpoints`` of
     ``whitepapers/WPCT/outputs_sas/WPCT-F.07.02.log``: CSS_ANADATA#1 (3,548), CSS_NEXTTIMEPT#1 and
-    #2 (1,774 each), CSS_STATS#2 and #4 (30 each) and CSS_PVALUES#1 and #3 (5 each).
+    #2 (1,774 each), CSS_STATS#2 and #4 (30 each) and CSS_PVALUES#1 and #3 (5 each). The log is
+    ``paths.log_file`` (the checkout by default), or, when ``history`` is given, exactly
+    ``history.log``, parsed from a sealed memory file (:func:`sealed_memory_file`); ``paths`` is
+    then not read.
 
     Raises:
         InputDataError: The log cannot be read, or a pinned line does not name its dataset.
+        OSError: ``history`` is given and its memory file cannot be made, the platform having
+            none included.
     """
+    if history is not None:
+        with sealed_memory_file(history.log, "wpct-shipped.log") as log_file:
+            return _pinned_counts(sas_reference.parse_log_checkpoints(log_file, _LOG_MAP))
     paths = RepoPaths.checkout() if paths is None else paths
     log_path = paths.log_file(PROGRAM)
     cached = _CARDINALITY_CACHE.get(log_path)
     if cached is not None:
         return cached
-    checkpoints = sas_reference.parse_log_checkpoints(log_path, _LOG_MAP)
+    cardinality = _pinned_counts(sas_reference.parse_log_checkpoints(log_path, _LOG_MAP))
+    _CARDINALITY_CACHE[log_path] = cardinality
+    return cardinality
+
+
+def _pinned_counts(checkpoints: Sequence[sas_reference.SasCheckpoint]) -> Cardinality:
+    """The row counts of the pinned checkpoints ``parse_log_checkpoints`` read from the 2016 log.
+
+    Raises:
+        InputDataError: A pinned line does not name its dataset.
+    """
     counts: dict[tuple[str, int], sas_reference.SasCheckpoint] = {
         (point.spec.SAS_DATASET, point.spec.OCCURRENCE): point for point in checkpoints
     }
@@ -447,14 +486,12 @@ def pinned_cardinality(paths: RepoPaths | None = None) -> Cardinality:
                 continue
             label = _stratum_label(point.spec.PARAMCD, float(point.spec.ATPTN))
             per_stratum.setdefault(name, {})[label] = point.NOBS
-    cardinality = Cardinality(
+    return Cardinality(
         css_anadata=css_anadata,
         per_stratum=MappingProxyType(
             {name: MappingProxyType(rows) for name, rows in per_stratum.items()}
         ),
     )
-    _CARDINALITY_CACHE[log_path] = cardinality
-    return cardinality
 
 
 # --- Result records -------------------------------------------------------------------------------
@@ -1620,7 +1657,15 @@ def read_contained(root: str | os.PathLike[str], relative: str | os.PathLike[str
         os.close(directory)
 
 
-def read_contained_at(directory: int, name: str, *, shown: str | None = None) -> bytes:
+def read_contained_at(
+    directory: int,
+    name: str,
+    *,
+    shown: str | None = None,
+    private: bool = False,
+    owned: bool = False,
+    limit: int | None = None,
+) -> bytes:
     """Read the regular file ``name`` of the open directory ``directory`` without following a link.
 
     The file half of :func:`read_contained`, shared with callers that hold the directory open
@@ -1629,12 +1674,26 @@ def read_contained_at(directory: int, name: str, *, shown: str | None = None) ->
     hard link. ``directory`` stays open and belongs to the caller. Messages name ``shown`` when it
     is given, else ``name``.
 
+    With ``private``, the open file must also be owned by the current user and carry no group or
+    other permission bit, so no other user can have written or read it. With ``owned``, it must be
+    owned by the current user and carry no group or other write bit, so no other user can have
+    written it; group and other read stay allowed, as for the 0644 files :func:`create_exclusive`
+    makes. Both are checked on the open descriptor before any byte is read. With ``limit`` (a byte
+    count, at least 0), a file whose open descriptor shows more than ``limit`` bytes is refused
+    before any byte is read, and at most ``limit + 1`` bytes are ever read, so a file that grows
+    while it is read is refused too; the bytes held never exceed ``limit``.
+
     Raises:
         FileNotFoundError: The file does not exist.
-        InputDataError: ``name`` is not one plain path component, or the file is a link, a
-            special file or a file with more than one hard link.
+        InputDataError: ``name`` is not one plain path component; the file is a link, a special
+            file or a file with more than one hard link; with ``private`` or ``owned``, it is owned
+            by another user; with ``private``, it has a group or other permission bit; with
+            ``owned``, a group or other write bit; or it holds more than ``limit`` bytes.
+        ValueError: ``limit`` is negative.
         OSError: Any other failure to open or read.
     """
+    if limit is not None and limit < 0:
+        raise ValueError("a read limit must be at least 0 bytes")
     if len(_relative_parts(name)) != 1:
         raise InputDataError("a contained file name must be one path component")
     shown = name if shown is None else shown
@@ -1652,13 +1711,37 @@ def read_contained_at(directory: int, name: str, *, shown: str | None = None) ->
             raise InputDataError(f"{shown}: is not a regular file")
         if info.st_nlink != 1:
             raise InputDataError(f"{shown}: is a file with {info.st_nlink} hard links")
+        if (private or owned) and info.st_uid != os.getuid():
+            raise InputDataError(f"{shown}: is owned by another user")
+        if private and stat.S_IMODE(info.st_mode) & 0o077:
+            raise InputDataError(
+                f"{shown}: has group or other permission bits "
+                f"(mode {stat.S_IMODE(info.st_mode):04o})"
+            )
+        if owned and info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise InputDataError(
+                f"{shown}: is writable by its group or others "
+                f"(mode {stat.S_IMODE(info.st_mode):04o})"
+            )
+        if limit is not None and info.st_size > limit:
+            raise InputDataError(
+                f"{shown}: holds {info.st_size} bytes, more than its limit of {limit}"
+            )
         os.set_blocking(descriptor, True)
         chunks = []
+        held = 0
         while True:
-            chunk = os.read(descriptor, _READ_CHUNK)
+            # One byte past the limit is the most ever asked for: it tells growth from the end.
+            wanted = _READ_CHUNK if limit is None else min(_READ_CHUNK, limit + 1 - held)
+            chunk = os.read(descriptor, wanted)
             if not chunk:
                 break
             chunks.append(chunk)
+            held += len(chunk)
+            if limit is not None and held > limit:
+                raise InputDataError(
+                    f"{shown}: grew past its limit of {limit} bytes while it was read"
+                )
         return b"".join(chunks)
     finally:
         os.close(descriptor)
@@ -3989,7 +4072,7 @@ def _load_json(data: bytes) -> Any:
     )
 
 
-def _utc_instant(value: object) -> tuple[datetime.datetime, str] | None:
+def utc_instant(value: object) -> tuple[datetime.datetime, str] | None:
     """The instant an ISO 8601 UTC timestamp ``YYYY-MM-DDTHH:MM:SS[.fraction]Z`` names.
 
     The result orders as the instants do: the whole second, then the fraction's digits without
@@ -4198,7 +4281,7 @@ def validate_manifest(manifest: object, *, paths: RepoPaths | None = None) -> tu
     if "git_sha_tested" in run:
         schema.text(run["git_sha_tested"], "run.git_sha_tested", _OBJECT_ID)
     instants = {
-        key: _utc_instant(run[key]) for key in ("started_utc", "finished_utc") if key in run
+        key: utc_instant(run[key]) for key in ("started_utc", "finished_utc") if key in run
     }
     for key, instant in instants.items():
         if instant is None:
@@ -4216,7 +4299,7 @@ def validate_manifest(manifest: object, *, paths: RepoPaths | None = None) -> tu
         if started is not None:
             if run_id != f"{prefix}{run['started_utc']}":
                 schema.problems.append("run.run_id is not the program and run.started_utc")
-        elif not run_id.startswith(prefix) or _utc_instant(run_id[len(prefix) :]) is None:
+        elif not run_id.startswith(prefix) or utc_instant(run_id[len(prefix) :]) is None:
             schema.problems.append("run.run_id is not the program and a UTC instant")
     sas = schema.members(top["sas"], "sas", _SAS_KEYS) if "sas" in top else {}
     for key in ("sysvlong", "sas_stat_release", "encoding", "host"):
@@ -5074,6 +5157,7 @@ class _Admitter:
         evidence_path: str | os.PathLike[str] | None,
         run_record: RunRecord | None,
         paths: RepoPaths,
+        history: HistoricalReferences | None = None,
     ) -> None:
         if scope not in ("committed", "full"):
             raise ValueError(f"scope must be 'committed' or 'full', got {scope!r}")
@@ -5083,6 +5167,8 @@ class _Admitter:
         self.evidence_path = None if evidence_path is None else Path(evidence_path)
         self.run_record = run_record
         self.paths = paths
+        # The verified bytes of the shipped log and listing, or None to read those of ``paths``.
+        self.history = history
         self.reasons: list[Reason] = []
         self.manifest: dict[str, Any] = {}
         self.manifest_sha: str | None = None
@@ -5308,7 +5394,7 @@ class _Admitter:
         if not self._manifest():
             return
         try:
-            self.cardinality = pinned_cardinality(self.paths)
+            self.cardinality = pinned_cardinality(self.paths, history=self.history)
         except InputDataError as exc:
             self.add("5", f"the pinned cardinality cannot be read from the shipped log: {exc}")
             return
@@ -6541,7 +6627,11 @@ class _Admitter:
             and control_listing is not None
         ):
             for problem in control_accepted(
-                control_session, control_program, control_listing, paths=self.paths
+                control_session,
+                control_program,
+                control_listing,
+                paths=self.paths,
+                history=self.history,
             ):
                 self.add("4", f"control: {problem}")
         if program is not None and control_program is not None:
@@ -6729,7 +6819,9 @@ class _Admitter:
         listing = self.texts.get(("final", "program_listing"))
         if program is None or listing is None:
             return
-        self.bridge, problems = compute_bridge(program, listing, paths=self.paths)
+        self.bridge, problems = compute_bridge(
+            program, listing, paths=self.paths, history=self.history
+        )
         for problem in problems:
             self.add("5", f"historical bridge: {problem}")
         if self.bridge is not None and self.bridge.as_manifest() != self.manifest["bridge"]:
@@ -8016,6 +8108,7 @@ def control_accepted(
     listing: str,
     *,
     paths: RepoPaths | None = None,
+    history: HistoricalReferences | None = None,
 ) -> tuple[str, ...]:
     """Check one control run (AAP 0.5.6 Control acceptance).
 
@@ -8023,7 +8116,8 @@ def control_accepted(
     ``Control halted`` record stands anywhere; neither log has a line beginning ``ERROR``; the
     listing holds both ParameterEstimates tables, each structurally valid with its expected
     parameter rows (:func:`_listing_tables`, the bridge's own rule); the bridge scanner finds all
-    15 checkpoints in the program log.
+    15 checkpoints in the program log. The scanner's ordinals come from the 2016 log of ``paths``
+    (the checkout by default), or exactly from ``history.log`` when ``history`` is given.
 
     The listing is parsed from a sealed memory file, so its verified bytes never stand in a named
     file; where the platform has none, the check is refused (:func:`sealed_memory_file`).
@@ -8047,7 +8141,7 @@ def control_accepted(
     if region is not None:
         scanned = scan_log_checkpoints(lines, region)
         try:
-            ordinals = _checkpoint_ordinals(paths)
+            ordinals = _checkpoint_ordinals(paths, history)
         except (InputDataError, OSError, ValueError) as exc:
             return (*problems, f"the bridge scanner's self-check failed: {exc}")
         found = sum(
@@ -8148,11 +8242,38 @@ def _warning_lines(
     capture_attempt: str,
     control_attempt: str,
 ) -> tuple[tuple[str, str, str], ...]:
-    """Each WARNING line of a capture as ``(class, log, text)``, in the order
-    :func:`classify_warnings` lists them: the class of :data:`_WARNING_CLASSES`, the log it stands
-    in (``session``, ``program`` or ``hex16``) and its text with attempt folders masked."""
+    """Each WARNING line of a capture as ``(class, log, text)``: :func:`classified_warnings`
+    without the line numbers."""
+    return tuple(
+        (kind, log, text)
+        for kind, log, _number, text in classified_warnings(
+            session_log=session_log,
+            program_log=program_log,
+            hex16_log=hex16_log,
+            control_program_log=control_program_log,
+            capture_attempt=capture_attempt,
+            control_attempt=control_attempt,
+        )
+    )
+
+
+def classified_warnings(
+    *,
+    session_log: str,
+    program_log: str,
+    hex16_log: str = "",
+    control_program_log: str | None = None,
+    capture_attempt: str = "",
+    control_attempt: str = "",
+) -> tuple[tuple[str, str, int, str], ...]:
+    """Each WARNING line of a capture as ``(class, log, line, text)``, in the order
+    :func:`classify_warnings` lists them (AAP 0.5.6): its class there (``expected``,
+    ``unexpected`` or ``rejecting``, :data:`_WARNING_CLASSES`), the log it stands in
+    (``session``, ``program`` or ``hex16``), its 1-based line number in that log and its text with
+    attempt folders masked. The line number lets a caller that must not quote a warning, such as
+    the ODA driver for one that holds a subject value, name it by its log and line."""
     attempts = _run_attempts(capture_attempt, control_attempt)
-    lines: list[tuple[str, str, str]] = []
+    lines: list[tuple[str, str, int, str]] = []
     program_lines = text_lines(program_log)
     region = program_region(program_lines)
     matched_positions: set[int] = set()
@@ -8176,13 +8297,13 @@ def _warning_lines(
                 continue
             masked = _mask_attempts(line, attempts)
             if _ROW_COUNT_WARNING.match(line):
-                lines.append(("rejecting", name, masked))
+                lines.append(("rejecting", name, number + 1, masked))
             elif _READBACK_WARNING.match(line) or (
                 name == "program" and number in matched_positions
             ):
-                lines.append(("expected", name, masked))
+                lines.append(("expected", name, number + 1, masked))
             else:
-                lines.append(("unexpected", name, masked))
+                lines.append(("unexpected", name, number + 1, masked))
     return tuple(lines)
 
 
@@ -8574,18 +8695,26 @@ def _reference_lines(paths: RepoPaths, path: Path) -> list[str]:
 
 
 def _checkpoint_ordinals(
-    paths: RepoPaths | None,
+    paths: RepoPaths | None, history: HistoricalReferences | None = None
 ) -> tuple[tuple[sas_reference.LogCheckpointSpec, int], ...]:
     """Each pinned checkpoint with its 0-based ordinal, from scanning the 2016 log (self-check).
+
+    The log is ``paths.log_file`` (the checkout by default), or exactly ``history.log`` when
+    ``history`` is given, which no cache answers for.
 
     Raises:
         ValueError: The scanner does not reproduce a pinned line of ``LOG_CHECKPOINT_MAP``.
     """
-    paths = RepoPaths.checkout() if paths is None else paths
-    log_path = paths.log_file(PROGRAM)
-    if log_path in _ORDINALS_CACHE:
-        return _ORDINALS_CACHE[log_path]
-    scanned = scan_log_checkpoints(_reference_lines(paths, log_path))
+    log_path: Path | None = None
+    if history is not None:
+        lines = text_lines(history.log.decode("latin-1"))
+    else:
+        paths = RepoPaths.checkout() if paths is None else paths
+        log_path = paths.log_file(PROGRAM)
+        if log_path in _ORDINALS_CACHE:
+            return _ORDINALS_CACHE[log_path]
+        lines = _reference_lines(paths, log_path)
+    scanned = scan_log_checkpoints(lines)
     ordinals = []
     for spec in _LOG_MAP:
         numbers = scanned.get((spec.kind, spec.SAS_DATASET), ())
@@ -8593,7 +8722,8 @@ def _checkpoint_ordinals(
             raise ValueError(f"the scanner does not reproduce the pinned log line {spec.line}")
         ordinals.append((spec, numbers.index(spec.line)))
     result = tuple(ordinals)
-    _ORDINALS_CACHE[log_path] = result
+    if log_path is not None:
+        _ORDINALS_CACHE[log_path] = result
     return result
 
 
@@ -8607,11 +8737,38 @@ _BRIDGE_LOG_MAP = tuple(
 )
 
 
+@contextlib.contextmanager
+def _shipped_files(
+    paths: RepoPaths | None, history: HistoricalReferences | None
+) -> Iterator[tuple[str | Path, str | Path, list[str]]]:
+    """The 2016 log and listing the bridge parses, and the listing's lines.
+
+    Without ``history`` they are ``paths``' files (the checkout by default), the listing's lines
+    read through :func:`read_contained`. With it they are sealed memory files holding exactly its
+    bytes (:func:`sealed_memory_file`), closed when the context ends, and no file is opened.
+
+    Raises:
+        FileNotFoundError, InputDataError, OSError: The listing of ``paths`` cannot be read, or a
+            memory file cannot be made.
+    """
+    if history is None:
+        paths = RepoPaths.checkout() if paths is None else paths
+        listing_path = paths.listing_file(PROGRAM)
+        yield paths.log_file(PROGRAM), listing_path, _reference_lines(paths, listing_path)
+        return
+    with (
+        sealed_memory_file(history.log, "wpct-shipped.log") as log_file,
+        sealed_memory_file(history.listing, "wpct-shipped.lst") as listing_file,
+    ):
+        yield log_file, listing_file, text_lines(history.listing.decode("latin-1"))
+
+
 def compute_bridge(
     program_log: str,
     listing: str,
     *,
     paths: RepoPaths | None = None,
+    history: HistoricalReferences | None = None,
 ) -> tuple[BridgeResult | None, tuple[str, ...]]:
     """The bridge of a capture's program log and listing to the 2016 references (AAP 0.6.6).
 
@@ -8629,23 +8786,24 @@ def compute_bridge(
     evidence, so it gives no bridge, never a match or a count of mismatched cells. A printed token
     that differs in a valid table is a mismatch cell ``lst:<stratum>/<parameter>/<slot>``.
 
-    The parsers read the two texts' Latin-1 bytes from sealed memory files
-    (:func:`sealed_memory_file`), so nothing is written to any directory; where the platform has
-    none, the bridge is refused.
+    The 2016 log and listing are ``paths``' files (the checkout by default), or, when ``history``
+    is given, exactly its bytes; ``paths`` is then not read (:func:`_shipped_files`). The parsers
+    read the two texts' Latin-1 bytes from sealed memory files (:func:`sealed_memory_file`), so
+    nothing is written to any directory; where the platform has none, the bridge is refused.
 
     Raises:
         OSError: A memory file cannot be made, the platform having none included.
         InputDataError: A memory file cannot be read back.
     """
-    paths = RepoPaths.checkout() if paths is None else paths
     table_map = sas_reference.GLM_TABLE_MAP[PROGRAM]
     try:
-        ordinals = _checkpoint_ordinals(paths)
-        reference_tables = scan_glm_tables(_reference_lines(paths, paths.listing_file(PROGRAM)))
-        if reference_tables != tuple(spec.lines for spec in table_map):
-            raise ValueError("the scanner does not reproduce the pinned listing tables")
-        old_points = sas_reference.parse_log_checkpoints(paths.log_file(PROGRAM), _BRIDGE_LOG_MAP)
-        old_tables = sas_reference.parse_glm_listing(paths.listing_file(PROGRAM), table_map)
+        ordinals = _checkpoint_ordinals(paths, history)
+        with _shipped_files(paths, history) as (log_file, listing_file, listing_lines):
+            reference_tables = scan_glm_tables(listing_lines)
+            if reference_tables != tuple(spec.lines for spec in table_map):
+                raise ValueError("the scanner does not reproduce the pinned listing tables")
+            old_points = sas_reference.parse_log_checkpoints(log_file, _BRIDGE_LOG_MAP)
+            old_tables = sas_reference.parse_glm_listing(listing_file, table_map)
         if any(table.problems for table in old_tables):
             raise ValueError("the pinned listing tables do not parse against their entries")
     except (InputDataError, OSError, ValueError) as exc:
@@ -8990,6 +9148,7 @@ def admit_references(
     evidence: str | os.PathLike[str] | None = None,
     run_record: RunRecord | None = None,
     paths: RepoPaths | None = None,
+    history: HistoricalReferences | None = None,
 ) -> Admission:
     """Admit a references folder and, in full scope, its external store (AAP 0.5.8, 0.6.4).
 
@@ -9003,6 +9162,10 @@ def admit_references(
     texts are parsed from sealed memory files (:func:`sealed_memory_file`), so admission writes
     nothing to any directory; where the platform has none, admission is refused.
 
+    The pinned row counts, the control's scanner ordinals and the bridge read the shipped 2016 log
+    and listing of ``paths`` (the checkout by default), or, when ``history`` is given, exactly its
+    bytes, and neither file is then opened; ``paths`` still locates every other repository file.
+
     Raises:
         OSError: A memory file cannot be made, the platform having none included.
         RuntimeError: A native reader failed otherwise than by refusing the bytes, a tool failure
@@ -9015,6 +9178,7 @@ def admit_references(
         evidence_path=evidence,
         run_record=run_record,
         paths=RepoPaths.checkout() if paths is None else paths,
+        history=history,
     ).run()
 
 

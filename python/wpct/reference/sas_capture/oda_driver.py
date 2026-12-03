@@ -14,31 +14,51 @@ Run from ``python/wpct/``::
         --work-dir "$WPCT_ODA_WORK" --attempt-id capture-01
 
 This script is the only code that talks to SAS. No ``wpct`` module imports it, and saspy is imported
-only by the worker process (:func:`_worker_main`), so ``--help``, ``--stage-only`` and every
-precondition run without saspy. Every check of a capture is a function of :mod:`wpct.qualify`, the
-shared component, reached only through the names its ``__all__`` declares and, for native files,
-its seam ``_read_native``, so no check is restated here; this script owns the session and its
-supervision, the transfers and their hashing, the control copy, the settings copy, the HEX16 job,
-redaction with the secret and subject scans, and staging. Promotion into the checkout is an
+only by the worker process (:func:`_worker_main`), so ``--help``, ``--stage-only`` and the parent's
+preconditions run without saspy; before it connects, the worker's preflight reads saspy's
+configuration through ``saspy.sasbase.SASconfig``, which opens no session. The admission and
+acceptance checks are functions of :mod:`wpct.qualify`, the shared component, reached only through
+the names its ``__all__`` declares and, for native files, its seam ``_read_native``, so none is
+restated here. This script owns its operational checks (the environment, ``~/.authinfo``, the pins,
+the work root and the attempt, the saspy configuration and the probe's conditions), the session and
+its supervision, the transfers and their hashing, the control copy, the settings copy, the HEX16
+job, redaction with the secret and subject scans, and staging. Promotion into the checkout is an
 operator step and never done here.
 
 Exit status
 -----------
 ``probe``: 0 when the probe job ends with ``Probe finished with SYSCC=0``, has no ERROR line and its
 GLM step read 2 observations; 1 when SAS ran and one of those fails; 2 for a refused precondition, a
-connection, authentication or transfer failure, a lost session, a timeout, an interruption (SIGINT,
-SIGTERM or SIGHUP while the worker runs) or a process of the worker still left when its teardown
-deadline passed.
+connection, authentication or transfer failure, a lost session, a timeout, an interruption (SIGINT
+once the script has started loading its modules; SIGTERM or SIGHUP while the worker runs) or a
+process of the worker still left when its teardown deadline passed.
 ``control``: 0 when the control run is accepted, 1 when SAS ran and it is not, 2 as for ``probe``.
 ``instrumented``: 0 only when every capture-acceptance condition holds (and, for the final capture,
 the stage is admitted); 1 when SAS ran and the capture is rejected; 2 as for ``control`` and for an
 unusable control or baseline binding. ``--stage-only``: 0 when the stage is rebuilt, 2 otherwise.
 
 Every local write goes below ``--work-dir``, outside the checkout, through directory descriptors that
-follow no link; files are created exclusively. Every text written is scanned for the
-``SODA_PASSWORD`` value, and every redacted text and record for the ``SODA_USER`` value as well; a
-hit withholds the file and exits 2. Messages are redacted before they reach stderr. POSIX only, and
-the worker's supervision needs Linux (``/proc`` and a child subreaper).
+follow no link; files are created exclusively. Each file is screened before it is created, every
+value sought in each byte form a file can give it (:func:`wpct.qualify.protected_value_forms`):
+
+- the raw files of an attempt, for the ``SODA_PASSWORD`` value only, since each must keep its
+  bytes unredacted: the verified repository copies in ``source/``, equal to their blobs; the
+  control or settings copy in ``upload/`` and the transfer files saspy sends from ``transfer/``,
+  equal to the bytes uploaded, which name the SAS-side attempt folder; and in ``download/`` the
+  SAS-side files and session logs as SAS wrote them, the diffs the parent derives and a failed
+  transfer's redacted LOG;
+- the attempt records (capture_result.json, worker_result.json) and the redacted worker.log, for
+  the ``SODA_PASSWORD`` and ``SODA_USER`` values and, once the session has reported it, the
+  session home and its account; each record also for the STUDYID and USUBJID values of the
+  verified advs.xpt;
+- the stage: every file and raw copy for the ``SODA_PASSWORD`` value, and each committed file, the
+  evidence index and the manifest for those identities and for the subject values of css_anadata.
+
+A secret or identity hit, or a subject hit in a record, withholds the file and exits 2; a subject
+hit withholds a staged file and rejects the staging (exit 1, or 2 for ``--stage-only``). The
+parent token and the stage swap journal hold only values the driver generates and are not
+scanned. Messages are redacted before they reach stderr. POSIX only, and the worker's
+supervision needs Linux (``/proc`` and a child subreaper).
 """
 
 from __future__ import annotations
@@ -47,7 +67,9 @@ import argparse
 import csv
 import ctypes
 import datetime as _datetime
+import errno
 import fcntl
+import functools
 import hashlib
 import importlib.metadata
 import io
@@ -55,6 +77,7 @@ import json
 import os
 import platform
 import re
+import resource
 import secrets
 import select
 import shlex
@@ -65,6 +88,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -73,14 +97,36 @@ from typing import TYPE_CHECKING, Any, NoReturn
 if TYPE_CHECKING:
     from typing_extensions import Self
 
+# The driver never writes the checkout, so no module imported from it (wpct, before any gate) gets
+# bytecode cached there; the worker, which runs this file as ``python -B``, writes none either.
+sys.dont_write_bytecode = True
 # Run as a script from python/wpct/: the package is importable once python/wpct leads sys.path.
 _PROJECT_DIR = Path(__file__).resolve().parents[2]
 if not sys.path or sys.path[0] != str(_PROJECT_DIR):
     sys.path.insert(0, str(_PROJECT_DIR))
 
+
+def _interrupted_while_loading(signum: int, frame: object) -> NoReturn:
+    """A SIGINT while the script's modules load, before :func:`main` can take it: one fixed line
+    on stderr, which holds no value, and exit 2, as main reports an interruption.
+
+    Nothing is open or written yet, so the process ends at once (``os._exit``): an exception
+    raised here could meet a module's import code that catches it and loads on.
+    """
+    print("oda_driver: error: the run was interrupted by SIGINT", file=sys.stderr, flush=True)
+    os._exit(2)
+
+
+# Loading wpct and its numerical libraries takes the script's first second or more; a SIGINT then
+# ends it like a later one, never with a traceback. A SIGINT the driver was started to ignore
+# stays ignored, and the script's entry hands SIGINT back to Python before it calls main.
+if __name__ == "__main__" and signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+    signal.signal(signal.SIGINT, _interrupted_while_loading)
+
 from wpct import qualify
 from wpct.errors import InputDataError, OutputPathError, message_path
 from wpct.paths import RepoPaths
+from wpct.xpt_reader import read_xpt
 
 # --- Contract constants ---------------------------------------------------------------------------
 
@@ -88,8 +134,10 @@ PROGRAM = qualify.PROGRAM
 EXIT_OK, EXIT_REJECTED, EXIT_REFUSED = 0, 1, 2
 
 _ATTEMPT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
-#: A SAS-side path the generated code and the launcher's settings guard accept: absolute, and free
-#: of quotation marks, macro triggers, separators and ``.`` or ``..`` segments.
+#: A SAS-side path the generated code and the launcher's settings guard accept: absolute, its
+#: components separated by ``/``, and free of quotation marks, macro triggers (``&`` and ``%``), SAS
+#: statement delimiters such as ``;``, blanks and every other character outside its set; with
+#: :func:`_sas_path`, which refuses ``.`` and ``..`` segments, it is the whole check.
 _SAS_PATH = re.compile(r"/[A-Za-z0-9_+@~-]+(?:/[A-Za-z0-9_+@~.-]+)*")
 _WORKER_FLAG = "--internal-worker"
 _REQUIRED_ENV = ("SODA_USER", "SODA_PASSWORD", "SODA_IOM_HOST")
@@ -102,17 +150,16 @@ _MIN_JAVA_UPDATE = 162
 #: ``BEST16.`` writes at most 16 significant digits, the CSV contract of the committed references.
 _NUMFMT = "BEST16."
 
-# Deadlines of the supervised worker, in seconds.
 _CONNECT_SECONDS = 120
 _TRANSFER_SECONDS = 600
 _TEARDOWN_SECONDS = 60
 _GAP_SECONDS = 60
 _KILL_GRACE_SECONDS = 30
 _REAP_SECONDS = 30
-#: How often a stopping or exiting worker tree is looked at again.
 _POLL_SECONDS = 0.2
 _DEFAULT_JOB_SECONDS = 3600
 _JAVA_SECONDS = 30
+_JAVA_REAP_SECONDS = 5
 
 # Repository-relative inputs, bound to HEAD before any upload.
 _PROGRAM_SAS = f"whitepapers/WPCT/{PROGRAM}.sas"
@@ -123,7 +170,6 @@ _REQUIREMENTS = "python/wpct/requirements.txt"
 _REQUIREMENTS_SAS = "python/wpct/reference/sas_capture/requirements-sas.txt"
 
 # Names inside one attempt directory.
-_JOB_SPEC = "job.json"
 _WORKER_LOG = "worker.log"
 _WORKER_RESULT = "worker_result.json"
 _CAPTURE_RESULT = "capture_result.json"
@@ -136,6 +182,9 @@ _SOURCE, _UPLOAD, _TRANSFER, _DOWNLOAD, _TRIAGE, _STAGE = (
     "stage",
 )
 _TOKEN_FILE = ".sas_parent_token"
+#: The most bytes of ``_TOKEN_FILE`` ever read: it is written as 32 hex digits and a newline, and
+#: no longer file can hold a well-formed token (:func:`_token_digest`).
+_TOKEN_LIMIT = 64
 _SAS_TOKEN_FILE = ".wpct_parent"
 #: The journal of a stage swap in progress: the candidate and the name the old stage moves to.
 _STAGE_SWAP = "stage.swap.json"
@@ -162,6 +211,74 @@ _SETTINGS_SAS = f"{PROGRAM}_capture.sas"
 _SETTINGS_LABEL = "settings copy"
 _UPLOADED_LAUNCHER = f"{PROGRAM}_capture.uploaded.sas"
 _LOADER_TABLES = ("css_anadata", "css_stats", "parameter_estimates")
+
+# Size limits, in bytes, of what an attempt downloads, records and reads back. The largest capture
+# table is css_anadata, 3,548 rows of 14 columns (each per-stratum GLM input 1,774 rows), so its
+# native, CSV and HEX16 files come to a few MB each; the advs.xpt input read back after its upload
+# is 17 MB; the SAS OnDemand runs so far wrote a program log of about 350 KB, a listing of about
+# 70 KB and a capture_result.json of about 24 KB. Every limit leaves at least tenfold headroom over
+# the largest file of its kind, so a real capture never reaches one, while a runaway output is
+# refused at a known size instead of filling memory.
+# Logs, listings, diffs, SAS program copies and JSON files (the triage evidence, the manifest).
+_TEXT_LIMIT = 64 << 20
+_CSV_LIMIT = 64 << 20
+_HEX16_LIMIT = 64 << 20
+_NATIVE_LIMIT = 256 << 20  # sas7bdat files, and the XPT input read back after its upload
+# All the files one attempt's capture_result.json records, together; likewise all the files of one
+# stage's external/ folder (the subject-level tables, launcher_uploaded and the raw copies).
+_ATTEMPT_LIMIT = 512 << 20
+_METADATA_LIMIT = 16 << 20  # capture_result.json, worker_result.json and the stage swap journal
+
+
+def _size_limit(name: str) -> int:
+    """The size limit of the file ``name`` by its kind: a SAS data set, a HEX16 file, another
+    CSV, or else a text (a log, listing, diff, SAS program or JSON file)."""
+    if name.endswith((".sas7bdat", ".xpt")):
+        return _NATIVE_LIMIT
+    if name.endswith(".hex16.csv"):
+        return _HEX16_LIMIT
+    if name.endswith(".csv"):
+        return _CSV_LIMIT
+    return _TEXT_LIMIT
+
+
+#: The least file-size limit a download is written under. saspy's ``download`` first writes a
+#: 51-byte test string to the local file, then reopens it empty for the transfer, so a lower
+#: limit would fail the download of every smaller file; such a file is still refused past its
+#: bound by the size check that follows the download (:meth:`_Worker.fetch`).
+_DOWNLOAD_WRITE_FLOOR = 4096
+
+
+def _download_write_limit(bound: int) -> int:
+    """The soft file-size limit a download bounded by ``bound`` bytes is written under: ``bound``,
+    at least ``_DOWNLOAD_WRITE_FLOOR``, and never above the soft limit already in force, so never
+    above the hard limit either."""
+    soft, _hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    limit = max(bound, _DOWNLOAD_WRITE_FLOOR)
+    return limit if soft == resource.RLIM_INFINITY else min(limit, soft)
+
+
+def _within_write_limit(limit: int, func: Callable[..., Any], *args: Any) -> Any:
+    """Return ``func(*args)``, called with this process's soft file-size limit set to ``limit``.
+
+    SIGXFSZ is ignored for the call, so a write past ``limit`` fails with EFBIG (an ``OSError``)
+    instead of ending the process. The limit and the SIGXFSZ handler in force before are given
+    back afterwards, also when ``func`` raises. The limit binds this process alone: a child already
+    running, such as saspy's Java bridge started at connect, keeps its own.
+    """
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    try:
+        previous = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    except ValueError as exc:  # a handler can be set only in the main thread
+        raise _refuse(f"a download cannot be bounded while it is written: {exc}") from exc
+    try:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limits[1]))
+        try:
+            return func(*args)
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+    finally:
+        signal.signal(signal.SIGXFSZ, signal.SIG_DFL if previous is None else previous)
 
 
 def _hex16_name(table: str) -> str:
@@ -231,6 +348,67 @@ def _refuse(message: str) -> InputDataError:
     return InputDataError(message)
 
 
+#: The tokens a guarded message holds in place of a value (:meth:`_Redactor.message`), as one
+#: group, so a split keeps each token between the texts around it.
+_SHOWN_TOKENS = re.compile(
+    "(" + "|".join(re.escape(t) for t in (*qualify.REDACTION_TOKENS, "<SODA_PASSWORD>")) + ")"
+)
+
+
+@functools.cache
+def _shown_forms(value: str) -> frozenset[str]:
+    """Every text form ``value`` can take in a message the driver prints or records.
+
+    These are the byte forms of :func:`wpct.qualify.protected_value_forms`, each read as UTF-8 and
+    as Latin-1, and the value's Python literals (``repr``, ``ascii``, ``unicode_escape``) with the
+    ``repr`` of each byte form. Each byte form is also percent-encoded, with upper- and lower-case
+    hex and with ``/`` kept or encoded and a space as ``+``. The list ends with the value's shell
+    quoting (:func:`shlex.quote`) and its one-line escape (:func:`wpct.errors.message_path`). An
+    empty value has none.
+    """
+    if not value:
+        return frozenset()
+    forms = {
+        value,
+        repr(value)[1:-1],
+        ascii(value)[1:-1],
+        value.encode("unicode_escape").decode("ascii"),
+        shlex.quote(value),
+        message_path(value),
+    }
+    for data in qualify.protected_value_forms(value):
+        forms.update((data.decode("utf-8", "surrogateescape"), data.decode("latin-1")))
+        forms.add(repr(data)[2:-1])
+        for quoted in (
+            urllib.parse.quote_from_bytes(data, safe=""),
+            urllib.parse.quote_from_bytes(data, safe="/"),
+            urllib.parse.quote_plus(data, safe=""),
+        ):
+            forms.update((quoted, re.sub("%[0-9A-F]{2}", lambda hit: hit.group().lower(), quoted)))
+    return frozenset(form for form in forms if form)
+
+
+@functools.cache
+def _shown_value(value: str) -> qualify.ProtectedValues:
+    """``value`` as qualify's output check seeks it in a printed line: each of its
+    :func:`_shown_forms`, as the Latin-1 view of its UTF-8 bytes."""
+    views = set()
+    for form in _shown_forms(value):
+        try:
+            data = form.encode("utf-8", "surrogateescape")
+        except UnicodeEncodeError:
+            data = form.encode("utf-8", "surrogatepass")
+        views.add(data.decode("latin-1"))
+    return qualify.ProtectedValues(secret_forms=frozenset(views))
+
+
+@functools.cache
+def _shown_subjects(values: frozenset[str]) -> qualify.ProtectedValues:
+    """The STUDYID and USUBJID ``values`` as qualify's subject check seeks them in a line: each in
+    every byte form of :func:`wpct.qualify.protected_value_forms`, wherever it stands."""
+    return qualify.ProtectedValues.of(subjects=values)
+
+
 @dataclass(frozen=True)
 class _Redactor:
     """The one redaction rule, the secret scans and the subject scan values of a run.
@@ -275,11 +453,43 @@ class _Redactor:
         return self.text(data.decode("latin-1")).encode("latin-1")
 
     def message(self, text: object) -> str:
-        """A one-line, redacted message: the password masked, control characters escaped."""
-        shown = self.text(str(text))
-        if self.password:
-            shown = shown.replace(self.password, "<SODA_PASSWORD>")
-        return message_path(shown)
+        """``text`` as one line from which no protected value this redactor holds can be read:
+        the guard of every line the driver prints (:func:`_say`) and of every message it records.
+
+        First every form of the ``SODA_PASSWORD`` value (:func:`_shown_forms`) becomes
+        ``<SODA_PASSWORD>`` wherever it occurs outside a token the text already holds, longest
+        first, so a message guarded twice reads as it did once. The redaction rule (:meth:`text`)
+        follows, then the escaping of control characters (:func:`wpct.errors.message_path`). The
+        escaped line is read again outside its tokens. A form of the password, the ``SODA_USER``
+        value, the session home or its account may still stand there as a whole token
+        (:meth:`wpct.qualify.ProtectedValues.held_by`), for example one the escaping produced. A
+        subject value of ``subject_values`` counts wherever a byte form of it stands
+        (:func:`_shown_subjects`), in ``text`` as given or in the escaped line. The line is then
+        withheld, and the fixed notice ``(text not shown: it holds a form of <fields>)`` replaces
+        it, naming the fields (``a subject value`` for any subject value) and never a value.
+        """
+        given = str(text)
+        parts = _SHOWN_TOKENS.split(given)
+        for form in sorted(_shown_forms(self.password), key=len, reverse=True):
+            parts[::2] = [part.replace(form, "<SODA_PASSWORD>") for part in parts[::2]]
+        shown = message_path(self.text("".join(parts)))
+        pieces = _SHOWN_TOKENS.split(shown)[::2]
+        held = [
+            name
+            for name, value in (
+                ("SODA_PASSWORD", self.password),
+                ("SODA_USER", self.user),
+                ("the session home", self.oda_home),
+                ("the session account", self.account),
+            )
+            if value and any(_shown_value(value).held_by(piece) for piece in pieces)
+        ]
+        subjects = _shown_subjects(self.subject_values)
+        if self.subject_values and (subjects.held_by(given) or subjects.held_by(shown)):
+            held.append("a subject value")
+        if held:
+            return f"(text not shown: it holds a form of {', '.join(held)})"
+        return shown
 
     def password_hit(self, data: bytes) -> bool:
         if not self.password:
@@ -287,7 +497,10 @@ class _Redactor:
         return any(form in data for form in qualify.protected_value_forms(self.password))
 
     def identity_hits(self, data: bytes) -> list[str]:
-        """The identities a redacted text still holds: the user, the session home or its user."""
+        """The fields whose value a redacted text still holds, named and never shown: the
+        credential ``SODA_PASSWORD`` (:meth:`password_hit`), then the identities ``SODA_USER``,
+        ``the session home`` and ``the session account``, each sought in every form of
+        :func:`wpct.qualify.protected_value_forms`."""
         found = []
         if self.password_hit(data):
             found.append("SODA_PASSWORD")
@@ -330,6 +543,13 @@ def _environment_redactor(work_root: str | None = None) -> _Redactor:
     )
 
 
+def _say(redactor: _Redactor, text: object, *, prefix: str = "", error: bool = False) -> None:
+    """Print one line through the driver's output guard (:meth:`_Redactor.message`): on stdout,
+    or on stderr with ``error``. ``prefix`` is the driver's own fixed text before the guarded
+    part, such as ``oda_driver: error: ``, and never carries a value."""
+    print(f"{prefix}{redactor.message(text)}", file=sys.stderr if error else sys.stdout)
+
+
 # --- Writes through directory descriptors that follow no link --------------------------------------
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -337,13 +557,21 @@ _CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOE
 _DIR_MODE = 0o700
 _RECORD_MODE = 0o600
 _STAGE_MODE = 0o644
+#: The subject-level files and raw copies of ``stage/external/``: owner-only, as the promotion
+#: commands keep them in the external store.
+_EXTERNAL_MODE = 0o600
 
 
 class _Dir:
     """An open directory, reached from ``/`` one component at a time without following a link.
 
-    ``path`` is the absolute path the descriptor was opened through; saspy, which opens paths
-    itself, is only ever given paths below a directory this run created.
+    Its methods create, read, rename and remove names relative to the descriptor ``fd``. ``path`` is
+    the absolute path the descriptor was opened through, for messages and for the names handed to
+    saspy, which opens paths itself; it names this directory only while no level above it is
+    renamed or replaced. saspy is given two kinds of path: an upload reads a named transfer file
+    this run wrote into the attempt's ``transfer/`` directory (:meth:`_Worker.upload_files`), and
+    a download writes into an anonymous memory file reached through its ``/proc/self/fd`` path,
+    never a named file (:meth:`_Worker.fetch`).
     """
 
     def __init__(self, descriptor: int, path: str) -> None:
@@ -441,14 +669,29 @@ class _Dir:
             os.unlink(temporary, dir_fd=self.fd)
             raise
 
-    def read(self, name: str) -> bytes:
+    def read(
+        self,
+        name: str,
+        *,
+        shown: str | None = None,
+        private: bool = False,
+        owned: bool = False,
+        limit: int | None = None,
+    ) -> bytes:
         """The bytes of the file ``name``, through qualify's shared descriptor reader.
 
         The file is opened relative to this directory without following a link, and a link, a
-        special file or a file with more than one hard link is refused (``InputDataError``).
+        special file or a file with more than one hard link is refused (``InputDataError``). With
+        ``private``, so is a file owned by another user or with a group or other permission bit;
+        with ``owned``, a file owned by another user or with a group or other write bit (group and
+        other read stay allowed); and with ``limit`` a file of more than ``limit`` bytes. Each is
+        judged on the open descriptor, before any byte is read; ``shown`` is the file's name in
+        those messages (default ``name``).
         """
         _check_name(name)
-        return qualify.read_contained_at(self.fd, name)
+        return qualify.read_contained_at(
+            self.fd, name, shown=shown, private=private, owned=owned, limit=limit
+        )
 
     def unlink(self, name: str) -> None:
         _check_name(name)
@@ -478,12 +721,20 @@ def _write_tree(top: _Dir, relative: str, data: bytes, mode: int) -> None:
         parent.create(name, data, mode)
 
 
-def _read_tree(top: _Dir, relative: str) -> bytes:
+def _read_tree(top: _Dir, relative: str, *, limit: int | None = None) -> bytes:
+    """The bytes of ``relative`` (POSIX, below ``top``), read through ``top``'s descriptors.
+
+    No more than ``limit`` bytes are held, by default the size limit of the file's kind
+    (:func:`_size_limit`): a larger file is refused (``InputDataError``, naming ``relative``)
+    before a byte of it is read.
+    """
     head, _, name = relative.rpartition("/")
+    bound = _size_limit(name) if limit is None else limit
+    shown = message_path(relative)
     if not head:
-        return top.read(name)
+        return top.read(name, shown=shown, limit=bound)
     with top.subdir(head) as parent:
-        return parent.read(name)
+        return parent.read(name, shown=shown, limit=bound)
 
 
 # --- Preconditions: environment, login entry, pins, git binding, input ------------------------------
@@ -558,6 +809,7 @@ def _bound_paths(repo: RepoPaths) -> list[str]:
         _PROGRAM_SAS,
         *_MACRO_SAS,
         _advs_relative(repo),
+        *_historical_relatives(repo),
         _LAUNCHER,
         driver,
         _REQUIREMENTS_SAS,
@@ -569,6 +821,80 @@ def _bound_paths(repo: RepoPaths) -> list[str]:
 
 def _advs_relative(repo: RepoPaths) -> str:
     return repo.input_xpt(PROGRAM).relative_to(repo.repo_root).as_posix()
+
+
+def _historical_relatives(repo: RepoPaths) -> tuple[str, ...]:
+    """The shipped 2016 log and listing, repository-relative: the source of the pinned row counts,
+    of the bridge scanner's self-check and of the 2016 side of the bridge (AAP 0.6.6)."""
+    return tuple(
+        path.relative_to(repo.repo_root).as_posix()
+        for path in (repo.log_file(PROGRAM), repo.listing_file(PROGRAM))
+    )
+
+
+def _read_history(
+    read: Callable[[str], bytes], revision: object
+) -> tuple[qualify.HistoricalReferences | None, list[str]]:
+    """The copies of the shipped log and listing that ``read`` gives (repository-relative path to
+    bytes), each read once, and why they are not their blobs at ``revision``.
+
+    ``read`` goes through held or no-link descriptors and within each kind's size limit
+    (:func:`_read_tree`, :meth:`_Attempt.source`), so a larger copy is never held. The result
+    holds the very bytes that were hashed, or None with every problem: every consumer is given
+    those bytes, never a path to open again (AAP 0.4.3, 0.8.1).
+    """
+    if not isinstance(revision, str) or not _REVISION.fullmatch(revision):
+        return None, ["no bound revision is recorded"]
+    repo = RepoPaths.checkout()
+    problems = []
+    verified: list[bytes] = []
+    for relative in _historical_relatives(repo):
+        try:
+            data = read(relative)
+        except FileNotFoundError:
+            problems.append(f"{relative} is missing")
+            continue
+        except (InputDataError, OSError) as exc:
+            problems.append(f"{relative} cannot be read ({type(exc).__name__})")
+            continue
+        blob = qualify.blob_sha256(revision, relative, repo.repo_root)
+        if blob is None or _sha256(data) != blob:
+            problems.append(f"{relative} is not its blob at the bound revision")
+            continue
+        verified.append(data)
+    if problems:
+        return None, problems
+    log, listing = verified
+    return qualify.HistoricalReferences(log=log, listing=listing), []
+
+
+def _verified_history(
+    read: Callable[[str], bytes], revision: object, owner: str
+) -> qualify.HistoricalReferences:
+    """The ``source/`` copies of the shipped log and listing of ``owner`` (an attempt), as ``read``
+    gives them, once both equal their blobs at ``revision`` (:func:`_read_history`).
+
+    The row counts, control acceptance and the bridge parse exactly these bytes
+    (``qualify.HistoricalReferences``), so what they read is what was hashed and bound to the
+    attempt's revision, never the working tree or a copy replaced after the check (AAP 0.4.3,
+    0.8.1).
+
+    Raises:
+        InputDataError: A copy is missing, unreadable or not its blob; an attempt made before the
+            driver kept these copies is refused, so it cannot be bound.
+    """
+    history, problems = _read_history(read, revision)
+    if history is None:
+        hint = (
+            "; an attempt made before the driver kept these copies cannot be bound, so run a new one"
+            if any(problem.endswith(" is missing") for problem in problems)
+            else ""
+        )
+        raise _refuse(
+            f"the {_SOURCE}/ copies of the historical log and listing of {owner} are not verified: "
+            f"{'; '.join(problems)}{hint}"
+        )
+    return history
 
 
 def _bind_to_head(repo: RepoPaths) -> str:
@@ -588,13 +914,15 @@ def _bind_to_head(repo: RepoPaths) -> str:
 
 
 def _source_files(repo: RepoPaths, git_sha: str, *, launcher: bool) -> dict[str, bytes]:
-    """The verified bytes a capture uploads (and the committed launcher), by repository path.
+    """The verified bytes a capture uploads (and the committed launcher), by repository path, with
+    the shipped log and listing its checks parse (:func:`_verified_history`).
 
     Each file must equal its blob at ``git_sha``, the commit :func:`_bind_to_head` resolved.
     """
     wanted = [_PROGRAM_SAS, *_MACRO_SAS, _advs_relative(repo)]
     if launcher:
         wanted.append(_LAUNCHER)
+    wanted.extend(_historical_relatives(repo))
     files = {}
     for relative in wanted:
         data = qualify.read_contained(repo.repo_root, relative)
@@ -648,82 +976,134 @@ def _prepare_root(path: str, repo: RepoPaths, *, create: bool = True) -> _Dir:
     own it; it must have no group or other write bit; no component of its path may be a link.
     Every check that needs no new directory runs before anything is created: the checkout, the
     basename, each existing component (no link, a directory) and the file system's name and path
-    length limits. A failed ``os.makedirs`` removes the levels it made, so a refused root leaves
-    nothing behind, and every refusal names the problem but never the path or an OS message
-    carrying it. With ``create`` false an absent root is refused instead of made.
+    length limits. The path is walked from ``/`` one component at a time, each opened with
+    ``O_NOFOLLOW`` relative to the descriptor of the level above it, so a walk that succeeds
+    opens the directory the path names as it was checked against the checkout. A missing level
+    is made with ``mkdir`` relative to that descriptor, as ``os.makedirs(path, mode=0o700)`` makes
+    it: the root with mode 0700 and a level above it with 0777, both less the umask. A level made
+    is then opened the same way and must be the directory the ``mkdir`` made (device and inode)
+    and, above the root, be owned by the current user; a level a concurrent run made first is
+    verified as an existing one. Once every level exists, the path is walked again and must
+    still name the root through no link. The returned descriptor is the one the first walk
+    opened, never a reopening of the path.
+
+    Cleanup is best-effort: after a failed creation or any later refusal (a level or the path
+    that changed, the owner, the mode), :func:`_remove_new_levels` removes, deepest first, each
+    level this call made in a parent owned by the effective user or root that has the sticky bit
+    or no group or other write bit, as there no other non-root user can have put a directory of
+    their own in its place. A level made in any other parent is left behind, and so is a made
+    level that is no longer empty, such as one holding a level left behind. Nothing else is
+    touched, so an existing level, one another run made and an existing root a refusal finds all
+    stay. Every refusal names the problem but never the path or an OS message carrying it. With
+    ``create`` false an absent root is refused instead of made.
     """
     absolute = Path(os.path.abspath(path))
     checkout = repo.repo_root.resolve()
     planned = Path(os.path.realpath(absolute))
-    if _inside(planned, checkout) or _inside(checkout, planned):
+    # The walk below follows no link, so the root it opens is ``absolute`` itself: both the real
+    # path seen now and the path as given are held to the checkout.
+    if any(_inside(where, checkout) or _inside(checkout, where) for where in (planned, absolute)):
         raise _refuse("--work-dir must lie outside the checkout, and the checkout outside it")
     if not _ATTEMPT_ID.fullmatch(absolute.name):
         raise _refuse(
             "the basename of --work-dir names the SAS-side folder, so it must match "
             "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
         )
-    existing = Path("/")
-    for part in absolute.parts[1:]:
-        current = existing / part
-        try:
-            info = os.lstat(current)
-        except FileNotFoundError:
-            break
-        except OSError as exc:
-            raise _refuse(
-                f"--work-dir cannot be examined ({exc.strerror or type(exc).__name__})"
-            ) from None
-        if stat.S_ISLNK(info.st_mode):
-            raise _refuse("a component of --work-dir is a symbolic link")
-        if not stat.S_ISDIR(info.st_mode):
-            raise _refuse("a component of --work-dir is not a directory")
-        existing = current
-    if existing != absolute:
-        if not create:
-            raise _refuse("--work-dir does not exist")
-        _check_path_limits(absolute, existing)
-        try:
-            os.makedirs(absolute, mode=_DIR_MODE)
-        except FileExistsError:
-            pass  # made since the walk by a concurrent run: verified below as an existing root
-        except OSError as exc:
-            _remove_new_levels(absolute, existing)
-            raise _refuse(
-                f"--work-dir cannot be created ({exc.strerror or type(exc).__name__})"
-            ) from None
-    current = Path("/")
+    parts = absolute.parts[1:]
+    last = len(parts) - 1
+    # Per level this call makes: its parent's descriptor, held open until the end, its name and
+    # its fstatat taken right after the mkdir. Only these levels are ever removed.
+    made: list[tuple[int, str, os.stat_result]] = []
+    current = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        for part in absolute.parts[1:]:
-            current = current / part
-            if stat.S_ISLNK(os.lstat(current).st_mode):
-                raise _refuse("a component of --work-dir is a symbolic link")
+        depth = 0
+        while depth <= last:
+            try:
+                child = os.open(parts[depth], _DIR_FLAGS, dir_fd=current)
+            except FileNotFoundError:
+                break
+            except OSError:
+                raise _level_refusal(current, parts[depth]) from None
+            os.close(current)
+            current = child
+            depth += 1
+        if depth <= last:
+            if not create:
+                raise _refuse("--work-dir does not exist")
+            _check_path_limits(absolute, current)
+        for index in range(depth, last + 1):
+            name = parts[index]
+            try:
+                os.mkdir(name, _DIR_MODE if index == last else 0o777, dir_fd=current)
+            except FileExistsError:
+                new = None  # made since the walk by a concurrent run: verified as existing
+            except OSError as exc:
+                raise _refuse(
+                    f"--work-dir cannot be created ({exc.strerror or type(exc).__name__})"
+                ) from None
+            else:
+                try:
+                    new = os.stat(name, dir_fd=current, follow_symlinks=False)
+                except OSError:
+                    raise _refuse("a level of --work-dir changed while it was created") from None
+                made.append((current, name, new))
+            try:
+                child = os.open(name, _DIR_FLAGS, dir_fd=current)
+            except OSError:
+                raise _level_refusal(current, name) from None
+            previous, current = current, child
+            if new is None:
+                os.close(previous)
+                continue
+            info = os.fstat(current)
+            if (info.st_dev, info.st_ino) != (new.st_dev, new.st_ino):
+                raise _refuse("a level of --work-dir changed while it was created")
+            if index < last and info.st_uid != os.getuid():
+                raise _refuse("a level made for --work-dir is not owned by the current user")
+        # Every level exists now: the path, walked again, must still name the root through no link.
+        try:
+            with _Dir.open(str(absolute)) as named:
+                again = os.fstat(named.fd)
+        except OSError:
+            raise _refuse("--work-dir changed while it was verified") from None
+        info = os.fstat(current)
+        if (again.st_dev, again.st_ino) != (info.st_dev, info.st_ino):
+            raise _refuse("--work-dir changed while it was verified")
+        if info.st_uid != os.getuid():
+            raise _refuse("--work-dir is not owned by the current user")
+        if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise _refuse("--work-dir is writable by its group or by others")
+    except BaseException:
+        if all(current != parent for parent, _, _ in made):
+            os.close(current)
+        _remove_new_levels(made)
+        raise
+    finally:
+        for parent, _, _ in made:
+            os.close(parent)
+    return _Dir(current, str(absolute))
+
+
+def _level_refusal(parent: int, name: str) -> InputDataError:
+    """Why the level ``name`` of the work root, in the directory open as ``parent``, cannot be
+    opened as a directory without following a link: a link, not a directory, or the OS reason,
+    never the path."""
+    try:
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
     except OSError as exc:
-        raise _refuse(
-            f"--work-dir cannot be examined ({exc.strerror or type(exc).__name__})"
-        ) from None
-    resolved = absolute.resolve()
-    if resolved != absolute or _inside(resolved, checkout) or _inside(checkout, resolved):
-        raise _refuse("--work-dir must lie outside the checkout, and the checkout outside it")
-    try:
-        root = _Dir.open(str(absolute))
-    except OSError:
-        raise _refuse(
-            "--work-dir cannot be opened as a directory without following links"
-        ) from None
-    info = os.fstat(root.fd)
-    if info.st_uid != os.getuid():
-        root.close()
-        raise _refuse("--work-dir is not owned by the current user")
-    if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        root.close()
-        raise _refuse("--work-dir is writable by its group or by others")
-    return root
+        return _refuse(f"--work-dir cannot be examined ({exc.strerror or type(exc).__name__})")
+    if stat.S_ISLNK(info.st_mode):
+        return _refuse("a component of --work-dir is a symbolic link")
+    if not stat.S_ISDIR(info.st_mode):
+        return _refuse("a component of --work-dir is not a directory")
+    return _refuse("--work-dir cannot be opened as a directory without following links")
 
 
-def _check_path_limits(path: Path, existing: Path) -> None:
+def _check_path_limits(path: Path, existing: int) -> None:
     """Refuse ``path`` when a component or the whole path exceeds the name or path length limit
-    of the file system of ``existing``, its deepest existing directory, so ``os.makedirs`` never
-    stops part-way on a name that is too long. A limit the system does not state is not checked.
+    of the file system of ``existing``, the descriptor of its deepest existing directory, so the
+    creation never stops part-way on a name that is too long. A limit the system does not state
+    is not checked.
     """
     limits = []
     for name in ("PC_NAME_MAX", "PC_PATH_MAX"):
@@ -739,19 +1119,46 @@ def _check_path_limits(path: Path, existing: Path) -> None:
         raise _refuse(f"--work-dir is longer than the limit of {path_max - 1} bytes")
 
 
-def _remove_new_levels(path: Path, existing: Path) -> None:
-    """Remove, deepest first, the empty directories between ``existing`` (kept) and ``path`` that a
-    failed ``os.makedirs`` of this run made. An absent level is skipped; one that cannot be removed
-    (no longer empty, or made by another run meanwhile) ends the removal."""
-    current = path
-    while current != existing and current.is_relative_to(existing):
+def _remove_new_levels(made: Sequence[tuple[int, str, os.stat_result]]) -> None:
+    """Remove, deepest first, the levels of the work root that :func:`_prepare_root` made.
+
+    Each entry is a level's parent descriptor, its name and its ``fstatat`` taken right after the
+    ``mkdir``. No call binds a name to the directory a ``mkdir`` made, so a level is removed only
+    when its parent, as that descriptor shows it now, keeps its entries from every other non-root
+    user (:func:`_entries_fixed`); a level made in any other parent is left in place. A removable
+    level goes with ``rmdir`` relative to that descriptor, and only while the name still holds
+    that directory (the same device and inode); one that is gone, changed or no longer empty,
+    such as one holding a level left in place, is skipped. Best-effort: nothing else is touched
+    and no failure is raised.
+    """
+    for parent, name, new in reversed(made):
         try:
-            os.rmdir(current)
-        except FileNotFoundError:
-            pass
+            if not _entries_fixed(os.fstat(parent)):
+                continue
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            same = (info.st_dev, info.st_ino) == (new.st_dev, new.st_ino)
+            if same and stat.S_ISDIR(info.st_mode):
+                os.rmdir(name, dir_fd=parent)
         except OSError:
-            return
-        current = current.parent
+            continue
+
+
+def _entries_fixed(directory: os.stat_result) -> bool:
+    """Whether no other non-root user can rename, replace or remove an entry this process made
+    in ``directory``.
+
+    The directory must be owned by the effective user or root, since its owner can change its
+    mode and, in a sticky directory, remove any entry. It must also have the sticky bit, which
+    leaves an entry's renaming and removal to the entry's owner, the directory's owner and root,
+    or no group or other write bit. The kernel decides both on the effective user, so that, not
+    the real user, is the one compared.
+    """
+    if directory.st_uid not in (os.geteuid(), 0):
+        return False
+    return bool(
+        directory.st_mode & stat.S_ISVTX
+        or not directory.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    )
 
 
 def _default_work_dir(repo: RepoPaths) -> str:
@@ -782,13 +1189,62 @@ def _default_work_dir(repo: RepoPaths) -> str:
 
 
 def _open_attempt(root: _Dir, attempt_id: str) -> _Dir:
-    """An existing attempt directory of ``root``, opened without following a link."""
+    """An existing attempt directory of ``root``, opened without following a link, and private.
+
+    An attempt is created 0700 (:func:`_create_attempt`), so the held directory must be owned by
+    the current user with no group or other permission bit (:func:`_check_private`): no other user
+    can then have placed, replaced or changed what it holds.
+    """
     try:
-        return root.child(_validate_id(attempt_id, "the attempt identifier"))
+        directory = root.child(_validate_id(attempt_id, "the attempt identifier"))
     except FileNotFoundError:
         raise _refuse(f"attempt {attempt_id} does not exist below --work-dir") from None
     except OSError:
         raise _refuse(f"attempt {attempt_id} is a link or not a directory") from None
+    try:
+        _check_private(directory, attempt_id, "its directory")
+    except BaseException:
+        directory.close()
+        raise
+    return directory
+
+
+def _check_private(
+    directory: _Dir, attempt_id: str, item: str, *, writable_only: bool = False
+) -> None:
+    """Refuse ``item``, the open ``directory`` of attempt ``attempt_id``, unless the current user
+    owns it and it has no group or other permission bit (with ``writable_only``, no group or other
+    write bit). The check runs on the held descriptor, so it judges the directory that is read,
+    and the refusal names the attempt and the item, never a path."""
+    problem = _privacy_problem(os.fstat(directory.fd), writable_only=writable_only)
+    if problem is not None:
+        raise _refuse(f"attempt {attempt_id} is not private to the current user: {item} {problem}")
+
+
+def _privacy_problem(info: os.stat_result, *, writable_only: bool = False) -> str | None:
+    """Why the file or directory ``info`` describes is not private to the current user, or
+    ``None``: another user owns it, or it has a group or other permission bit (with
+    ``writable_only``, a group or other write bit)."""
+    mode = stat.S_IMODE(info.st_mode)
+    if info.st_uid != os.getuid():
+        return "is owned by another user"
+    if writable_only and mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return f"is writable by its group or others (mode {mode:04o})"
+    if not writable_only and mode & 0o077:
+        return f"has group or other permission bits (mode {mode:04o})"
+    return None
+
+
+def _private_child(parent: _Dir, name: str, attempt_id: str, item: str) -> _Dir:
+    """The subdirectory ``name`` of ``parent``, opened without following a link and checked by
+    :func:`_check_private` as ``item`` of attempt ``attempt_id``; it belongs to the caller."""
+    child = parent.child(name)
+    try:
+        _check_private(child, attempt_id, item)
+    except BaseException:
+        child.close()
+        raise
+    return child
 
 
 def _create_attempt(root: _Dir, attempt_id: str) -> _Dir:
@@ -1455,11 +1911,23 @@ def _launcher_job_code(attempt_remote: str) -> str:
 #: which ``_pinned_replica`` writes into the macro. The session runs with
 #: VALIDVARNAME=ANY, under which the XPX and InvXPX columns are named after the parameters
 #: (``TRTPN 54``); the replica creates them under V7 (``TRTPN_54``), so every column has a name the
-#: blank-separated column lists of ``%wpct_oda_hex16`` and ``%wpct_export_csv`` can hold. A column
-#: name that is no V7 name still refuses its HEX16 file rather than splitting it.
+#: blank-separated column lists of ``%wpct_oda_hex16`` and ``%wpct_export_csv`` can hold.
+#: SAS metadata never becomes code unchecked. ``_hex16_job_code`` passes each table's columns as the
+#: literal ``names=`` and ``types=`` lists of its ``REFERENCE_TABLES`` entry, checked in Python to be
+#: V7 names, and ``%wpct_oda_names`` puts them in storage order; a declared column the table lacks
+#: or stores with another type, or a column it does not declare, refuses that table's file. Only
+#: XPX and InvXPX (``extra=1``) add their design and response columns from the table itself, each
+#: checked to be a numeric column with a V7 name before it is used; the first that is not ends the
+#: table. Before any column is named, ``_ADMISSION_STEP`` reads every column name of every table of
+#: the job from ``dictionary.columns`` as data: one that is no V7 name is an ERROR record and halts
+#: the job, ``WPCT_ODA_ADMIT`` staying 0, so ``%wpct_oda_hex16`` and ``%wpct_oda_csv`` return
+#: before they expand a name and ``%wpct_oda_end`` reports the halt, its completion record giving
+#: SYSCC=8 or more. The column catalog, which writes names as data, the host record and the digests
+#: still follow, so the attempt is rejected on its kept logs, not refused.
 _HEX16_MACROS = r"""options notes mprint;
-%global wpct_oda_ok wpct_oda_le;
+%global wpct_oda_ok wpct_oda_le wpct_oda_admit wpct_oda_named wpct_oda_cols wpct_oda_ctypes;
 %let wpct_oda_ok = 1;
+%let wpct_oda_admit = 0;
 data _null_;
   length _wpct_r $16;
   _wpct_r = put(put(1, rb8.), $hex16.);
@@ -1472,58 +1940,106 @@ data _null_;
   end;
   put 'NOTE: (WPCT ODA) RB8. writes the value 1 as ' _wpct_r +(-1) '.';
 run;
-%macro wpct_oda_hex16(data=, file=, keys=);
-  %local dsid nk i j name iskey ok knames ktypes cols header rc;
-  %let ok = 1;
+%macro wpct_oda_names(data=, names=, types=, extra=, what=);
+  %local dsid nv nn j k name type rc;
+  %let wpct_oda_named = 0;
+  %let wpct_oda_cols = ;
+  %let wpct_oda_ctypes = ;
+  %let dsid = %sysfunc(open(&data, i));
+  %if &dsid = 0 %then %do;
+    %put ERROR: (WPCT ODA) Cannot open &data, so its &what is not written.;
+    %return;
+  %end;
+  %let nv = %sysfunc(attrn(&dsid, nvars));
+  %do j = 1 %to &nv;
+    %local at&j;
+    %let at&j = 0;
+  %end;
+  %let nn = %sysfunc(countw(&names, %str( )));
+  %do k = 1 %to &nn;
+    %let name = %scan(&names, &k, %str( ));
+    %let j = %sysfunc(varnum(&dsid, &name));
+    %if &j = 0 %then %do;
+      %put ERROR: (WPCT ODA) &data has no column &name, which REFERENCE_TABLES declares, so its &what is not written.;
+      %let rc = %sysfunc(close(&dsid));
+      %return;
+    %end;
+    %if %sysfunc(vartype(&dsid, &j)) ne %scan(&types, &k, %str( )) %then %do;
+      %put ERROR: (WPCT ODA) &data stores &name with another type than REFERENCE_TABLES declares, so its &what is not written.;
+      %let rc = %sysfunc(close(&dsid));
+      %return;
+    %end;
+    %let at&j = &k;
+  %end;
+  %do j = 1 %to &nv;
+    %if &&at&j > 0 %then %do;
+      %let name = %scan(&names, &&at&j, %str( ));
+      %let type = %scan(&types, &&at&j, %str( ));
+    %end;
+    %else %if &extra ne 1 %then %do;
+      %put ERROR: (WPCT ODA) Column &j of &data is no column REFERENCE_TABLES declares, so its &what is not written.;
+      %let rc = %sysfunc(close(&dsid));
+      %return;
+    %end;
+    %else %do;
+      %let name = %qsysfunc(varname(&dsid, &j));
+      %if not %sysfunc(nvalid(&name, v7)) %then %do;
+        %put ERROR: (WPCT ODA) Column &j of &data has a name that is no V7 SAS name, so its &what is not written.;
+        %let rc = %sysfunc(close(&dsid));
+        %return;
+      %end;
+      %let name = %unquote(&name);
+      %let type = %sysfunc(vartype(&dsid, &j));
+      %if &type ne N %then %do;
+        %put ERROR: (WPCT ODA) Column &j of &data is a character column REFERENCE_TABLES does not declare, so its &what is not written.;
+        %let rc = %sysfunc(close(&dsid));
+        %return;
+      %end;
+    %end;
+    %let wpct_oda_cols = &wpct_oda_cols &name;
+    %let wpct_oda_ctypes = &wpct_oda_ctypes &type;
+  %end;
+  %let rc = %sysfunc(close(&dsid));
+  %let wpct_oda_named = 1;
+%mend wpct_oda_names;
+%macro wpct_oda_hex16(data=, file=, keys=, names=, types=, extra=);
+  %local nk nc i j name iskey knames ktypes cols header;
+  %if &wpct_oda_admit ne 1 %then %return;
   %if %length(&wpct_oda_le) = 0 %then %do;
     %put ERROR: (WPCT ODA) The byte order is unknown, so the HEX16 file of &data is not written.;
     %let wpct_oda_ok = 0;
     %return;
   %end;
-  %let dsid = %sysfunc(open(&data, i));
-  %if &dsid = 0 %then %do;
-    %put ERROR: (WPCT ODA) Cannot open &data, so its HEX16 file is not written.;
+  %wpct_oda_names(data=&data, names=&names, types=&types, extra=&extra, what=HEX16 file)
+  %if &wpct_oda_named ne 1 %then %do;
     %let wpct_oda_ok = 0;
     %return;
   %end;
   %let nk = %sysfunc(countw(&keys, %str( )));
-  %let knames = ;
+  %let nc = %sysfunc(countw(&wpct_oda_cols, %str( )));
+  %let knames = &keys;
   %let ktypes = ;
   %let header = ;
   %do i = 1 %to &nk;
-    %let j = %sysfunc(varnum(&dsid, %scan(&keys, &i, %str( ))));
-    %if &j = 0 %then %do;
-      %put ERROR: (WPCT ODA) &data has no key column %scan(&keys, &i, %str( )), so its HEX16 file is not written.;
-      %let ok = 0;
+    %let name = %scan(&knames, &i, %str( ));
+    %do j = 1 %to &nc;
+      %if %qupcase(%scan(&wpct_oda_cols, &j, %str( ))) = %qupcase(&name) %then
+        %let ktypes = &ktypes %scan(&wpct_oda_ctypes, &j, %str( ));
     %end;
-    %else %do;
-      %let name = %sysfunc(varname(&dsid, &j));
-      %let knames = &knames &name;
-      %let ktypes = &ktypes %sysfunc(vartype(&dsid, &j));
-      %if &i = 1 %then %let header = &name;
-      %else %let header = &header,&name;
-    %end;
+    %if &i = 1 %then %let header = &name;
+    %else %let header = &header,&name;
   %end;
   %let cols = ;
-  %do j = 1 %to %sysfunc(attrn(&dsid, nvars));
-    %let name = %sysfunc(varname(&dsid, &j));
-    %if not %sysfunc(nvalid(%superq(name), v7)) %then %do;
-      %put ERROR: (WPCT ODA) &data has a column whose name is no V7 SAS name, so its HEX16 file is not written.;
-      %let ok = 0;
-    %end;
+  %do j = 1 %to &nc;
+    %let name = %scan(&wpct_oda_cols, &j, %str( ));
     %let iskey = 0;
     %do i = 1 %to &nk;
       %if %qupcase(%scan(&keys, &i, %str( ))) = %qupcase(&name) %then %let iskey = 1;
     %end;
-    %if %sysfunc(vartype(&dsid, &j)) = N and &iskey = 0 %then %do;
+    %if %scan(&wpct_oda_ctypes, &j, %str( )) = N and &iskey = 0 %then %do;
       %let cols = &cols &name;
       %let header = &header,&name;
     %end;
-  %end;
-  %let rc = %sysfunc(close(&dsid));
-  %if &ok ne 1 %then %do;
-    %let wpct_oda_ok = 0;
-    %return;
   %end;
   %do i = 1 %to &nk;
     %if %scan(&ktypes, &i, %str( )) = N %then %do;
@@ -1681,32 +2197,31 @@ run;
     %let wpct_oda_ok = 0;
   %end;
 %mend wpct_oda_replica;
-%macro wpct_oda_csv(table=, rows=);
-  %local vars;
-  %let vars = ;
+%macro wpct_oda_csv(table=, rows=, names=, types=, extra=);
+  %if &wpct_oda_admit ne 1 %then %return;
   %if not %sysmacexist(wpct_export_csv) %then %do;
     %put ERROR: (WPCT ODA) The macro WPCT_EXPORT_CSV of the launcher is not compiled, so no CSV of &table is written.;
     %let wpct_oda_ok = 0;
     %return;
   %end;
-  proc sql noprint;
-    select name into :vars separated by ' ' from dictionary.columns
-      where libname = 'WPCTCAP' and memname = "%upcase(&table)" order by varnum;
-  quit;
-  %if %length(&vars) = 0 %then %do;
-    %put ERROR: (WPCT ODA) wpctcap.&table has no columns, so its CSV is not written.;
+  %wpct_oda_names(data=wpctcap.&table, names=&names, types=&types, extra=&extra, what=CSV)
+  %if &wpct_oda_named ne 1 %then %do;
     %let wpct_oda_ok = 0;
     %return;
   %end;
   %let wpct_ok = 1;
-  %wpct_export_csv(data=wpctcap.&table, file=@PROGRAM@_&table..csv, rows=&rows, vars=&vars)
+  %wpct_export_csv(data=wpctcap.&table, file=@PROGRAM@_&table..csv, rows=&rows, vars=&wpct_oda_cols)
   %if &wpct_ok ne 1 %then %do;
     %put ERROR: (WPCT ODA) The CSV of wpctcap.&table was not written.;
     %let wpct_oda_ok = 0;
   %end;
 %mend wpct_oda_csv;
 %macro wpct_oda_end;
-  %if &wpct_oda_ok ne 1 %then
+  %if &wpct_oda_admit ne 1 %then %do;
+    %put ERROR: (WPCT ODA) The HEX16 job halted before it named any column, so it wrote no HEX16 file and no CSV of a table. See the ERROR lines above.;
+    %if &syscc < 8 %then %let syscc = 8;
+  %end;
+  %else %if &wpct_oda_ok ne 1 %then
     %put ERROR: (WPCT ODA) The HEX16 job did not write every file. See the ERROR lines above.;
   %put NOTE: (WPCT ODA) HEX16 job finished with SYSCC=&syscc;
 %mend wpct_oda_end;
@@ -1751,6 +2266,62 @@ proc datasets library=work memtype=data nolist nodetails;
 quit;
 """
 
+#: The HEX16 job's admission of its column names (``@MEMBERS@``: its tables, as quoted upper-case
+#: member names), before any macro names a column. Every column name of every table is read from
+#: ``dictionary.columns`` into a WORK table and checked by NVALID as data, never as macro text.
+#: ``WPCT_ODA_ADMIT`` becomes 1 only when the step runs and finds every name a V7 SAS name; each one
+#: that is not is an ERROR record giving its position and table, never the name, and the job halts.
+_ADMISSION_STEP = r"""proc sql;
+  create table work._wpct_admit as
+    select memname, varnum, name from dictionary.columns
+    where libname = 'WPCTCAP' and memname in (@MEMBERS@)
+    order by memname, varnum;
+quit;
+data _null_;
+  _wpct_bad = 0;
+  do _wpct_i = 1 to _wpct_n;
+    set work._wpct_admit point=_wpct_i nobs=_wpct_n;
+    if not nvalid(name, 'v7') then do;
+      _wpct_bad = _wpct_bad + 1;
+      putlog 'ERROR: (WPCT ODA) Column ' varnum 'of WPCTCAP.' memname 'has a name that is no V7 SAS name.';
+    end;
+  end;
+  if _wpct_bad = 0 then call symputx('wpct_oda_admit', '1', 'G');
+  else putlog 'ERROR: (WPCT ODA) The HEX16 job halts before it names any column. Column names of its tables that are no V7 SAS names: ' _wpct_bad +(-1) '.';
+  stop;
+run;
+proc datasets library=work memtype=data nolist nodetails;
+  delete _wpct_admit;
+quit;
+"""
+
+
+def _admission_code(tables: Sequence[str]) -> str:
+    """``_ADMISSION_STEP`` over ``tables``, each a member name the generated SAS code can hold."""
+    if not tables or not all(qualify.is_sas_name(table) for table in tables):
+        raise _refuse("a table of the HEX16 job has a name the generated SAS code cannot hold")
+    return _ADMISSION_STEP.replace("@MEMBERS@", ", ".join(f"'{t.upper()}'" for t in tables))
+
+
+def _declared_columns(role: str) -> str:
+    """The ``names=``, ``types=`` and ``extra=`` arguments of a table of ``REFERENCE_TABLES[role]``.
+
+    The names are the entry's declared columns, the only column names the HEX16 job's code takes
+    from anywhere but a checked table (``extra=1``, XPX and InvXPX). Each must be a V7 SAS name,
+    unique ignoring case, with the file key among them; otherwise no code is generated.
+    """
+    spec = _spec(role)
+    names = [column.name for column in spec.columns]
+    upper = [name.upper() for name in names]
+    if (
+        not all(qualify.is_sas_name(name) for name in names)
+        or len(set(upper)) != len(upper)
+        or not {name.upper() for name in spec.key} <= set(upper)
+    ):
+        raise _refuse(f"REFERENCE_TABLES declares {role} columns the generated SAS code cannot name")
+    types = " ".join("N" if column.type == "num" else "C" for column in spec.columns)
+    return f"names={' '.join(names)}, types={types}, extra={int(spec.extra_numeric)}"
+
 
 def _pinned_replica(macros: str) -> str:
     """``macros`` with the replica's placeholders filled from ``qualify``'s pinned fit: the pattern
@@ -1773,19 +2344,25 @@ def _hex16_job_code(
     record, it hashes every output of ``_hex16_job_outputs`` with the SAS-side SHA-256 method
     ``sha256`` the capability probe proved, one ``SHA256 <n>=`` record each (AAP 0.5.4); without
     a proven method no output can be verified, and the downloads are refused.
+
+    Every column it names is a declared one of ``REFERENCE_TABLES`` (:func:`_declared_columns`),
+    or an XPX or InvXPX design column checked in SAS before use, and ``_ADMISSION_STEP`` first
+    checks every column name of its tables, halting the job on one that is no V7 SAS name.
     """
     hexdir = f"{_sas_path(attempt_remote)}/hex16"
     final = role == "final"
+    tables = _FINAL_TABLES if final else _BASELINE_TABLES
     parts = [_pinned_replica(_HEX16_MACROS.replace("@PROGRAM@", PROGRAM))]
     if final:
         for paramcd, atptn in qualify.STRATA:
             parts.append(f"%wpct_oda_replica(paramcd={paramcd}, atptn={int(atptn)})\n")
         parts.append(_DECODER_STEP)
-    for role_name, table, _stratum in _FINAL_TABLES if final else _BASELINE_TABLES:
+    parts.append(_admission_code([table for _role, table, _stratum in tables]))
+    for role_name, table, _stratum in tables:
         keys = " ".join(_spec(role_name).key)
         parts.append(
             f"%wpct_oda_hex16(data=wpctcap.{table}, file={hexdir}/{_hex16_name(table)}, "
-            f"keys={keys})\n"
+            f"keys={keys}, {_declared_columns(role_name)})\n"
         )
     if final:
         parts.append(
@@ -1793,7 +2370,7 @@ def _hex16_job_code(
         )
         for table in _HEX16_JOB_CSV_TABLES:
             rows = _spec(table).expected_rows(cardinality)
-            parts.append(f"%wpct_oda_csv(table={table}, rows={rows})\n")
+            parts.append(f"%wpct_oda_csv(table={table}, rows={rows}, {_declared_columns(table)})\n")
         # A baseline's HEX16 job writes only the HEX16 files of its three tables: the column
         # catalog, like the replica, the decoder check and the CSVs, belongs to the final job.
         parts.append(_CATALOG_STEP.replace("@HEXDIR@", hexdir).replace("@COLUMNS@", _COLUMNS_CSV))
@@ -1965,21 +2542,46 @@ class _Transfer:
 class _Worker:
     """Runs one attempt's SAS work and records it below the attempt directory.
 
-    The parent supervises every operation through the event pipe; each operation is announced
-    before it starts and confirmed when it ends, so the parent can bound it.
+    ``spec`` is the job :func:`_worker_attempt` verified from the parent's descriptors, and
+    ``root`` and ``attempt`` are the work root and the attempt directory the parent passed as
+    descriptors; no directory is reopened by its path. The parent supervises every operation
+    through the event pipe; each operation is announced before it starts and confirmed when it
+    ends, so the parent can bound it.
     """
 
-    def __init__(self, spec: Mapping[str, Any], events: _Events, attempt: _Dir) -> None:
+    def __init__(
+        self, spec: Mapping[str, Any], events: _Events, root: _Dir, attempt: _Dir
+    ) -> None:
         self.spec = spec
         self.events = events
         self.role: str = spec["role"]
         self.redactor = _environment_redactor(spec["root"])
-        #: The attempt directory the parent passed as a descriptor, verified by _worker_attempt.
+        #: The work root and the attempt directory the parent passed as descriptors, verified by
+        #: _worker_attempt.
+        self.root = root
         self.attempt = attempt
         self.download = self.attempt.child(_DOWNLOAD)
         self.transfer = self.attempt.child(_TRANSFER)
         self.upload_dir = self.attempt.child(_UPLOAD)
-        self.source = self.attempt.child(_SOURCE)
+        #: The source/ bytes _worker_attempt verified against their blobs, by repository path
+        #: (empty for a probe), and an instrumented run's verified shipped log and listing (else
+        #: None). Every upload, the control and settings copies and the row counts are made from
+        #: these bytes; source/ is never read again, so a file replaced after the check is never
+        #: what SAS receives (AAP 0.4.3, 0.5.2).
+        self.sources: Mapping[str, bytes] = spec["sources"]
+        self.history: qualify.HistoricalReferences | None = spec["history"]
+        # The subject values every message (_Redactor.message) and record (_write_record) of the
+        # worker is guarded against: those of the verified source/ snapshot of advs.xpt or, for a
+        # probe, which uploads no data and keeps no snapshot, those of advs.xpt at HEAD that its
+        # parent holds too (_probe_subjects). Until they are established, no line of saspy's LOG
+        # is quoted (transfer_failed).
+        repo = RepoPaths.checkout()
+        subjects = (
+            _xpt_subjects(self.sources[_advs_relative(repo)])
+            if self.role != "probe"
+            else _probe_subjects(repo)
+        )
+        self.redactor = self.redactor.with_subjects(subjects or ())
         self.sas: Any = None
         self.setup_logs: list[str] = []
         self.counter = 0
@@ -2053,15 +2655,21 @@ class _Worker:
         failure's diagnostic: its cause and where the log is kept.
 
         saspy returns a transfer's ``LOG`` beside ``Success``; an exception returns none, so its
-        message stands in its place. The text is saved below ``download/`` and listed in
-        capture_result.json. A log holding the password is replaced by a note that it is withheld,
-        and a failure to keep the log is named instead, so the transfer's own failure still stands.
+        message, redacted and escaped to one line, stands in its place. The text is saved below
+        ``download/`` and listed in capture_result.json. A log holding the password is replaced by
+        a note that it is withheld, and a failure to keep the log is named instead, so the
+        transfer's own failure still stands. The cause is the text's first ERROR line, or else its
+        first line, shown through the output guard (:meth:`_Redactor.message`), which withholds a
+        line holding a secret, an identity or a subject value. While the worker's subject values
+        are not established, saspy's text is not quoted at all: the diagnostic says so and names
+        where that text is kept.
         """
         log = result.get("LOG") if isinstance(result, dict) else None
         if isinstance(log, str) and log.strip():
             body = self.redactor.text(log)
         elif error is not None:
-            body = self.redactor.message(f"{type(error).__name__}: {error}")
+            # Kept as raw evidence: redacted, never withheld; the cause shown below is guarded.
+            body = message_path(self.redactor.text(f"{type(error).__name__}: {error}"))
         else:
             body = "saspy returned no LOG"
         lines = [line.strip() for line in body.splitlines() if line.strip()] or [body]
@@ -2072,6 +2680,8 @@ class _Worker:
             cause = "its LOG held the SODA_PASSWORD value, so the LOG is withheld"
             data = f"{operation} failed\n{cause}\n".encode()
             kept = "a note of the withheld LOG is kept"
+        elif not self.redactor.subject_values:
+            cause = "its cause is not quoted, as no subject values were established to screen it"
         shown = self.redactor.message(cause)[:_TRANSFER_CAUSE_LIMIT]
         name = self.scratch(f"{PROGRAM}_transfer_failure.log")
         try:
@@ -2109,14 +2719,40 @@ class _Worker:
             raise _refuse(
                 f"the saspy configuration {_CONFIG_NAME} is refused: {'; '.join(problems)}"
             )
-        completed = subprocess.run(
-            [executable, "-version"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=_JAVA_SECONDS,
-            check=False,
-        )
-        output = (completed.stderr or completed.stdout).decode("utf-8", "replace").splitlines()
+        # java runs in a session of its own, so its deadline kills its whole process group, a child
+        # left holding the output pipes included. A refusal names the check, never the path.
+        try:
+            process = subprocess.Popen(
+                [executable, "-version"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            cause = f": {exc.strerror}" if exc.strerror else ""
+            raise _refuse(f"java -version could not be run{cause}") from None
+        try:
+            stdout, stderr = process.communicate(timeout=_JAVA_SECONDS)
+        except subprocess.TimeoutExpired:
+            if process.returncode is None:
+                # The leader is not reaped yet, so its pid still names this group alone.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+            left = ""
+            try:
+                process.wait(timeout=_JAVA_REAP_SECONDS)
+            except subprocess.TimeoutExpired:
+                left = "; it did not end on SIGKILL"
+            raise _refuse(
+                f"java -version did not finish within {_JAVA_SECONDS} seconds{left}"
+            ) from None
+        output = (stderr or stdout).decode("utf-8", "replace").splitlines()
         line = output[0].strip() if output else ""
         if not _java_supported(line):
             raise _refuse("java is older than 1.8.0_162, which SAS OnDemand needs")
@@ -2125,7 +2761,18 @@ class _Worker:
         self.events.emit(event="info", op="config", java_version=line)
 
     def connect(self) -> None:
+        """Open the session ``oda``; every flow has run :meth:`check_config` first.
+
+        ``SODA_IOM_HOST`` is recorded as ``iom_host_configured`` only here, after the configuration
+        check found it among the iomhost entries and before the session opens: in the worker's
+        record, which the parent merges into ``environment``, and on the event pipe, so a connect
+        that never ends still records the host it was configured for.
+        """
         import saspy
+
+        host = os.environ.get("SODA_IOM_HOST")
+        self.facts["iom_host_configured"] = host
+        self.events.emit(event="info", op="host", iom_host_configured=host)
 
         def open_session() -> Any:
             return saspy.SASsession(cfgname=_CONFIG_NAME)
@@ -2178,10 +2825,11 @@ class _Worker:
         assert self.oda_home is not None
         base = self.spec["basename"]
         parent = f"{self.oda_home}/{base}"
-        root = _Dir.open(self.spec["root"])
+        # A duplicate of the inherited root descriptor: the root is never reopened by its path.
+        root = _Dir(os.dup(self.root.fd), self.root.path)
         try:
             local_token = (
-                root.read(_TOKEN_FILE).decode("ascii", "replace").strip()
+                root.read(_TOKEN_FILE, limit=_TOKEN_LIMIT).decode("ascii", "replace").strip()
                 if root.exists(_TOKEN_FILE)
                 else ""
             )
@@ -2248,34 +2896,76 @@ class _Worker:
         self.counter += 1
         return f"{self.counter:03d}-{stem}"
 
-    def fetch(self, remote: str, label: str) -> bytes:
+    def fetch(self, remote: str, label: str, *, expected: int | None = None) -> bytes:
         """Download one SAS-side file into an anonymous memory file; return its bytes.
 
         saspy writes a download to a path, so it is given the ``/proc/self/fd`` path of a
         ``memfd_create`` file: the unscreened bytes never stand in a named file, and only
         :meth:`save`, after its password scan, writes them below the attempt.
+
+        The download is bounded by ``expected``, the size the file must have (an output's SAS-side
+        size measured just before; for an upload read back, the length uploaded), or else by the
+        size limit of its kind (:func:`_size_limit`); an ``expected`` size over that limit is
+        refused before anything is transferred. saspy writes the memory file from this process,
+        so the bound holds while it writes: the download runs under a soft file-size limit of the
+        bound (:func:`_download_write_limit`, never below ``_DOWNLOAD_WRITE_FLOOR``) with SIGXFSZ
+        ignored (:func:`_within_write_limit`). A download that grows past that limit stops there,
+        with the memory file never larger, and is refused naming the file and the limit. Once
+        saspy returns, the memory file's size is taken before a byte of it is read, and at most
+        one byte past the bound is ever read, so a download larger than its bound is refused
+        without being held.
         """
+        limit = _size_limit(Path(remote).name)
+        if expected is not None and expected > limit:
+            raise _refuse(
+                f"the SAS-side file of {label} holds {expected} bytes, more than its size limit of "
+                f"{limit}, so it is not downloaded"
+            )
+        bound, what = (
+            (limit, f"its size limit of {limit}")
+            if expected is None
+            else (expected, f"its SAS-side size of {expected}")
+        )
         memfd_create = getattr(os, "memfd_create", None)
         if memfd_create is None:
             raise _refuse(
                 "this platform has no memfd_create, so a download cannot be kept out of named files"
             )
+        written_limit = _download_write_limit(bound)
         descriptor = memfd_create("wpct-download", os.MFD_CLOEXEC)
         try:
             try:
                 result = self.op(
-                    f"download:{label}", self.sas.download, f"/proc/self/fd/{descriptor}", remote
+                    f"download:{label}",
+                    _within_write_limit,
+                    written_limit,
+                    self.sas.download,
+                    f"/proc/self/fd/{descriptor}",
+                    remote,
                 )
             except Exception as exc:
                 self.transfer_failed(f"download:{label}", error=exc)
+                if isinstance(exc, OSError) and exc.errno == errno.EFBIG:
+                    raise _refuse(
+                        f"the download of {label} was stopped at its write limit of "
+                        f"{written_limit} bytes"
+                    ) from exc
                 raise
             if not isinstance(result, dict) or not result.get("Success"):
                 cause = self.transfer_failed(f"download:{label}", result)
                 raise _refuse(f"the download of {label} failed: {cause}")
+            size = os.fstat(descriptor).st_size
+            if size > bound:
+                raise _refuse(f"the download of {label} holds {size} bytes, more than {what}")
             os.lseek(descriptor, 0, os.SEEK_SET)
-            chunks = []
-            while chunk := os.read(descriptor, 1 << 20):
+            chunks, held = [], 0
+            while held <= bound and (
+                chunk := os.read(descriptor, min(1 << 20, bound + 1 - held))
+            ):
                 chunks.append(chunk)
+                held += len(chunk)
+            if held > bound:
+                raise _refuse(f"the download of {label} grew past {what} while it was read")
             return b"".join(chunks)
         finally:
             os.close(descriptor)
@@ -2323,14 +3013,23 @@ class _Worker:
         comes from the method the capability probe proved on the first upload. Whenever that method
         is not HASHING_FILE, each file is also downloaded back and hashed locally (AAP 0.5.2); when
         no SAS-side method works, that digest is the only check. A mismatch, or a file the proven
-        method cannot hash, is refused.
+        method cannot hash, is refused. Every file is scanned for the ``SODA_PASSWORD`` value
+        before the first transfer file is written, and a hit withholds it and uploads nothing.
         """
+        for label, data, _remote in files:
+            if self.redactor.password_hit(data):
+                raise _refuse(
+                    f"the transfer file of {label} holds the SODA_PASSWORD value and is withheld"
+                )
         for label, data, remote in files:
             transfer = _Transfer(label, remote, _sha256(data), len(data), None, None, "")
             name = self.scratch(Path(remote).name)
             self.transfer.create(name, data)
             try:
-                if _sha256(self.transfer.read(name)) != transfer.sha256:
+                read_back = self.transfer.read(
+                    name, shown=f"the transfer file of {label}", limit=len(data)
+                )
+                if _sha256(read_back) != transfer.sha256:
                     raise _refuse(f"the transfer file of {label} differs from the bytes hashed")
                 try:
                     result = self.op(
@@ -2359,7 +3058,7 @@ class _Worker:
                 )
             if self.sas_sha256 != _HASHING_FILE:
                 transfer.downloaded_sha256 = _sha256(
-                    self.fetch(transfer.remote, f"verify:{transfer.name}")
+                    self.fetch(transfer.remote, f"verify:{transfer.name}", expected=transfer.bytes)
                 )
             transfer.method = self.sas_sha256 or _DOWNLOADED_BACK
             transfer.remote_sha256 = transfer.downloaded_sha256 if digest is None else digest
@@ -2386,6 +3085,10 @@ class _Worker:
         the HEX16 job recorded for the files it wrote (AAP 0.5.4): each present file it names must
         carry one equal to its SAS-side digest, and a file absent at download must carry none. Any
         disagreement with the local bytes is refused.
+
+        The SAS-side sizes also admit the downloads before any is made: a file over the size limit
+        of its kind (:func:`_size_limit`), or files that would take the attempt's recorded files
+        past ``_ATTEMPT_LIMIT``, refuse them all, and each download is bounded by its size.
         """
         sizes = self.remote_sizes([remote for _, remote in wanted])
         present = [
@@ -2393,6 +3096,23 @@ class _Worker:
             for (name, remote), size in zip(wanted, sizes, strict=True)
             if size is not None
         ]
+        oversized = [
+            f"{name} ({size} bytes, limit {_size_limit(name)})"
+            for name, _, size in present
+            if size > _size_limit(name)
+        ]
+        if oversized:
+            raise _refuse(
+                "nothing is downloaded, as SAS-side files exceed their size limits: "
+                + ", ".join(oversized)
+            )
+        total = sum(entry["bytes"] for entry in self.files.values())
+        total += sum(size for _, _, size in present)
+        if total > _ATTEMPT_LIMIT:
+            raise _refuse(
+                f"the downloads would bring the attempt's files to {total} bytes, more than its "
+                f"limit of {_ATTEMPT_LIMIT}, so nothing is downloaded"
+            )
         if present and self.sas_sha256 is None:
             raise _refuse(
                 "no SAS-side SHA-256 method works in this session (neither HASHING_FILE nor "
@@ -2424,7 +3144,7 @@ class _Worker:
         if problems:
             raise _refuse("; ".join(problems))
         for (name, remote, size), digest in zip(present, digests, strict=True):
-            data = self.fetch(remote, name)
+            data = self.fetch(remote, name, expected=size)
             transfer = _Transfer(
                 name,
                 remote,
@@ -2490,11 +3210,21 @@ def _java_supported(line: str) -> bool:
 def _write_record(
     directory: _Dir, name: str, record: Mapping[str, Any], redactor: _Redactor
 ) -> None:
-    """Write a JSON record (mode 0600); one that would hold an identity or secret is withheld."""
+    """Write a JSON record (mode 0600); one that would hold an identity or secret, or a subject
+    value of ``redactor`` in any byte form (:meth:`_Redactor.subject_hits`), is withheld.
+
+    The subject guard is the last line behind the screening of every SAS text a record quotes
+    (:func:`_withheld`): a record that still holds a subject value is never written, and the
+    refusal counts the values without naming one.
+    """
     data = _json_bytes(record)
     hits = redactor.identity_hits(data)
     if hits:
         raise _refuse(f"{name} would hold {', '.join(hits)} and is withheld")
+    subjects = redactor.subject_hits(data)
+    if subjects:
+        held = qualify.count_phrase(subjects, "subject value")
+        raise _refuse(f"{name} would hold {held} and is withheld")
     directory.replace(name, data, _RECORD_MODE)
 
 
@@ -2511,10 +3241,12 @@ def _repo_folders() -> list[str]:
 
 
 def _repo_uploads(worker: _Worker) -> list[tuple[str, bytes, str]]:
-    """The 17 repository files, program first, as ``(label, bytes, remote path)``."""
+    """The 17 repository files, program first, as ``(label, bytes, remote path)``: the bytes
+    :func:`_worker_attempt` verified against their blobs (``worker.sources``), never ``source/``
+    read again."""
     relatives = [_PROGRAM_SAS, *_MACRO_SAS, _advs_relative(RepoPaths.checkout())]
     return [
-        (relative, _read_tree(worker.source, relative), worker.remote(f"repo/{relative}"))
+        (relative, worker.sources[relative], worker.remote(f"repo/{relative}"))
         for relative in relatives
     ]
 
@@ -2576,13 +3308,15 @@ def _worker_control(worker: _Worker) -> None:
     # control/pdf is the outputs_folder of the control copy, as the launcher creates <work>/pdf.
     worker.layout([*_repo_folders(), "control", "control/pdf"])
     assert worker.remote_attempt is not None
-    program = _read_tree(worker.source, _PROGRAM_SAS)
+    program = worker.sources[_PROGRAM_SAS]
     copy = _control_copy(program, worker.remote_attempt)
     problems = qualify.check_staged_diff(
         _copy_diff(program, copy, _CONTROL_SAS).decode("latin-1"), "control"
     )
     if problems:
         raise _refuse("the control copy is refused: " + "; ".join(problems))
+    if worker.redactor.password_hit(copy):
+        raise _refuse(f"{_UPLOAD}/{_CONTROL_SAS} holds the SODA_PASSWORD value and is withheld")
     worker.upload_dir.create(_CONTROL_SAS, copy)
     worker.upload_files(
         [*_repo_uploads(worker), ("control copy", copy, worker.remote(f"control/{_CONTROL_SAS}"))]
@@ -2600,12 +3334,20 @@ def _worker_control(worker: _Worker) -> None:
 
 
 def _worker_instrumented(worker: _Worker) -> None:
+    # The row counts the HEX16 job holds the tables to come from the bytes of the attempt's copy
+    # of the shipped log that _worker_attempt verified before the session opens, parsed as they
+    # were hashed, so an unverified or replaced copy uploads nothing.
+    if worker.history is None:
+        raise _refuse("the job of an instrumented run holds no verified copy of the shipped log")
+    cardinality = qualify.pinned_cardinality(history=worker.history)
     worker.check_config()
     worker.connect()
     worker.setup()
     worker.layout(_repo_folders())
     assert worker.remote_attempt is not None
-    settings = _settings_copy(_read_tree(worker.source, _LAUNCHER), worker.remote_attempt)
+    settings = _settings_copy(worker.sources[_LAUNCHER], worker.remote_attempt)
+    if worker.redactor.password_hit(settings):
+        raise _refuse(f"{_UPLOAD}/{_SETTINGS_SAS} holds the SODA_PASSWORD value and is withheld")
     worker.upload_dir.create(_SETTINGS_SAS, settings)
     worker.upload_files(
         [*_repo_uploads(worker), (_SETTINGS_LABEL, settings, worker.remote(_SETTINGS_SAS))]
@@ -2622,7 +3364,7 @@ def _worker_instrumented(worker: _Worker) -> None:
     code = _hex16_job_code(
         worker.remote_attempt,
         worker.role,
-        cardinality=qualify.pinned_cardinality(RepoPaths.checkout()),
+        cardinality=cardinality,
         sha256=worker.sas_sha256,
     )
     hex16_log = worker.submit("hex16", code)["LOG"]
@@ -2647,120 +3389,325 @@ _DESCRIPTOR = re.compile(r"[1-9][0-9]{0,8}")
 _REVISION = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 #: The roles a job spec may give each mode, as :func:`_role` assigns them.
 _MODE_ROLES = {"probe": ("probe",), "control": ("control",), "instrumented": ("baseline", "final")}
+#: The fields of the job spec the parent sends the worker (:func:`_job_spec`), and no others.
+_SPEC_FIELDS = (
+    "mode",
+    "role",
+    "attempt_id",
+    "revision",
+    "control_attempt_id",
+    "baseline_attempt_id",
+)
+#: The longest job spec: one write of at most ``PIPE_BUF`` bytes into an empty pipe is never split
+#: and never waits.
+_SPEC_LIMIT = select.PIPE_BUF
 
 
-def _worker_descriptors(arguments: Sequence[str]) -> tuple[int, int]:
-    """The attempt directory and event pipe descriptors the supervising parent passed.
+def _worker_descriptors(arguments: Sequence[str]) -> tuple[int, int, int, int]:
+    """The work root, attempt directory, job spec and event pipe descriptors the parent passed.
 
-    :func:`_supervise` starts the worker with exactly two inherited descriptors and no path: the
-    attempt directory it opened through the no-link walk, private to the current user, and the
-    write end of the event pipe. Any other argument list is refused.
+    :func:`_supervise` starts the worker with exactly four inherited descriptors and no path: the
+    work root :func:`_prepare_root` verified and the attempt directory created in it, both opened
+    through the no-link walk; the read end of the pipe holding the job spec, which the parent
+    wrote whole and closed before the spawn; and the write end of the event pipe. The root must be
+    a directory of the current user that its group and others cannot write, the attempt directory
+    private to the current user, and the two pipes distinct. Any other argument list, or a
+    descriptor of another kind, is refused, so no other start reaches the job.
     """
     entry = f"{_WORKER_FLAG} is started only by the driver's supervising parent"
-    if len(arguments) != 2 or not all(_DESCRIPTOR.fullmatch(argument) for argument in arguments):
-        raise _refuse(f"{entry}, with two inherited descriptor numbers")
-    attempt_fd, events_fd = (int(argument) for argument in arguments)
-    if attempt_fd == events_fd or min(attempt_fd, events_fd) < 3:
-        raise _refuse(f"{entry}: its two descriptors must differ, and neither may be 0, 1 or 2")
+    if len(arguments) != 4 or not all(_DESCRIPTOR.fullmatch(argument) for argument in arguments):
+        raise _refuse(f"{entry}, with four inherited descriptor numbers")
+    descriptors = tuple(int(argument) for argument in arguments)
+    root_fd, attempt_fd, spec_fd, events_fd = descriptors
+    if len(set(descriptors)) != len(descriptors) or min(descriptors) < 3:
+        raise _refuse(f"{entry}: its four descriptors must differ, and none may be 0, 1 or 2")
     try:
-        directory, events = os.fstat(attempt_fd), os.fstat(events_fd)
-        access = fcntl.fcntl(events_fd, fcntl.F_GETFL) & os.O_ACCMODE
+        root, directory, spec, events = (os.fstat(descriptor) for descriptor in descriptors)
+        spec_access = fcntl.fcntl(spec_fd, fcntl.F_GETFL) & os.O_ACCMODE
+        events_access = fcntl.fcntl(events_fd, fcntl.F_GETFL) & os.O_ACCMODE
     except OSError:
-        raise _refuse(f"{entry}: descriptor {attempt_fd} or {events_fd} is not open") from None
+        shown = ", ".join(str(descriptor) for descriptor in descriptors)
+        raise _refuse(f"{entry}: one of the descriptors {shown} is not open") from None
+    if (
+        not stat.S_ISDIR(root.st_mode)
+        or root.st_uid != os.getuid()
+        or root.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    ):
+        raise _refuse(
+            f"{entry}: descriptor {root_fd} is not a work root of the current user that no one "
+            "else can write"
+        )
     if (
         not stat.S_ISDIR(directory.st_mode)
         or directory.st_uid != os.getuid()
         or stat.S_IMODE(directory.st_mode) & 0o077
     ):
         raise _refuse(f"{entry}: descriptor {attempt_fd} is not a private attempt directory")
-    if not stat.S_ISFIFO(events.st_mode) or access == os.O_RDONLY:
+    if not stat.S_ISFIFO(spec.st_mode) or spec_access != os.O_RDONLY:
+        raise _refuse(f"{entry}: descriptor {spec_fd} is not the read end of a pipe")
+    if not stat.S_ISFIFO(events.st_mode) or events_access == os.O_RDONLY:
         raise _refuse(f"{entry}: descriptor {events_fd} is not the write end of a pipe")
-    for descriptor in (attempt_fd, events_fd):
+    if (spec.st_dev, spec.st_ino) == (events.st_dev, events.st_ino):
+        raise _refuse(f"{entry}: descriptors {spec_fd} and {events_fd} are ends of one pipe")
+    for descriptor in descriptors:
         os.set_inheritable(descriptor, False)
-    return attempt_fd, events_fd
+    return root_fd, attempt_fd, spec_fd, events_fd
 
 
-def _worker_attempt(attempt_fd: int) -> tuple[dict[str, Any], _Dir]:
-    """The job spec of the inherited attempt directory, and that directory bound to its path.
+def _read_spec(descriptor: int) -> dict[str, Any]:
+    """The job spec on the pipe ``descriptor``, read to its end; the descriptor is closed.
 
-    The spec is not trusted: before any session is opened, it must name this very directory as
-    ``<root>/<attempt_id>`` below a work root that :func:`_prepare_root` verifies; the attempt's
-    capture_result.json must show the parent running this attempt, with no worker result yet; and
-    every repository file the worker uploads must equal its blob at the bound revision (AAP 0.4.3).
+    The parent writes the whole spec and closes its end before the worker starts, so the pipe
+    already holds all of it: a read that would wait means another writer holds the pipe and is
+    refused, never waited for, as is a spec longer than ``_SPEC_LIMIT`` bytes or one that is not a
+    JSON object of exactly the fields of ``_SPEC_FIELDS`` naming a mode of ``_WORKER_FLOWS``.
     """
-    attempt = _Dir(attempt_fd, "the inherited attempt directory")
-    spec = json.loads(attempt.read(_JOB_SPEC))
-    if not isinstance(spec, dict) or spec.get("mode") not in _WORKER_FLOWS:
-        raise _refuse(f"{_JOB_SPEC} is not a job spec of the driver")
-    mode, root, attempt_id = spec["mode"], spec.get("root"), spec.get("attempt_id")
-    _validate_id(attempt_id, f"the attempt identifier of {_JOB_SPEC}")
+    chunks: list[bytes] = []
+    size = 0
+    try:
+        os.set_blocking(descriptor, False)
+        while True:
+            try:
+                chunk = os.read(descriptor, _SPEC_LIMIT + 1 - size)
+            except BlockingIOError:
+                raise _refuse(
+                    "the job spec pipe is still open for writing; the supervising parent closes "
+                    "it before the worker starts"
+                ) from None
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > _SPEC_LIMIT:
+                raise _refuse(f"the job spec is longer than {_SPEC_LIMIT} bytes")
+    finally:
+        os.close(descriptor)
+    try:
+        spec = json.loads(b"".join(chunks).decode("ascii"))
+    except (ValueError, RecursionError):
+        spec = None
     if (
-        not isinstance(root, str)
-        or not os.path.isabs(root)
-        or os.path.normpath(root) != root
-        or spec.get("attempt_dir") != f"{root}/{attempt_id}"
-        or spec.get("basename") != Path(root).name
-        or spec.get("role") not in _MODE_ROLES[mode]
+        not isinstance(spec, dict)
+        or sorted(spec) != sorted(_SPEC_FIELDS)
+        or not isinstance(spec["mode"], str)
+        or spec["mode"] not in _WORKER_FLOWS
     ):
-        raise _refuse(f"{_JOB_SPEC} does not name its attempt below a work root")
-    record = spec.get("record")
-    running = json.loads(attempt.read(_CAPTURE_RESULT))
-    expected = {"attempt_id": attempt_id, "mode": mode, "role": spec["role"]}
+        raise _refuse("the job spec on its pipe is not one of the driver's")
+    return spec
+
+
+def _inherited_root(descriptor: int, repo: RepoPaths) -> _Dir:
+    """The inherited work root, under the path the kernel names its descriptor by.
+
+    The path is read from ``/proc/self/fd``, never walked: it only redacts as ``<WORK_ROOT>``,
+    gives the SAS-side folder its name and roots the paths saspy is given. As
+    :func:`_prepare_root` requires, it must be absolute and normalised, its basename must match
+    the attempt pattern, and it must lie outside the checkout, and the checkout outside it; a
+    removed root, which the kernel names with a ``(deleted)`` suffix, fails the basename.
+    """
+    try:
+        path = os.readlink(f"/proc/self/fd/{descriptor}")
+    except OSError:
+        raise _refuse("the inherited work root has no path in /proc/self/fd") from None
+    named = Path(path)
+    checkout = repo.repo_root.resolve()
     if (
-        not isinstance(record, dict)
-        or not isinstance(running, dict)
-        or running.get("status") != "running"
-        or any(
-            record.get(key) != value or running.get(key) != value
-            for key, value in expected.items()
+        not os.path.isabs(path)
+        or os.path.normpath(path) != path
+        or not _ATTEMPT_ID.fullmatch(named.name)
+        or _inside(named, checkout)
+        or _inside(checkout, named)
+    ):
+        raise _refuse(
+            "the inherited work root is not a directory outside the checkout whose basename "
+            "names its SAS-side folder"
         )
-        or attempt.exists(_WORKER_RESULT)
-    ):
-        raise _refuse(f"attempt {attempt_id} is not an attempt the parent is running")
+    return _Dir(descriptor, path)
+
+
+def _admitted_sources(
+    source: _Dir, revision: str, *, instrumented: bool, owner: str
+) -> tuple[dict[str, bytes], qualify.HistoricalReferences | None]:
+    """The worker's admission of the attempt's ``source/`` snapshot, held as ``source``.
+
+    Returns the bytes of every file a run uploads or copies, by repository path (the program, the
+    15 macros and advs.xpt, and for an instrumented run the committed launcher), and for an
+    instrumented run its shipped log and listing (:func:`_verified_history`), else None. Each file
+    is read once through the held descriptor and must equal its blob at ``revision``; the bytes
+    returned are the bytes hashed.
+
+    Raises:
+        InputDataError: A file is unreadable, over its size limit or not its blob at ``revision``.
+    """
     repo = RepoPaths.checkout()
-    if not os.path.lexists(root):
-        raise _refuse(f"the work root of {_JOB_SPEC} does not exist")
-    with _prepare_root(root, repo) as verified:
-        placed = os.stat(attempt_id, dir_fd=verified.fd, follow_symlinks=False)
+    wanted = [_PROGRAM_SAS, *_MACRO_SAS, _advs_relative(repo)]
+    if instrumented:
+        wanted.append(_LAUNCHER)
+    files: dict[str, bytes] = {}
+    for relative in wanted:
+        data = _read_tree(source, relative)
+        blob = qualify.blob_sha256(revision, relative, repo.repo_root)
+        if blob is None or _sha256(data) != blob:
+            raise _refuse(f"{_SOURCE}/{relative} is not its blob at the bound revision")
+        files[relative] = data
+    history = (
+        _verified_history(functools.partial(_read_tree, source), revision, owner)
+        if instrumented
+        else None
+    )
+    return files, history
+
+
+def _worker_attempt(
+    root_fd: int, attempt_fd: int, spec_fd: int
+) -> tuple[dict[str, Any], _Dir, _Dir]:
+    """The verified job of the inherited descriptors: the job, the work root and the attempt.
+
+    The job spec on the pipe (:func:`_read_spec`) is not proof that the parent ran its preflight,
+    so before any session the worker establishes it again (AAP 0.4.3, 0.5.5):
+
+    - the spec must describe one run of its mode: its role, its revision (none for a probe), a
+      control only for an instrumented run and a baseline only for the final capture;
+    - the parent's preconditions: the SAS OnDemand variables, ``~/.authinfo``, the pins and, but
+      for a probe, every bound file equal to its blob at ``HEAD``, which must be the spec's
+      revision;
+    - the work root under its kernel path (:func:`_inherited_root`), and the attempt directory as
+      the entry ``attempt_id`` of that root, compared by device and inode through the root
+      descriptor, so no path is walked;
+    - capture_result.json must show the parent running this very attempt (identifier, mode, role,
+      revision and bound attempts), with no worker result yet;
+    - but for a probe, every repository file in ``source/`` must equal its blob at the revision,
+      and the inputs the record holds must be their digests (:func:`_admitted_sources`);
+    - an instrumented run binds its control, and the final capture its baseline, again through the
+      root descriptor (:func:`_bind_control`, :func:`_bind_baseline`); the session must then share
+      the control's environment.
+
+    The job holds what the worker needs, all of it established here: the spec's mode, role and
+    identifier, the root's path and basename, the running record the worker's checkpoints
+    continue, the control's environment (None but for an instrumented run), and the admitted
+    ``source/`` bytes (``sources``, by repository path, empty for a probe) with an instrumented
+    run's shipped log and listing (``history``, else None). The worker uploads, copies and parses
+    exactly those bytes and never reads ``source/`` again, so what reaches SAS is what was
+    verified (AAP 0.4.3, 0.5.2).
+    """
+    spec = _read_spec(spec_fd)
+    mode, role, revision = spec["mode"], spec["role"], spec["revision"]
+    attempt_id = _validate_id(spec["attempt_id"], "the attempt identifier of the job spec")
+    control_id, baseline_id = spec["control_attempt_id"], spec["baseline_attempt_id"]
+    instrumented = mode == "instrumented"
+    if (
+        role not in _MODE_ROLES[mode]
+        or (revision is None) != (mode == "probe")
+        or not (revision is None or (isinstance(revision, str) and _REVISION.fullmatch(revision)))
+        or (control_id is None) == instrumented
+        or (baseline_id is None) != (role != "final")
+    ):
+        raise _refuse("the job spec does not describe one run of its mode")
+    for bound in (control_id, baseline_id):
+        if bound is not None:
+            _validate_id(bound, "a bound attempt identifier of the job spec")
+    _require_environment(_REQUIRED_ENV)
+    _check_authinfo()
+    repo = RepoPaths.checkout()
+    _check_pins(repo)
+    if revision is not None and _bind_to_head(repo) != revision:
+        raise _refuse("HEAD is no longer the revision the parent bound the capture code to")
+    root = _inherited_root(root_fd, repo)
+    try:
+        placed = os.stat(attempt_id, dir_fd=root_fd, follow_symlinks=False)
+    except OSError:
+        raise _refuse(f"the inherited work root holds no attempt {attempt_id}") from None
     held = os.fstat(attempt_fd)
     if (placed.st_dev, placed.st_ino) != (held.st_dev, held.st_ino):
         raise _refuse(f"the inherited attempt directory is not {attempt_id} of its work root")
-    if mode != "probe":
-        revision = record.get("git_sha_tested")
-        if not isinstance(revision, str) or not _REVISION.fullmatch(revision):
-            raise _refuse(f"{_JOB_SPEC} names no bound revision of the capture code")
-        wanted = [_PROGRAM_SAS, *_MACRO_SAS, _advs_relative(repo)]
-        if mode == "instrumented":
-            wanted.append(_LAUNCHER)
+    attempt = _Dir(attempt_fd, root.join(attempt_id))
+    try:
+        # The parent writes the record 0600; one another user could have written or one past the
+        # metadata limit is refused before a byte of it is read.
+        running = json.loads(
+            attempt.read(
+                _CAPTURE_RESULT,
+                shown=f"the {_CAPTURE_RESULT} of attempt {attempt_id}",
+                private=True,
+                limit=_METADATA_LIMIT,
+            )
+        )
+    except (FileNotFoundError, ValueError, RecursionError):
+        running = None
+    expected = {
+        "attempt_id": attempt_id,
+        "mode": mode,
+        "role": role,
+        "git_sha_tested": revision,
+        "control_attempt_id": control_id,
+        "baseline_attempt_id": baseline_id,
+    }
+    if (
+        not isinstance(running, dict)
+        or running.get("status") != "running"
+        or any(running.get(key) != value for key, value in expected.items())
+        or attempt.exists(_WORKER_RESULT)
+    ):
+        raise _refuse(f"attempt {attempt_id} is not an attempt the parent is running")
+    environment = None
+    files: dict[str, bytes] = {}
+    history: qualify.HistoricalReferences | None = None
+    if revision is not None:
         with attempt.child(_SOURCE) as source:
-            for relative in wanted:
-                blob = qualify.blob_sha256(revision, relative, repo.repo_root)
-                if blob is None or _sha256(_read_tree(source, relative)) != blob:
-                    raise _refuse(f"{_SOURCE}/{relative} is not its blob at the bound revision")
-    attempt.path = spec["attempt_dir"]
-    return spec, attempt
+            files, history = _admitted_sources(
+                source, revision, instrumented=instrumented, owner=f"attempt {attempt_id}"
+            )
+        inputs = _input_digests(files, repo)
+        if instrumented:
+            inputs["launcher_sha256"] = _sha256(files[_LAUNCHER])
+        if running.get("inputs") != inputs:
+            raise _refuse(f"the inputs of {_CAPTURE_RESULT} are not the digests of {_SOURCE}/")
+        if instrumented:
+            control = _bind_control(root, control_id, inputs)
+            try:
+                if baseline_id is not None:
+                    baseline, _diff = _bind_baseline(
+                        root, baseline_id, control, inputs, revision, repo
+                    )
+                    baseline.close()
+                environment = _expected_environment(control)
+            finally:
+                control.close()
+    job = {
+        "mode": mode,
+        "role": role,
+        "attempt_id": attempt_id,
+        "root": root.path,
+        "basename": Path(root.path).name,
+        "record": running,
+        "expected_environment": environment,
+        "sources": files,
+        "history": history,
+    }
+    return job, root, attempt
 
 
 def _worker_main(arguments: Sequence[str]) -> int:
     """The worker process: run the attempt's SAS work, always closing the session.
 
-    It runs only on the descriptors :func:`_supervise` passes (:func:`_worker_descriptors`) and a
-    job spec :func:`_worker_attempt` has verified. A refusal before the work starts is one
-    redacted line on stderr with exit 2, and is reported on the event pipe once that is verified.
+    It runs only on the four descriptors :func:`_supervise` passes (:func:`_worker_descriptors`)
+    and only the job :func:`_worker_attempt` has verified from them; it reads no job from a file.
+    A refusal before the work starts is one redacted line on stderr with exit 2, and is reported
+    on the event pipe once that is verified.
     """
     redactor = _environment_redactor()
     try:
-        attempt_fd, events_fd = _worker_descriptors(arguments)
+        root_fd, attempt_fd, spec_fd, events_fd = _worker_descriptors(arguments)
     except Exception as exc:  # noqa: BLE001 - one redacted line, never a traceback
-        sys.stderr.write(f"oda_driver: error: {redactor.message(exc)}\n")
+        _say(redactor, exc, prefix="oda_driver: error: ", error=True)
         return EXIT_REFUSED
     events = _Events(events_fd)
     try:
-        spec, attempt = _worker_attempt(attempt_fd)
-        worker = _Worker(spec, events, attempt)
+        spec, root, attempt = _worker_attempt(root_fd, attempt_fd, spec_fd)
+        worker = _Worker(spec, events, root, attempt)
     except BaseException as exc:  # noqa: BLE001 - every failure is reported on the pipe
         message = redactor.message(f"{type(exc).__name__}: {exc}")
-        sys.stderr.write(f"oda_driver: error: {message}\n")
+        _say(redactor, message, prefix="oda_driver: error: ", error=True)
         try:
             events.emit(event="error", message=message)
         except OSError:
@@ -2801,7 +3748,8 @@ class _Supervision:
     operations: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     info: dict[str, Any] = field(default_factory=dict)
-    #: The session home the worker announced; it only redacts worker.log and is never recorded.
+    #: The session home the worker announced; it redacts worker.log and, once supervision ends,
+    #: every later record and line of the parent (:func:`_execute`), and is never recorded.
     oda_home: str | None = None
     #: worker.log would have held an identity or the password, so it was withheld (exit 2).
     log_withheld: bool = False
@@ -2825,6 +3773,19 @@ _PR_SET_CHILD_SUBREAPER = 36
 _PR_GET_CHILD_SUBREAPER = 37
 #: The most worker stdout and stderr held in memory for worker.log, in bytes.
 _WORKER_OUTPUT_LIMIT = 1 << 22
+#: The most worker output one wakeup of the watch reads, in bytes, so a worker that writes without
+#: pause never keeps the watch from its events and its deadline.
+_OUTPUT_READ_LIMIT = 1 << 20
+#: The longest the parent reads the output left in the pipe once the worker's tree is stopped.
+_DRAIN_SECONDS = 1.0
+#: The longest event record the parent reads, in bytes; a longer one is an unreadable event.
+_EVENT_LIMIT = 1 << 16
+#: The most bytes of event records whose operations, errors and facts the parent keeps; a later
+#: record still moves the deadlines, but its content is only counted.
+_EVENTS_KEPT_LIMIT = 1 << 22
+#: The most scans of ``/proc`` one signal of the worker's tree makes for members a member started
+#: after the scan before (:meth:`_WorkerTree.signal`).
+_SIGNAL_SCANS = 4
 
 
 @dataclass(frozen=True)
@@ -2862,31 +3823,44 @@ def _processes() -> dict[int, _Process]:
     return table
 
 
-def _send(target: _Process, sig: int) -> None:
-    """Send ``sig`` to ``target`` only while its pid still names it.
+def _pidfds_supported() -> bool:
+    """Whether this system can signal a process through a pidfd (Linux 5.3 on)."""
+    try:
+        handle = os.pidfd_open(os.getpid())
+    except (AttributeError, OSError):
+        return False
+    try:
+        signal.pidfd_send_signal(handle, 0)
+    except (AttributeError, OSError):
+        return False
+    finally:
+        os.close(handle)
+    return True
 
-    A pidfd pins the process its pid names when it is opened, and an equal start time proves that
-    process is ``target``; without pidfd support the start-time check alone binds the pid.
+
+def _send(target: _Process, sig: int) -> None:
+    """Send ``sig`` to ``target`` through a pidfd, and only when that pidfd holds ``target``.
+
+    A pidfd refers to the one process its pid named when it was opened, whatever becomes of the
+    pid later. A start time read after the open that equals ``target``'s therefore proves the pidfd
+    holds ``target``, and the signal sent through it can reach no other process: no pid number is
+    ever signalled. A target that has ended, whose pid names another process by now, or for which
+    no pidfd can be opened (too many open descriptors) is not signalled; a later signal of the
+    teardown looks for it again, and one left at the teardown deadline is a survivor.
     """
     try:
-        handle: int | None = os.pidfd_open(target.pid)
-    except ProcessLookupError:
+        handle = os.pidfd_open(target.pid)
+    except OSError:
         return
-    except (AttributeError, OSError):
-        handle = None
     try:
         current = _process(target.pid)
         if current is None or current.start != target.start:
             return
-        if handle is None:
-            os.kill(target.pid, sig)
-        else:
-            signal.pidfd_send_signal(handle, sig)
+        signal.pidfd_send_signal(handle, sig)
     except (ProcessLookupError, PermissionError):
         pass
     finally:
-        if handle is not None:
-            os.close(handle)
+        os.close(handle)
 
 
 class _WorkerTree:
@@ -2898,17 +3872,38 @@ class _WorkerTree:
     orphaned by the end of its parent is re-parented to the driver instead of init, so it stays
     reachable. The members are every child the driver gained after the tree opened (the worker
     and those orphans) and their descendants by the parent links of ``/proc``. Processes are named
-    by pid and start time, never by name, and only members and their process groups are signalled.
-    The driver is single-threaded, so no other code of it starts a child while a tree is open.
+    by pid and start time, never by name.
+
+    Only what the driver holds is signalled (:meth:`signal`): every member through a pidfd bound
+    to it (:func:`_send`), and one process group, the worker's, only while the worker pins its
+    number. The worker leads that group from its spawn (``start_new_session``; a session leader
+    cannot leave its group), and the number a process leads names no other group before that
+    process is reaped. Only the driver reaps its child, so while the worker is its unreaped child,
+    running or exited, and still the process its spawn recorded, the number names the worker's
+    group. No other group number is signalled, the Java client's included: nothing the driver
+    holds keeps such a number from naming another group by the time the signal is sent. A tree
+    opens only where pidfds and the subreaper setting are supported, and while it is open SIGCHLD
+    takes its default action, so the kernel reaps no child of the driver. The driver is
+    single-threaded, so no other code of it starts or reaps a child while a tree is open.
     """
 
     def __init__(self) -> None:
         self.owner = os.getpid()
         self.process: subprocess.Popen | None = None
+        #: The worker as ``/proc`` showed it when it was spawned (:meth:`_pinned_group`).
+        self.worker: _Process | None = None
         #: The one teardown of the tree, as monotonic times set when it starts: when SIGKILL is due
         #: and when reaping ends. A later stop, sweep or close keeps them, so the stop, the sweep
         #: and the close together never wait past that one deadline (AAP 0.5.5).
         self.teardown: tuple[float, float] | None = None
+        #: Whether the tree changed an ignored SIGCHLD to its default action, to be undone at close.
+        self.sigchld_ignored = False
+        if not _pidfds_supported():
+            raise _refuse(
+                "the driver cannot signal a process through a pidfd (Linux pidfd_open and "
+                "pidfd_send_signal), so no signal of a deadline could be bound to the process "
+                "it is meant for"
+            )
         try:
             self.libc = ctypes.CDLL(None, use_errno=True)
             previous = ctypes.c_int(0)
@@ -2924,6 +3919,15 @@ class _WorkerTree:
                 "so no deadline could reach the SAS client saspy starts in a session of its own"
             )
         self.previous = previous.value
+        if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+            try:
+                signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            except ValueError as exc:  # a handler can be set only in the main thread
+                self.close()
+                raise _refuse(
+                    f"the driver cannot take SIGCHLD while it supervises the worker: {exc}"
+                ) from exc
+            self.sigchld_ignored = True
         try:
             self.foreign = {
                 (child.pid, child.start)
@@ -2936,7 +3940,25 @@ class _WorkerTree:
 
     def spawn(self, argv: Sequence[str], **options: Any) -> subprocess.Popen:
         self.process = subprocess.Popen(argv, **options)
+        # Popen returns once the worker runs its program, and the driver has not reaped it, so
+        # its pid names the worker here.
+        self.worker = _process(self.process.pid)
         return self.process
+
+    def _pinned_group(self) -> int | None:
+        """The worker's process group number while the worker pins it: the worker is the driver's
+        child, not reaped yet (``waitid`` with ``WNOWAIT`` finds it running or exited), still the
+        process its spawn recorded and the leader of its group; None otherwise."""
+        if self.process is None or self.worker is None or self.process.returncode is not None:
+            return None
+        try:
+            os.waitid(os.P_PID, self.worker.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return None
+        current = _process(self.worker.pid)
+        if current is None or current != self.worker or current.pgrp != current.pid:
+            return None
+        return current.pgrp
 
     def members(self) -> list[_Process]:
         """Every process of the tree now, the exited but unreaped included."""
@@ -2958,16 +3980,28 @@ class _WorkerTree:
         return sorted(found.values(), key=lambda member: member.pid)
 
     def signal(self, sig: int) -> None:
-        """Send ``sig`` to the process group of every member, then to every member."""
-        members = self.members()
-        own = os.getpgrp()
-        for group in sorted({member.pgrp for member in members if member.pgrp > 1} - {own}):
+        """Send ``sig`` to the worker's process group while the worker pins it, then to every
+        member through a pidfd (:func:`_send`). ``/proc`` is scanned again after each round,
+        ``_SIGNAL_SCANS`` scans at most, until one finds no member that has not had ``sig``, so a
+        process a member started after a scan has it too."""
+        group = self._pinned_group()
+        if group is not None:
             try:
                 os.killpg(group, sig)
             except (ProcessLookupError, PermissionError):
                 pass
-        for member in members:
-            _send(member, sig)
+        signalled: set[tuple[int, int]] = set()
+        for _ in range(_SIGNAL_SCANS):
+            fresh = [
+                member
+                for member in self.members()
+                if (member.pid, member.start) not in signalled
+            ]
+            if not fresh:
+                return
+            for member in fresh:
+                _send(member, sig)
+                signalled.add((member.pid, member.start))
 
     def reap(self) -> None:
         """Reap every exited child of the driver in the tree: the worker through its Popen."""
@@ -3002,7 +4036,7 @@ class _WorkerTree:
         return self.teardown
 
     def stop(self) -> list[_Process]:
-        """SIGTERM to every member and its group, SIGKILL 30 s later to what is left, then reaping
+        """SIGTERM to the tree (:meth:`signal`), SIGKILL 30 s later to what is left, then reaping
         until 60 s after the SIGTERM (AAP 0.5.5); the members still left are returned. A stop once
         the teardown has started (after a sweep, or a stop an exception cut short) sends no second
         SIGTERM and keeps that teardown's times."""
@@ -3031,14 +4065,19 @@ class _WorkerTree:
         """Last step on every path out of supervision: SIGKILL any member left and reap it until the
         teardown ends, so after a stop or sweep close waits only for what is left of that teardown
         (nothing once it has ended), and alone it reaps for at most 30 s; then give the driver its
-        subreaper setting back."""
+        subreaper setting and an ignored SIGCHLD back."""
         try:
             if self.process is not None and self.members():
                 _, deadline = self._begin(0, _REAP_SECONDS)
                 self.signal(signal.SIGKILL)
                 self.settle(deadline)
         finally:
-            self.libc.prctl(_PR_SET_CHILD_SUBREAPER, self.previous, 0, 0, 0)
+            try:
+                self.libc.prctl(_PR_SET_CHILD_SUBREAPER, self.previous, 0, 0, 0)
+            finally:
+                if self.sigchld_ignored:
+                    self.sigchld_ignored = False
+                    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
 
 
 class _WorkerOutput:
@@ -3059,19 +4098,24 @@ class _WorkerOutput:
         self.skipping = False
         self.dropped = 0
 
-    def read(self) -> None:
-        """Read what the pipe holds now; the end of the stream closes it."""
+    def read(self) -> bool:
+        """Read at most ``_OUTPUT_READ_LIMIT`` bytes of what the pipe holds now; the end of the
+        stream closes it. True when that limit ended the read, so more may be waiting."""
+        taken = 0
         while self.open:
+            if taken >= _OUTPUT_READ_LIMIT:
+                return True
             try:
-                chunk = os.read(self.fd, 65536)
+                chunk = os.read(self.fd, min(65536, _OUTPUT_READ_LIMIT - taken))
             except BlockingIOError:
-                return
+                return False
             if not chunk:
                 self.open = False
                 if self.partial:
                     self._keep(self.partial)
                     self.partial = b""
-                return
+                return False
+            taken += len(chunk)
             parts = (self.partial + chunk).split(b"\n")
             self.partial = parts.pop()
             for part in parts:
@@ -3080,6 +4124,16 @@ class _WorkerOutput:
                 self.dropped += len(self.partial)
                 self.partial = b""
                 self.skipping = True
+        return False
+
+    def drain(self) -> None:
+        """Read what the pipe still holds once the worker's tree is stopped, never waiting for
+        more: at most ``_WORKER_OUTPUT_LIMIT`` bytes and ``_DRAIN_SECONDS``, so a writer that
+        outlived the tree cannot hold the run."""
+        end = time.monotonic() + _DRAIN_SECONDS
+        for _ in range(_WORKER_OUTPUT_LIMIT // _OUTPUT_READ_LIMIT):
+            if not self.read() or time.monotonic() >= end:
+                return
 
     def _keep(self, line: bytes) -> None:
         if self.skipping:
@@ -3101,6 +4155,79 @@ class _WorkerOutput:
             )
             kept += f"[{dropped}]\n".encode("ascii")
         return kept
+
+
+class _WorkerEvents:
+    """The worker's event pipe, read as records of one JSON object of at most ``_EVENT_LIMIT``
+    bytes each.
+
+    A longer record is never held whole: it is dropped once its unfinished part passes the limit,
+    with the rest of it up to its newline, and counted as unreadable, like a record that is not a
+    JSON object. What the parent keeps of the records (operations, errors and facts) stops at
+    ``_EVENTS_KEPT_LIMIT`` bytes of records (:meth:`admit`), and the records past it are counted.
+    """
+
+    def __init__(self, descriptor: int) -> None:
+        self.fd = descriptor
+        self.partial = b""
+        self.skipping = False
+        self.unreadable = 0
+        self.kept = 0
+        self.unkept = 0
+
+    def read(self) -> list[tuple[dict[str, Any], int]] | None:
+        """The records one read of the pipe completes, each with its size in bytes; None at the
+        end of the stream, where an unfinished record is left unread."""
+        chunk = os.read(self.fd, 65536)
+        if not chunk:
+            return None
+        parts = (self.partial + chunk).split(b"\n")
+        self.partial = parts.pop()
+        records = []
+        for part in parts:
+            if self.skipping:
+                self.skipping = False
+                continue
+            event = None
+            if len(part) <= _EVENT_LIMIT:
+                try:
+                    event = json.loads(part.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError, RecursionError):
+                    event = None
+            if isinstance(event, dict):
+                records.append((event, len(part)))
+            else:
+                self.unreadable += 1
+        if len(self.partial) > _EVENT_LIMIT:
+            if not self.skipping:
+                self.unreadable += 1
+            self.partial, self.skipping = b"", True
+        return records
+
+    def admit(self, size: int) -> bool:
+        """Whether the content of a record of ``size`` bytes is kept; one that is not is counted."""
+        if self.kept + size > _EVENTS_KEPT_LIMIT:
+            self.unkept += 1
+            return False
+        self.kept += size
+        return True
+
+    def problems(self) -> list[str]:
+        """One error line for the unreadable records and one for the records not kept."""
+        found = []
+        if self.unreadable:
+            found.append(
+                "the worker wrote " + qualify.count_phrase(self.unreadable, "unreadable event")
+            )
+        if self.unkept:
+            found.append(
+                qualify.count_phrase(
+                    self.unkept,
+                    "more worker event was not kept",
+                    "more worker events were not kept",
+                )
+            )
+        return found
 
 
 def _write_worker_log(
@@ -3189,76 +4316,98 @@ def _watch(
     job_seconds: int,
 ) -> None:
     """Follow the worker's events until it exits (``exit_code``) or a deadline expires
-    (``timed_out``), reading its output as it comes so the worker never blocks on a full pipe."""
-    buffer = b""
+    (``timed_out``), reading its output as it comes so the worker never blocks on a full pipe.
+
+    Each wakeup reads at most ``_OUTPUT_READ_LIMIT`` bytes of output and one read of the event
+    pipe, and the deadline is checked before every wakeup, so a worker that writes without pause
+    cannot hold the watch past its deadline. Event records are bounded as :class:`_WorkerEvents`
+    sets out; its count of unreadable records and of records not kept ends ``errors``."""
+    stream = _WorkerEvents(events)
     current: str | None = None
     last = "the start of the worker"
     deadline = time.monotonic() + _GAP_SECONDS
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            seen.timed_out = current or f"the gap after {last}"
-            return
-        watched = [events, output.fd] if output.open else [events]
-        ready, _, _ = select.select(watched, [], [], min(remaining, 5.0))
-        if output.fd in ready:
-            output.read()
-        if events not in ready:
-            continue
-        chunk = os.read(events, 65536)
-        if not chunk:
-            break
-        buffer += chunk
-        while b"\n" in buffer:
-            line, buffer = buffer.split(b"\n", 1)
-            try:
-                event = json.loads(line.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                event = None
-            if not isinstance(event, dict):
-                seen.errors.append("the worker wrote an unreadable event")
-                continue
-            kind, op = event.get("event"), str(event.get("op", ""))
-            now = time.monotonic()
-            if kind == "start":
-                current = op
-                deadline = now + _deadline(op, job_seconds)
-            elif kind == "end":
-                seen.operations.append(
-                    {
-                        "op": op,
-                        "ok": bool(event.get("ok")),
-                        "seconds": event.get("seconds"),
-                        "error": event.get("error"),
-                    }
-                )
-                current, last = None, op
-                deadline = now + _GAP_SECONDS
-            elif kind == "error":
-                seen.errors.append(str(event.get("message", "")))
-            elif kind == "info":
-                home = event.pop("oda_home", None)
-                if isinstance(home, str) and home:
-                    seen.oda_home = home
-                seen.info.update({k: v for k, v in event.items() if k not in ("event", "op")})
-    # The event pipe closed: the worker is ending, and gets one gap to exit.
-    deadline = time.monotonic() + _GAP_SECONDS
-    while (code := process.poll()) is None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            seen.timed_out = f"the exit of the worker after {last}"
-            return
-        if output.open:
-            ready, _, _ = select.select([output.fd], [], [], min(remaining, _POLL_SECONDS))
-            if ready:
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                seen.timed_out = current or f"the gap after {last}"
+                return
+            watched = [events, output.fd] if output.open else [events]
+            ready, _, _ = select.select(watched, [], [], min(remaining, 5.0))
+            if output.fd in ready:
                 output.read()
-        else:
-            time.sleep(min(remaining, _POLL_SECONDS))
-    seen.exit_code = code
+            if events not in ready:
+                continue
+            records = stream.read()
+            if records is None:
+                break
+            for event, size in records:
+                kind, op = event.get("event"), str(event.get("op", ""))
+                now = time.monotonic()
+                if kind == "start":
+                    current = op
+                    deadline = now + _deadline(op, job_seconds)
+                elif kind == "end":
+                    if stream.admit(size):
+                        seen.operations.append(
+                            {
+                                "op": op,
+                                "ok": bool(event.get("ok")),
+                                "seconds": event.get("seconds"),
+                                "error": event.get("error"),
+                            }
+                        )
+                    current, last = None, op
+                    deadline = now + _GAP_SECONDS
+                elif kind == "error":
+                    if stream.admit(size):
+                        seen.errors.append(str(event.get("message", "")))
+                elif kind == "info":
+                    # The session home redacts worker.log, so it is taken whatever is kept.
+                    home = event.pop("oda_home", None)
+                    if isinstance(home, str) and home:
+                        seen.oda_home = home
+                    if stream.admit(size):
+                        seen.info.update(
+                            {k: v for k, v in event.items() if k not in ("event", "op")}
+                        )
+        # The event pipe closed: the worker is ending, and gets one gap to exit.
+        deadline = time.monotonic() + _GAP_SECONDS
+        while (code := process.poll()) is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                seen.timed_out = f"the exit of the worker after {last}"
+                return
+            if output.open:
+                ready, _, _ = select.select([output.fd], [], [], min(remaining, _POLL_SECONDS))
+                if ready:
+                    output.read()
+            else:
+                time.sleep(min(remaining, _POLL_SECONDS))
+        seen.exit_code = code
+    finally:
+        seen.errors.extend(stream.problems())
 
 
-def _supervise(attempt: _Dir, job_seconds: int, redactor: _Redactor) -> _Supervision:
-    """Run the worker on the attempt's job spec and enforce the deadline of every operation.
+def _supervise(
+    root: _Dir,
+    attempt: _Dir,
+    spec: bytes,
+    job_seconds: int,
+    redactor: _Redactor,
+    seen: _Supervision,
+) -> None:
+    """Run the worker on the job spec ``spec`` and enforce the deadline of every operation.
+
+    What the parent observes goes into ``seen``, which the caller holds, so the session home the
+    worker announced is known to the caller even when supervision raises.
+
+    The worker gets four inherited descriptors and no path (:func:`_worker_descriptors`): the work
+    root ``root`` and the attempt directory ``attempt`` this run holds, the read end of a pipe into
+    which ``spec`` (:func:`_job_spec`, at most ``_SPEC_LIMIT`` bytes) is written whole and whose
+    write end is closed before the spawn, and the write end of the event pipe; nothing of the
+    hand-over is written to disk. The worker runs as ``python -B``, so it writes no bytecode into
+    the checkout.
 
     The pipes, the worker and every process descended from it have this one owner. Whatever ends
     the supervision (a deadline, the worker's exit, an exception or an interruption), the whole
@@ -3268,7 +4417,6 @@ def _supervise(attempt: _Dir, job_seconds: int, redactor: _Redactor) -> _Supervi
     spawn until the tree is closed (:class:`_ParentSignals`). The worker's stdout and stderr come
     back on a pipe and reach ``worker.log`` only redacted.
     """
-    seen = _Supervision()
     tree = _WorkerTree()
     descriptors: list[int] = []
     signals = _ParentSignals()
@@ -3278,27 +4426,40 @@ def _supervise(attempt: _Dir, job_seconds: int, redactor: _Redactor) -> _Supervi
         descriptors += [events, events_end]
         stream, stream_end = os.pipe()
         descriptors += [stream, stream_end]
+        job, job_end = os.pipe()
+        descriptors += [job, job_end]
+        # The whole spec goes into the empty pipe and its write end closes before the spawn, so
+        # the worker reads it to its end at once and nothing else can be added to it.
+        written = os.write(job_end, spec)
+        descriptors.remove(job_end)
+        os.close(job_end)
+        if written != len(spec):
+            raise _refuse("the job spec could not be written whole into its pipe")
         try:
             process = tree.spawn(
                 [
                     sys.executable,
+                    "-B",
                     str(Path(__file__).resolve()),
                     _WORKER_FLAG,
-                    # Descriptors only, never a path: the worker reads its job spec through the
-                    # attempt directory this run opened, and refuses any other start.
+                    # Descriptors only, never a path: the work root and the attempt directory
+                    # this run opened, the job spec and the events; any other start is refused.
+                    str(root.fd),
                     str(attempt.fd),
+                    str(job),
                     str(events_end),
                 ],
                 stdin=subprocess.DEVNULL,
                 stdout=stream_end,
                 stderr=stream_end,
-                pass_fds=(attempt.fd, events_end),
+                pass_fds=(root.fd, attempt.fd, job, events_end),
                 start_new_session=True,
                 cwd=str(_PROJECT_DIR),
             )
         finally:
-            # The parent keeps no write end, so each stream ends with the last member holding it.
-            for descriptor in (events_end, stream_end):
+            # The parent keeps no write end, so each stream ends with the last member holding it,
+            # and no read end of the spec, which only the worker reads.
+            for descriptor in (job, events_end, stream_end):
                 descriptors.remove(descriptor)
                 os.close(descriptor)
         try:
@@ -3325,12 +4486,11 @@ def _supervise(attempt: _Dir, job_seconds: int, redactor: _Redactor) -> _Supervi
                 + " survived SIGKILL: pid "
                 + ", ".join(str(member.pid) for member in survivors)
             )
-        output.read()
+        output.drain()
         _write_worker_log(attempt, output, seen, redactor)
         # A signal noted once the watch had ended still ends the run, as interrupted.
         if seen.interrupted is None and signals.received is not None:
             seen.interrupted = signals.received
-        return seen
     finally:
         try:
             tree.close()
@@ -3364,13 +4524,48 @@ class _Condition:
 #: short diagnostic; the count reason before them always gives the total.
 _SHOWN_RECORDS = 5
 
+#: The notes that stand, after its log and line number, for a SAS log line that no record and no
+#: console line quotes: one that holds a secret or a subject value, and any line at all while the
+#: subject values to screen it for cannot be established.
+_NOT_QUOTED = "(not quoted: it holds a secret or a subject value)"
+_NOT_SCREENED = "(not quoted: no subject values were established to screen it)"
+
+
+def _log_protection(
+    redactor: _Redactor, subjects: Iterable[str] | None
+) -> qualify.ProtectedValues | None:
+    """The values no quoted SAS log line may hold: the ``SODA_USER`` and ``SODA_PASSWORD`` values,
+    the redactor's subject values and ``subjects``, each in every byte form qualify checks
+    (:meth:`wpct.qualify.ProtectedValues.held_by`). ``None`` when ``subjects`` is ``None``: the
+    subject values cannot be established, so no line is quoted (:func:`_withheld`)."""
+    if subjects is None:
+        return None
+    return qualify.ProtectedValues.of(
+        (redactor.user, redactor.password), (*redactor.subject_values, *subjects)
+    )
+
+
+def _withheld(line: str, protected: qualify.ProtectedValues | None) -> str | None:
+    """The note that stands for the SAS log ``line`` in a record or on the console; ``None`` when
+    the line may be quoted, because the protected values are known and it holds none of them.
+
+    This is the one subject-safe sink rule for SAS text: the offending records of a condition
+    (:func:`_offending_records`), the warning inventory of a probe or control
+    (:func:`_warning_inventory`) and the warning classes of a capture (:func:`_classed_warnings`)
+    all show a withheld line as ``the <log> log, line <n>: <note>``, so it still counts and keeps
+    its place, while the raw line stays in the attempt's private ``download/``.
+    """
+    if protected is None:
+        return _NOT_SCREENED
+    return _NOT_QUOTED if protected.held_by(line) else None
+
 
 def _offending_records(
     log: str,
     text: str,
     numbers: Sequence[int],
     redactor: _Redactor,
-    subjects: Iterable[str] = (),
+    subjects: Iterable[str] | None,
 ) -> tuple[str, ...]:
     """The records behind a count: the first ``_SHOWN_RECORDS`` lines of ``text`` at the 1-based
     ``numbers``, each named by its log and line number, as one-line messages.
@@ -3378,23 +4573,19 @@ def _offending_records(
     ``text`` is the log as redacted for the record (``_Attempt.text``), the Latin-1 view of its
     bytes; each quoted line is also cleared of the password and of control characters. A line
     whose bytes hold the ``SODA_USER`` or ``SODA_PASSWORD`` value or a value of ``subjects`` or of
-    the redactor's subject values (the STUDYID and USUBJID values of the captured
-    ``css_anadata``), in any byte form qualify checks
-    (:meth:`wpct.qualify.ProtectedValues.held_by`), is never quoted; it still counts and keeps its
-    line number.
+    the redactor's subject values (the STUDYID and USUBJID values of the attempt's verified
+    advs.xpt and of its captured ``css_anadata``, :func:`_attempt_subjects`), in any byte form
+    qualify checks (:meth:`wpct.qualify.ProtectedValues.held_by`), is never quoted; it still
+    counts and keeps its line number. ``subjects`` is ``None`` when those values cannot be
+    established, and then no line is quoted (:func:`_withheld`).
     """
     lines = qualify.text_lines(text)
-    protected = qualify.ProtectedValues.of(
-        (redactor.user, redactor.password), (*redactor.subject_values, *subjects)
-    )
+    protected = _log_protection(redactor, subjects)
     shown = []
     for number in numbers[:_SHOWN_RECORDS]:
         line = lines[number - 1] if 0 < number <= len(lines) else ""
-        quoted = (
-            "(not quoted: it holds a secret or a subject value)"
-            if protected.held_by(line)
-            else redactor.message(line)
-        )
+        note = _withheld(line, protected)
+        quoted = redactor.message(line) if note is None else note
         shown.append(f"the {log} log, line {number}: {quoted}")
     hidden = len(numbers) - _SHOWN_RECORDS
     if hidden > 0:
@@ -3513,6 +4704,13 @@ def _table_rows(name: str, data: bytes) -> int | None:
 class _Attempt:
     """An attempt's capture_result.json and download/ files, each re-hashed on reading.
 
+    Nothing is trusted that another user could have written: the attempt directory, each folder
+    read and each file read must be the current user's and private (:func:`_open_attempt`,
+    :meth:`_check_folders`), or the binding is refused (exit 2). Nothing is read past a size
+    limit either: capture_result.json is bounded by ``_METADATA_LIMIT``, and the files it records
+    must fit their kinds' limits (:func:`_size_limit`) and ``_ATTEMPT_LIMIT`` together before any
+    is read, each read no further than its recorded size.
+
     The session home is read back from the attempt's own raw setup log, so a later run can redact
     the attempt's texts without a session.
     """
@@ -3521,16 +4719,47 @@ class _Attempt:
         self.attempt_id = _validate_id(attempt_id, "a bound attempt identifier")
         self.directory = _open_attempt(root, attempt_id)
         try:
-            record = json.loads(self.directory.read(_CAPTURE_RESULT))
+            record = json.loads(
+                self.directory.read(
+                    _CAPTURE_RESULT,
+                    shown=f"the {_CAPTURE_RESULT} of attempt {attempt_id}",
+                    private=True,
+                    limit=_METADATA_LIMIT,
+                )
+            )
             problem = _attempt_record_problem(record, attempt_id)
             if problem is not None:
                 raise _refuse(f"the {_CAPTURE_RESULT} of attempt {attempt_id} {problem}")
+            oversized = [
+                f"{message_path(name)} ({entry['bytes']} bytes, limit {_size_limit(name)})"
+                for name, entry in record["files"].items()
+                if entry["bytes"] > _size_limit(name)
+            ]
+            if oversized:
+                raise _refuse(
+                    f"attempt {attempt_id} records files over their size limits, so none is "
+                    f"read: {', '.join(oversized)}"
+                )
+            total = sum(entry["bytes"] for entry in record["files"].values())
+            if total > _ATTEMPT_LIMIT:
+                raise _refuse(
+                    f"attempt {attempt_id} records {total} bytes of files, more than its limit of "
+                    f"{_ATTEMPT_LIMIT}, so none is read"
+                )
             self.record: dict[str, Any] = record
             self.raw: dict[str, bytes] = {}
             self.natives: dict[str, qualify.NativeTable | None] = {}
-            with self.directory.child(_DOWNLOAD) as download:
+            self._check_folders()
+            with _private_child(
+                self.directory, _DOWNLOAD, attempt_id, f"its {_DOWNLOAD}/ folder"
+            ) as download:
                 for name, entry in record["files"].items():
-                    data = download.read(name)
+                    data = download.read(
+                        name,
+                        shown=f"{message_path(name)} of attempt {attempt_id}",
+                        private=True,
+                        limit=entry["bytes"],
+                    )
                     if _sha256(data) != entry["sha256"] or len(data) != entry["bytes"]:
                         raise _refuse(
                             f"{message_path(name)} of attempt {attempt_id} differs from its record"
@@ -3558,13 +4787,81 @@ class _Attempt:
         data = self.raw.get(name)
         return None if data is None else self.redactor.data(data).decode("latin-1")
 
+    def _check_folders(self) -> None:
+        """Check, while the attempt is bound, the folders read after binding, by this class and by
+        ``--stage-only``: source/, upload/ and triage/ must be private (:func:`_check_private`), as
+        the attempt made them. triage/'s two files are created 0644 by
+        ``qualify.write_triage_outputs``, so each must be a regular file of the current user with
+        no group or other write bit; stage/, built for promotion, may be read by others but
+        written by no one else. A folder or triage file an attempt lacks is not checked.
+        """
+        for name in (_SOURCE, _UPLOAD, _TRIAGE, _STAGE):
+            if not self.directory.exists(name):
+                continue
+            with self.directory.child(name) as folder:
+                _check_private(
+                    folder, self.attempt_id, f"its {name}/ folder", writable_only=name == _STAGE
+                )
+                if name != _TRIAGE:
+                    continue
+                for file in (_EVIDENCE_JSON, _FINDINGS_CSV):
+                    if not folder.exists(file):
+                        continue
+                    info = os.stat(file, dir_fd=folder.fd, follow_symlinks=False)
+                    problem = (
+                        _privacy_problem(info, writable_only=True)
+                        if stat.S_ISREG(info.st_mode)
+                        else "is a link or not a regular file"
+                    )
+                    if problem is not None:
+                        raise _refuse(
+                            f"attempt {self.attempt_id} is not private to the current user: its "
+                            f"{name}/ file {file} {problem}"
+                        )
+
     def upload(self, name: str) -> bytes | None:
-        with self.directory.child(_UPLOAD) as upload:
-            return upload.read(name) if upload.exists(name) else None
+        with _private_child(
+            self.directory, _UPLOAD, self.attempt_id, f"its {_UPLOAD}/ folder"
+        ) as upload:
+            if not upload.exists(name):
+                return None
+            return upload.read(
+                name,
+                shown=f"{_UPLOAD}/{message_path(name)} of attempt {self.attempt_id}",
+                private=True,
+                limit=_size_limit(name),
+            )
 
     def source(self, relative: str) -> bytes:
-        with self.directory.child(_SOURCE) as source:
-            return _read_tree(source, relative)
+        """The snapshot ``relative`` (POSIX) below source/, every folder on its way and the file
+        itself private to the current user, and the file within its kind's size limit."""
+        *folders, name = relative.split("/")
+        current = _private_child(
+            self.directory, _SOURCE, self.attempt_id, f"its {_SOURCE}/ folder"
+        )
+        try:
+            for part in folders:
+                deeper = _private_child(
+                    current, part, self.attempt_id, f"a folder of its {_SOURCE}/ snapshot"
+                )
+                current.close()
+                current = deeper
+            return current.read(
+                name,
+                shown=f"{_SOURCE}/{message_path(relative)} of attempt {self.attempt_id}",
+                private=True,
+                limit=_size_limit(name),
+            )
+        finally:
+            current.close()
+
+    def history(self) -> qualify.HistoricalReferences:
+        """This attempt's copies of the shipped log and listing, read through its held descriptors
+        (:meth:`source`) and verified against their blobs at its ``git_sha_tested`` on every call
+        (:func:`_verified_history`): the bytes qualify parses, never a path it opens again."""
+        return _verified_history(
+            self.source, self.record.get("git_sha_tested"), f"attempt {self.attempt_id}"
+        )
 
     def native(self, table: str) -> qualify.NativeTable | None:
         """The native file of ``table``, parsed once from the bytes hashed on reading.
@@ -3612,9 +4909,10 @@ def _control_conditions(control: _Attempt) -> list[_Condition]:
                     texts[_CONTROL_SESSION_LOG],
                     texts[_CONTROL_LOG],
                     texts[_CONTROL_LST],
-                    paths=RepoPaths.checkout(),
+                    history=control.history(),
                 ),
-                # The ERROR lines qualify counts, quoted: they reject the control already.
+                # The ERROR lines qualify counts, quoted: they reject the control already. A line
+                # holding a subject value of the control's verified advs.xpt is never quoted.
                 *(
                     record
                     for name, text in (
@@ -3622,7 +4920,11 @@ def _control_conditions(control: _Attempt) -> list[_Condition]:
                         ("control program", texts[_CONTROL_LOG]),
                     )
                     for record in _offending_records(
-                        name, text, qualify.error_lines(text), control.redactor
+                        name,
+                        text,
+                        qualify.error_lines(text),
+                        control.redactor,
+                        _attempt_subjects(control),
                     )
                 ),
             ),
@@ -3727,11 +5029,9 @@ def _instrumented_conditions(
         texts[_HEX16_LOG],
     )
     conditions.append(_Condition("completion", qualify.completion_status(session)))
-    # Each count is followed by the records it counts, so a rejection names its offending lines.
-    try:
-        subjects = _subject_values(capture)
-    except InputDataError:
-        subjects = frozenset()
+    # Each count is followed by the records it counts, so a rejection names its offending lines;
+    # none holding a subject value of the capture's verified advs.xpt or css_anadata is quoted.
+    subjects = _attempt_subjects(capture)
     error_problems: list[str] = []
     warning_problems: list[str] = []
     for name, text in (("session", session), ("program", program), ("HEX16", hex16)):
@@ -3754,7 +5054,7 @@ def _instrumented_conditions(
             )
     conditions.append(_Condition("no ERROR lines", tuple(error_problems)))
     conditions.append(_Condition("no row-count warnings", tuple(warning_problems)))
-    cardinality = qualify.pinned_cardinality(RepoPaths.checkout())
+    cardinality = qualify.pinned_cardinality(history=capture.history())
     # Only a final run's HEX16 job writes the column catalog (a baseline's writes its three HEX16
     # files alone), so storage lengths are a final-run condition.
     catalog, catalog_problems = (
@@ -3922,14 +5222,43 @@ def _instrumented_conditions(
 
 
 def _warnings(capture: _Attempt, control: _Attempt) -> qualify.WarningClasses:
-    return qualify.classify_warnings(
-        session_log=capture.text(_SESSION_LOG) or "",
-        program_log=capture.text(_CAPTURE_LOG) or "",
-        hex16_log=capture.text(_HEX16_LOG) or "",
-        control_program_log=control.text(_CONTROL_LOG),
-        capture_attempt=capture.attempt_id,
-        control_attempt=control.attempt_id,
-    )
+    return qualify.classify_warnings(**_warning_logs(capture, control))
+
+
+def _warning_logs(capture: _Attempt, control: _Attempt) -> dict[str, Any]:
+    """The logs and attempts qualify sorts a capture's warnings from, for :func:`_warnings` and
+    :func:`_classed_warnings` alike, so its conditions and its record read one classification."""
+    return {
+        "session_log": capture.text(_SESSION_LOG) or "",
+        "program_log": capture.text(_CAPTURE_LOG) or "",
+        "hex16_log": capture.text(_HEX16_LOG) or "",
+        "control_program_log": control.text(_CONTROL_LOG),
+        "capture_attempt": capture.attempt_id,
+        "control_attempt": control.attempt_id,
+    }
+
+
+#: The logs of :func:`wpct.qualify.classified_warnings` as the driver's records name them.
+_WARNING_LOG_NAMES: Mapping[str, str] = {
+    "session": "session",
+    "program": "program",
+    "hex16": "HEX16",
+}
+
+
+def _classed_warnings(
+    capture: _Attempt, control: _Attempt, subjects: Iterable[str] | None
+) -> dict[str, list[str]]:
+    """The record of a capture's warning classes (AAP 0.5.5, 0.5.6): the expected, unexpected and
+    rejecting warnings in qualify's order (:func:`wpct.qualify.classified_warnings`), each kept as
+    its text with attempt folders masked unless it may not be quoted (:func:`_withheld`, with the
+    protected values of the capture's redactor and ``subjects``, ``None`` when those cannot be
+    established); such a warning is recorded as ``the <log> log, line <n>: <note>``."""
+    protected = _log_protection(capture.redactor, subjects)
+    classes: dict[str, list[str]] = {"expected": [], "unexpected": [], "rejecting": []}
+    for kind, log, number, text in qualify.classified_warnings(**_warning_logs(capture, control)):
+        classes[kind].append(_warning_entry(_WARNING_LOG_NAMES[log], number, text, protected))
+    return classes
 
 
 def _settings_condition(capture: _Attempt) -> tuple[str, ...]:
@@ -3975,24 +5304,49 @@ def _probe_syscc(probe_log: str) -> int | None:
     return qualify.syscc_value(values[-1]) if values else None
 
 
-def _warning_inventory(logs: Iterable[tuple[str, str | None]]) -> dict[str, list[str] | None]:
+def _warning_inventory(
+    logs: Iterable[tuple[str, str | None]], redactor: _Redactor, subjects: Iterable[str] | None
+) -> dict[str, list[str] | None]:
     """The WARNING lines of each named log, in log order, from its redacted text (AAP 0.5.5);
     ``None`` for a log the attempt did not produce.
 
     The warning classes of AAP 0.5.6 sort a capture's warnings against its control, so a probe or
-    a control, which has none to sort against, records its warnings by log.
+    a control, which has none to sort against, records its warnings by log. Each line is kept as
+    it stands in the redacted log unless it may not be quoted (:func:`_withheld`, with the
+    protected values of ``redactor`` and ``subjects``, ``None`` when those cannot be established);
+    such a line is recorded as ``the <log> log, line <n>: <note>``, so it still counts.
     """
-    return {
-        name: None
-        if text is None
-        else [line for line in qualify.text_lines(text) if line.startswith("WARNING")]
-        for name, text in logs
-    }
+    protected = _log_protection(redactor, subjects)
+    inventory: dict[str, list[str] | None] = {}
+    for name, text in logs:
+        inventory[name] = (
+            None
+            if text is None
+            else [
+                _warning_entry(name, number, line, protected)
+                for number, line in enumerate(qualify.text_lines(text), 1)
+                if line.startswith("WARNING")
+            ]
+        )
+    return inventory
 
 
-def _probe_conditions(probe_log: str | None, redactor: _Redactor) -> list[_Condition]:
+def _warning_entry(
+    log: str, number: int, text: str, protected: qualify.ProtectedValues | None
+) -> str:
+    """A warning line of ``log`` as a record keeps it: its ``text``, or, when it may not be quoted
+    (:func:`_withheld`), its log and 1-based line ``number`` with the note that stands for it."""
+    note = _withheld(text, protected)
+    return text if note is None else f"the {log} log, line {number}: {note}"
+
+
+def _probe_conditions(
+    probe_log: str | None, redactor: _Redactor, subjects: Iterable[str] | None
+) -> list[_Condition]:
     """The probe's conditions (AAP 0.5.1) from its redacted log; each failed one quotes the records
-    it read: the final completion record, the ERROR lines or the GLM's observation count."""
+    it read: the final completion record, the ERROR lines or the GLM's observation count, each
+    screened for the protected values of ``redactor`` and ``subjects`` (:func:`_offending_records`;
+    ``None`` when the subject values cannot be established, and then no record is quoted)."""
     if probe_log is None:
         return [_Condition("probe log", ("the probe job wrote no log",))]
     lines = qualify.text_lines(probe_log)
@@ -4006,7 +5360,11 @@ def _probe_conditions(probe_log: str | None, redactor: _Redactor) -> list[_Condi
         else (
             "the probe job did not finish with SYSCC=0",
             *_offending_records(
-                "probe", probe_log, last("NOTE: (WPCT ODA) Probe finished with SYSCC="), redactor
+                "probe",
+                probe_log,
+                last("NOTE: (WPCT ODA) Probe finished with SYSCC="),
+                redactor,
+                subjects,
             ),
         )
     )
@@ -4022,6 +5380,7 @@ def _probe_conditions(probe_log: str | None, redactor: _Redactor) -> list[_Condi
                 probe_log,
                 last("NOTE: (WPCT ODA) Probe GLM Number of Observations Read="),
                 redactor,
+                subjects,
             ),
         )
     )
@@ -4031,7 +5390,7 @@ def _probe_conditions(probe_log: str | None, redactor: _Redactor) -> list[_Condi
             "no ERROR lines",
             (
                 qualify.count_phrase(len(errors), "line beginning ERROR", "lines beginning ERROR"),
-                *_offending_records("probe", probe_log, errors, redactor),
+                *_offending_records("probe", probe_log, errors, redactor, subjects),
             )
             if errors
             else (),
@@ -4183,13 +5542,98 @@ def _subject_values(final: _Attempt) -> frozenset[str]:
     native = final.native("css_anadata")
     if native is None:
         raise _refuse("the final css_anadata native file is unavailable for the subject scan")
+    return _frame_subjects(native.frame, "the final css_anadata")
+
+
+def _frame_subjects(frame: Any, what: str) -> frozenset[str]:
+    """The non-blank STUDYID and USUBJID values of the data frame ``frame``, which ``what`` names
+    in the refusal of a frame that lacks either column."""
     values: set[str] = set()
     for column in _SUBJECT_COLUMNS:
-        name = next((c for c in native.frame.columns if str(c).upper() == column), None)
+        name = next((c for c in frame.columns if str(c).upper() == column), None)
         if name is None:
-            raise _refuse(f"the final css_anadata has no {column} column for the subject scan")
-        values.update(str(value) for value in native.frame[name] if str(value).strip())
+            raise _refuse(f"{what} has no {column} column for the subject scan")
+        values.update(str(value) for value in frame[name] if str(value).strip())
     return frozenset(values)
+
+
+#: The subject values of each advs.xpt the driver has read, by the SHA-256 of its bytes, so a run
+#: parses the one input it is bound to once however many attempts it reads it from.
+_XPT_SUBJECTS: dict[str, frozenset[str]] = {}
+
+
+def _xpt_subjects(data: bytes) -> frozenset[str]:
+    """The non-blank STUDYID and USUBJID values of the advs.xpt bytes ``data``.
+
+    The bytes are read by the project's transport reader (:func:`wpct.xpt_reader.read_xpt`)
+    through a sealed memory file (:func:`wpct.qualify.sealed_memory_file`), so exactly the bytes
+    that were verified are parsed and no file is opened again by name.
+
+    Raises:
+        InputDataError: The bytes do not read as the program's input or lack a subject column.
+        OSError: The memory file cannot be made; the driver's own failure, never one of the bytes.
+    """
+    digest = _sha256(data)
+    if digest not in _XPT_SUBJECTS:
+        with qualify.sealed_memory_file(data, "wpct-advs.xpt") as path:
+            frame, _metadata = read_xpt(path, PROGRAM)
+        _XPT_SUBJECTS[digest] = _frame_subjects(frame, _advs_relative(RepoPaths.checkout()))
+    return _XPT_SUBJECTS[digest]
+
+
+def _attempt_subjects(attempt: _Attempt) -> frozenset[str] | None:
+    """The STUDYID and USUBJID values that no record or console line may quote from ``attempt``.
+
+    They are the values of the attempt's ``source/`` snapshot of advs.xpt, the bytes
+    :func:`_prepare_inputs` verified against their blob at the attempt's ``git_sha_tested``, used
+    only while they still have the SHA-256 the attempt's record states, together with those of the
+    attempt's captured css_anadata wherever it holds a native file that reads
+    (:func:`_subject_values`). ``None`` when they cannot be established: for a probe, which uploads
+    no data and keeps no snapshot (:func:`_probe_subjects` serves it), and for a snapshot that is
+    missing, differs from its digest or does not read. No line of the attempt's logs is then quoted
+    (:func:`_withheld`).
+    """
+    inputs = attempt.record.get("inputs")
+    digest = inputs.get("advs_xpt_sha256") if isinstance(inputs, dict) else None
+    if not isinstance(digest, str):
+        return None
+    try:
+        data = attempt.source(_advs_relative(RepoPaths.checkout()))
+    except (InputDataError, OSError):
+        return None
+    if _sha256(data) != digest:
+        return None
+    try:
+        values = set(_xpt_subjects(data))
+    except InputDataError:
+        return None
+    try:
+        values.update(_subject_values(attempt))
+    except InputDataError:
+        pass
+    return frozenset(values)
+
+
+def _probe_subjects(repo: RepoPaths) -> frozenset[str] | None:
+    """The STUDYID and USUBJID values that no record or console line may quote from a probe.
+
+    A probe uploads no data and keeps no ``source/`` snapshot, so they are the values of advs.xpt
+    as committed at ``HEAD``, resolved once (:func:`wpct.qualify.resolve_head`) and read through
+    the shared git interface (:func:`wpct.qualify.revision_blob`): git's own object, addressed by
+    its content, whatever the working tree holds. ``None`` when git cannot give that blob or its
+    bytes do not read; no line of the probe's log is then quoted (:func:`_withheld`), every
+    warning and record standing as its log and line number.
+    """
+    head, _problem = qualify.resolve_head(repo.repo_root)
+    if head is None:
+        return None
+    shown = qualify.revision_blob(head, _advs_relative(repo), repo.repo_root)
+    if shown is None or not shown.ok:
+        return None
+    try:
+        return _xpt_subjects(shown.stdout)
+    except InputDataError:
+        return None
 
 
 def _table_entry(binding: qualify.EvidenceBinding, attempt: _Attempt, final: _Attempt) -> _Entry:
@@ -4359,59 +5803,384 @@ def _scan_entries(entries: Sequence[_Entry], redactor: _Redactor) -> tuple[list[
     return secrets_found, problems
 
 
-#: The trailing shell comments by which the manifest's ``commands`` tell the driver invocations that
-#: ran from the promotion commands the operator runs after staging; each entry stays runnable.
+#: The trailing shell comments by which the manifest's ``commands`` tell the checked driver
+#: invocations the capture is bound to from those that other attempts of the work root recorded
+#: (``_RECORDED``, formatted with the attempt's identifier) and from the promotion commands the
+#: operator runs after staging; each command stays runnable once its redaction tokens are
+#: replaced. An invocation whose command is not listed is named by an entry that is a comment
+#: alone (:func:`_performed_commands`).
 _PERFORMED = "  # performed by the driver"
+_RECORDED = "  # recorded by attempt {attempt}, not bound to this capture"
 _TO_RUN = "  # promotion step for the operator after staging, not run by the driver"
+#: The entry that stands for an invocation whose own entry the manifest's scan would withhold
+#: (:func:`_withheld_metadata`), naming no attempt.
+_UNSHOWN = (
+    "# an invocation of the work root is not listed: its entry would hold a secret, an identity "
+    "or subject values"
+)
+#: The outcomes a ``--stage-only`` run records for itself under ``restages`` (:func:`_stage_only`),
+#: each with the exit status it records beside it.
+_RESTAGE_OUTCOMES = {"stage rebuilt": EXIT_OK, "refused": EXIT_REFUSED, "interrupted": EXIT_REFUSED}
+#: The instant :func:`qualify.utc_instant` returns for a record's UTC time, in its order: qualify's
+#: manifest rule for ``run.started_utc`` and ``run.finished_utc``, whose form without a fraction
+#: the driver records (:func:`_utc_now`).
+_Instant = tuple[_datetime.datetime, str]
+#: The place of an invocation whose record gives no start that checks: after every one that does.
+_NO_START: _Instant = (_datetime.datetime.min, "")
 
 
-def _performed_commands(final: _Attempt, current: Sequence[str]) -> list[str]:
-    """Every driver invocation of the capture, oldest first, each marked as performed.
+def _performed_commands(
+    root: _Dir, final: _Attempt, control: _Attempt, baseline: _Attempt, current: Sequence[str]
+) -> list[str]:
+    """Every driver invocation the work root ``root`` records, in the order they started, each
+    listed only as its record shows it.
 
-    They are the recorded commands of every attempt of the work root that started no later than
-    the final capture, whatever its outcome (the probe, each control and baseline run, earlier
-    captures and the final capture itself), then the capture's recorded ``--stage-only`` runs,
-    then ``current``, the invocation now staging. An attempt whose record gives no command is
-    named instead. Each recorded command passes the redaction again.
+    They are the commands recorded by each attempt directory of ``root``: the three attempts the
+    capture binds (the control and the baseline its record names, and the final capture itself),
+    whose records name their own directories and whose acceptance the caller has recomputed, and
+    every other attempt (a probe, a rejected or refused retry); and by the capture's recorded
+    ``--stage-only`` runs. All are ordered by the ``started_utc`` each record gives, then by the
+    attempt identifier and the rebuild's number; an invocation whose record gives no start that
+    checks comes after them, and ``current``, the invocation now staging, comes last. A command
+    is listed only when it checks as an invocation of this driver for its own record, and it is
+    then written again from its checked elements, redacted once more (:func:`_verified_command`).
+    Its trailing comment says what binds it:
+
+    - ``_PERFORMED``, a command the capture is bound to whose record also shows the run: a bound
+      attempt's record a start and an end in order (:func:`_ran_at`); a rebuild's record an
+      outcome :func:`_stage_only` records with the exit status it records for it
+      (``_RESTAGE_OUTCOMES``), a start and an end in order, and a start not before the capture
+      finished; and ``current``.
+    - ``_RECORDED``, the command of any other attempt, whose capture_result.json is read as a
+      binding reads one (:func:`_unbound_record`) and must name that attempt and give a start
+      and, unless the attempt has not finished, an end in order. Nothing binds it to the capture,
+      so it is never marked as performed.
+
+    Every other invocation is named in a comment line without its text: a record that cannot be
+    read so, a command that does not check, or a record that does not show the run. Last, an
+    entry that would still hold the ``SODA_PASSWORD`` value, an identity or subject values of the
+    final css_anadata, as the stage's scan seeks them in the manifest's JSON, is replaced in its
+    place by ``_UNSHOWN``, so whatever an attempt identifier holds, the list passes that scan
+    (:func:`_withheld_metadata`).
+
+    Raises:
+        InputDataError: The final capture's record names another control or baseline, its
+            css_anadata native file is unavailable for the subject scan (:func:`_subject_values`),
+            or the attempts of ``root`` cannot be listed.
     """
+    for run, bound in (("control", control), ("baseline", baseline)):
+        if final.record[f"{run}_attempt_id"] != bound.attempt_id:
+            raise _refuse(
+                f"attempt {bound.attempt_id} is not the {run} the final capture's record names"
+            )
+    redactor = final.redactor
+    screen = redactor.with_subjects(_subject_values(final))
+    listed: list[tuple[tuple[bool, _Instant, str, int], str]] = []
+
+    def add(start: _Instant | None, attempt: str, number: int, text: str) -> None:
+        listed.append(((start is None, start or _NO_START, attempt, number), text))
+
+    def entry(command: str | None, shown: str, ran: bool, label: str, unshown: str) -> str:
+        if command is None:
+            return f"# {shown} gives no driver command that checks, so none is listed"
+        if not ran:
+            return f"# {shown} does not show {unshown}, so its command is not listed"
+        return f"{command}{label}"
+
+    for attempt in (control, baseline, final):
+        record = attempt.record
+        add(
+            qualify.utc_instant(record["started_utc"]),
+            attempt.attempt_id,
+            0,
+            entry(
+                _verified_command(record["command"], record, redactor, stage_only=False),
+                f"the {attempt.role} attempt {attempt.attempt_id}: its {_CAPTURE_RESULT}",
+                _ran_at(record) is not None,
+                _PERFORMED,
+                "when it started and finished",
+            ),
+        )
+    finished = qualify.utc_instant(final.record["finished_utc"])
+    restages = final.record.get("restages")
+    for number, restage in enumerate(restages if isinstance(restages, list) else [], start=1):
+        outcome = restage if isinstance(restage, dict) else {}
+        add(
+            qualify.utc_instant(outcome.get("started_utc")),
+            final.attempt_id,
+            number,
+            entry(
+                _verified_command(outcome.get("command"), final.record, redactor, stage_only=True),
+                f"--stage-only run {number} of attempt {final.attempt_id}: its record",
+                _restage_shown(outcome, finished),
+                _PERFORMED,
+                "an outcome the driver recorded for a run after the capture finished",
+            ),
+        )
+    staging = [
+        entry(
+            _verified_command(recorded, final.record, redactor, stage_only=True),
+            "the --stage-only run now staging: its command",
+            True,
+            _PERFORMED,
+            "",
+        )
+        for recorded in current
+    ]
+    bound_ids = {control.attempt_id, baseline.attempt_id, final.attempt_id}
     try:
-        root = _Dir.open(os.path.dirname(final.directory.path))
+        names = sorted(os.listdir(root.fd))
     except OSError:
         raise _refuse("the attempts of --work-dir cannot be listed") from None
-    started = str(final.record.get("started_utc", ""))
-    dated: list[tuple[str, str, str]] = []
-    unknown: list[str] = []
-    with root:
+    for name in names:
+        if name in bound_ids or not _ATTEMPT_ID.fullmatch(name):
+            continue
         try:
-            names = sorted(os.listdir(root.fd))
+            info = os.stat(name, dir_fd=root.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue  # removed since the listing
         except OSError:
             raise _refuse("the attempts of --work-dir cannot be listed") from None
-        for name in names:
-            if not _ATTEMPT_ID.fullmatch(name):
-                continue
-            try:
-                attempt = root.child(name)
-            except OSError:
-                continue  # a link or a file: no attempt directory of the driver
-            with attempt:
-                try:
-                    record = json.loads(attempt.read(_CAPTURE_RESULT))
-                except (OSError, ValueError, InputDataError):
-                    record = None
-            command = record.get("command") if isinstance(record, dict) else None
-            when = record.get("started_utc") if isinstance(record, dict) else None
-            if not isinstance(command, str) or not command or not isinstance(when, str):
-                unknown.append(f"# attempt {name}: its {_CAPTURE_RESULT} records no command")
-            elif when <= started:
-                dated.append((when, name, command))
-    restages = final.record.get("restages")
-    rebuilt = [
-        restage["command"]
-        for restage in (restages if isinstance(restages, list) else [])
-        if isinstance(restage, dict) and isinstance(restage.get("command"), str)
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        shown = f"attempt {name} of the work root, not bound to this capture: its {_CAPTURE_RESULT}"
+        record = _unbound_record(root, name)
+        if record is None:
+            add(
+                None,
+                name,
+                0,
+                f"# {shown} cannot be read as a private JSON record within its size limit, so its "
+                "command is not listed",
+            )
+            continue
+        # The record must be the attempt's own before its command or its start is judged.
+        own = record.get("attempt_id") == name and all(
+            key in record and isinstance(record[key], _ATTEMPT_FIELDS[key])
+            for key in ("role", "control_attempt_id", "baseline_attempt_id")
+        )
+        add(
+            qualify.utc_instant(record.get("started_utc")) if own else None,
+            name,
+            0,
+            entry(
+                (
+                    _verified_command(record.get("command"), record, redactor, stage_only=False)
+                    if own
+                    else None
+                ),
+                shown,
+                _ran_at(record, running=True) is not None,
+                _RECORDED.format(attempt=name),
+                "when it started and finished",
+            ),
+        )
+    def screened(text: str) -> str:
+        data = json.dumps(text).encode("ascii")
+        return _UNSHOWN if screen.identity_hits(data) or screen.subject_hits(data) else text
+
+    ordered = [text for _, text in sorted(listed, key=lambda item: item[0])] + staging
+    return [screened(text) for text in ordered]
+
+
+def _unbound_record(root: _Dir, attempt_id: str) -> dict[str, Any] | None:
+    """The capture_result.json of ``attempt_id``, an attempt of ``root`` the capture does not
+    bind, read as a binding reads one (:class:`_Attempt`), or ``None`` when it cannot be read so.
+
+    The attempt directory is opened without following a link and must be private
+    (:func:`_open_attempt`); the record must be a private regular file with one link, of at most
+    ``_METADATA_LIMIT`` bytes, refused before a byte of it is read otherwise, and hold a JSON
+    object. Nothing else of the attempt is read, and the directory is closed again.
+    """
+    try:
+        directory = _open_attempt(root, attempt_id)
+    except InputDataError:
+        return None
+    try:
+        record = json.loads(
+            directory.read(
+                _CAPTURE_RESULT,
+                shown=f"the {_CAPTURE_RESULT} of attempt {attempt_id}",
+                private=True,
+                limit=_METADATA_LIMIT,
+            )
+        )
+    except (InputDataError, OSError, ValueError, RecursionError):
+        return None
+    finally:
+        directory.close()
+    return record if isinstance(record, dict) else None
+
+
+def _ran_at(entry: Mapping[str, Any], *, running: bool = False) -> _Instant | None:
+    """When the run ``entry`` records (an attempt's record, a rebuild's outcome) started, or
+    ``None`` when the entry does not show the run: its ``started_utc`` and ``finished_utc`` must
+    be real UTC times (:func:`qualify.utc_instant`), the end not before the start. With
+    ``running``, an attempt that has not finished (``finished_utc`` ``None``) shows its start
+    alone."""
+    started = qualify.utc_instant(entry.get("started_utc"))
+    if started is None or (running and entry.get("finished_utc") is None):
+        return started
+    finished = qualify.utc_instant(entry.get("finished_utc"))
+    return started if finished is not None and started <= finished else None
+
+
+def _restage_shown(outcome: Mapping[str, Any], finished: _Instant | None) -> bool:
+    """Whether the outcome a rebuild recorded under ``restages`` shows the run: a status
+    :func:`_stage_only` records, with the exit status it records for it (``_RESTAGE_OUTCOMES``,
+    an integer and never a boolean); a start and an end in order (:func:`_ran_at`); and a start
+    not before ``finished``, when the final capture finished, so ``None`` shows none."""
+    status = outcome.get("status")
+    code = outcome.get("exit_code")
+    started = _ran_at(outcome)
+    return (
+        isinstance(status, str)
+        and status in _RESTAGE_OUTCOMES
+        and type(code) is int
+        and code == _RESTAGE_OUTCOMES[status]
+        and started is not None
+        and finished is not None
+        and finished <= started
+    )
+
+
+def _verified_command(
+    command: object, record: Mapping[str, Any], redactor: _Redactor, *, stage_only: bool
+) -> str | None:
+    """``command``, recorded for the attempt ``record`` describes, as the manifest lists it, or
+    ``None`` when it is no invocation of this driver for that attempt.
+
+    The command is split as the shell splits it. It must run this script (``python <script>``)
+    with arguments the driver's parser accepts as a valid invocation (:func:`_invocation`) and
+    name the work root only as ``<WORK_ROOT>``. Outside a rebuild it must give the record's role
+    (:func:`_role`), its control and baseline, its own identifier or none (the default one), and
+    the job deadline the record's ``timeout_seconds`` holds, an integer :func:`_start` records
+    from ``--timeout-seconds`` or its default; a rebuild (``stage_only``, held to the final
+    capture's record) must give ``--stage-only``, the capture's identifier and no other control
+    or baseline than the record's, and submits no job, so no deadline is held. ``record`` must
+    hold ``role``, ``attempt_id``, ``control_attempt_id`` and ``baseline_attempt_id``, as every
+    caller has checked. The line is then written again from its elements, each redacted once more
+    before it is quoted (:func:`_shell_command`), so no recorded text is copied as it stands; a
+    line that would still hold the ``SODA_PASSWORD`` value or an identity, in the form the
+    manifest's JSON holds it (:meth:`_Redactor.identity_hits`), is no command the manifest can
+    list either.
+    """
+    if not isinstance(command, str) or not command.isprintable():
+        return None
+    try:
+        elements = shlex.split(command)
+    except ValueError:
+        return None
+    if elements[:2] != ["python", _driver_script()]:
+        return None
+    args = _invocation(elements[2:])
+    if args is None or args.stage_only is not stage_only or args.work_dir not in (None, _WORK_ROOT):
+        return None
+    given = (args.control_attempt_id, args.baseline_attempt_id)
+    named = (record["control_attempt_id"], record["baseline_attempt_id"])
+    if stage_only:
+        checks = (
+            record["role"] == "final"
+            and args.attempt_id == record["attempt_id"]
+            and all(value in (None, bound) for value, bound in zip(given, named))
+        )
+    else:
+        deadline = record.get("timeout_seconds")
+        checks = (
+            _role(args) == record["role"]
+            and args.attempt_id in (None, record["attempt_id"])
+            and given == named
+            and type(deadline) is int
+            and args.timeout_seconds == deadline
+        )
+    if not checks:
+        return None
+    line = _shell_command([redactor.text(element) for element in elements])
+    return None if redactor.identity_hits(json.dumps(line).encode("ascii")) else line
+
+
+def _invocation(arguments: Sequence[str]) -> argparse.Namespace | None:
+    """``arguments`` as the driver's parser reads them, or ``None`` when the parser refuses them or
+    they form no valid invocation (:func:`_usage_problem`).
+
+    The parser's refusal raises instead of writing a usage line, and an argument that would print
+    the help, any single-dash argument included, is refused first, so a check prints nothing.
+    """
+    parser = _parser()
+    options = [
+        option
+        for action in parser._actions
+        for option in action.option_strings
+        if option.startswith("--")
     ]
-    performed = [command for _when, _name, command in sorted(dated)] + rebuilt + list(current)
-    return [f"{final.redactor.text(command)}{_PERFORMED}" for command in performed] + unknown
+    if any(
+        (argument.startswith("-") and not argument.startswith("--"))
+        or _long_option(argument.partition("=")[0], options) == "--help"
+        for argument in arguments
+    ):
+        return None
+
+    def refuse(problem: str) -> NoReturn:
+        raise _refuse(problem)
+
+    parser.usage_error = refuse  # type: ignore[method-assign]
+    try:
+        args = parser.parse_args(list(arguments))
+    except InputDataError:
+        return None
+    return args if _usage_problem(args) is None else None
+
+
+def _promotion_commands(attempt_id: str) -> tuple[str, ...]:
+    """The operator's promotion commands for the stage of the final capture ``attempt_id``, run
+    from ``python/wpct/`` (AAP 0.5.8).
+
+    The external store holds subject-level files and raw copies, so it is filled by one POSIX
+    ``sh`` subshell with umask 077 in which the first failed check ends the command, with a
+    nonzero status and no message, before ``cp`` writes anything:
+
+    - ``$WPCT_EXTERNAL_EVIDENCE`` is set and has no ``..`` component;
+    - before ``mkdir -p``, its nearest existing folder lies physically (``pwd -P``) outside the
+      checkout that ``git rev-parse --show-toplevel`` names, so a refused store creates nothing
+      in the checkout;
+    - after it, the store is not a symbolic link, is owned by the operator (``test -O``), lies
+      physically outside the checkout with the checkout outside it, is held to mode 700, and is
+      empty (``ls -A``), so every file ``cp`` writes is new, owner-only from its first write (the
+      driver writes ``stage/external/`` with mode 600) and reached through no link of the store.
+
+    Made read-only, the store also loses every group and other bit (``chmod -R a-w,go-rwx``).
+    """
+    stage = f"{_WORK_ROOT}/{attempt_id}/{_STAGE}"
+    return (
+        (
+            f"mkdir -p reference/sas_exports/golden && cp -R {stage}/golden "
+            f"reference/sas_exports/golden/{PROGRAM}"
+        ),
+        (
+            '(umask 077 && unset CDPATH && test -n "$WPCT_EXTERNAL_EVIDENCE" '
+            '&& case "/$WPCT_EXTERNAL_EVIDENCE/" in */../*) false ;; esac '
+            '&& top=$(git rev-parse --show-toplevel) && checkout=$(cd "$top" && pwd -P) '
+            '&& nearest="$WPCT_EXTERNAL_EVIDENCE" '
+            '&& while test ! -e "$nearest" && test ! -L "$nearest"; '
+            'do nearest=$(dirname "$nearest"); done '
+            '&& nearest=$(cd "$nearest" && pwd -P) '
+            '&& case "$nearest/" in "${checkout%/}"/*) false ;; esac '
+            '&& mkdir -p "$WPCT_EXTERNAL_EVIDENCE" && test ! -L "$WPCT_EXTERNAL_EVIDENCE" '
+            '&& test -O "$WPCT_EXTERNAL_EVIDENCE" '
+            '&& store=$(cd "$WPCT_EXTERNAL_EVIDENCE" && pwd -P) '
+            '&& case "$store/" in "${checkout%/}"/*) false ;; esac '
+            '&& case "$checkout/" in "${store%/}"/*) false ;; esac '
+            '&& chmod 700 "$WPCT_EXTERNAL_EVIDENCE" '
+            '&& held=$(ls -A "$WPCT_EXTERNAL_EVIDENCE") && test -z "$held" '
+            f'&& cp -R {stage}/external/. "$WPCT_EXTERNAL_EVIDENCE"/)'
+        ),
+        'chmod -R a-w,go-rwx "$WPCT_EXTERNAL_EVIDENCE"',
+        (
+            f"python -m wpct qualify --program {PROGRAM} --references "
+            f"reference/sas_exports/golden/{PROGRAM} "
+            '--external-evidence "$WPCT_EXTERNAL_EVIDENCE"'
+        ),
+    )
 
 
 def _manifest(
@@ -4419,14 +6188,16 @@ def _manifest(
     control: _Attempt,
     entries: Sequence[_Entry],
     index: bytes,
-    extra_commands: Sequence[str],
+    performed: Sequence[str],
 ) -> tuple[dict[str, Any] | None, list[qualify.Reason]]:
     """``manifest.json`` (schema version 1), built from the staged bytes and the bound attempts.
 
     Every digest it holds is of a closed stage file: each entry's staged file and ``index``, the
-    evidence index as read back after it was written (AAP 0.8.2). ``commands`` lists every driver
-    invocation of the capture (:func:`_performed_commands`, with ``extra_commands``, the one now
-    staging), then the promotion commands, each marked by its trailing comment.
+    evidence index as read back after it was written (AAP 0.8.2). ``commands`` lists
+    ``performed``, the driver invocations of the work root, those the capture is bound to marked
+    as performed and the commands of its other attempts as recorded by them, with the comment
+    lines that name an invocation whose command is not listed (:func:`_performed_commands`), then
+    the promotion commands, each command marked by its trailing comment.
 
     Returns the manifest, or ``None`` with the reasons that reject the staging: a historical
     bridge the capture's log and listing cannot give (row 5) or a manifest that fails its schema
@@ -4438,7 +6209,7 @@ def _manifest(
     hex16 = final.text(_HEX16_LOG) or ""
     environment = _environment(program)
     record = final.record
-    bridge, problems = qualify.compute_bridge(program, listing, paths=RepoPaths.checkout())
+    bridge, problems = qualify.compute_bridge(program, listing, history=final.history())
     if bridge is None:
         return None, [
             qualify.row_reason("5", f"historical bridge: {problem}")
@@ -4465,27 +6236,8 @@ def _manifest(
             "committed": True,
         }
     )
-    stage = f"<WORK_ROOT>/{final.attempt_id}/{_STAGE}"
-    commands = _performed_commands(final, extra_commands)
-    commands += [
-        f"{command}{_TO_RUN}"
-        for command in (
-            (
-                f"mkdir -p reference/sas_exports/golden && cp -R {stage}/golden "
-                f"reference/sas_exports/golden/{PROGRAM}"
-            ),
-            (
-                f'mkdir -p "$WPCT_EXTERNAL_EVIDENCE" && cp -R {stage}/external/. '
-                '"$WPCT_EXTERNAL_EVIDENCE"/'
-            ),
-            'chmod -R a-w "$WPCT_EXTERNAL_EVIDENCE"',
-            (
-                f"python -m wpct qualify --program {PROGRAM} --references "
-                f"reference/sas_exports/golden/{PROGRAM} "
-                '--external-evidence "$WPCT_EXTERNAL_EVIDENCE"'
-            ),
-        )
-    ]
+    commands = list(performed)
+    commands += [f"{command}{_TO_RUN}" for command in _promotion_commands(final.attempt_id)]
     facts = record.get("environment", {})
     manifest: dict[str, Any] = {
         "schema_version": 1,
@@ -4543,13 +6295,14 @@ def _manifest(
     return manifest, []
 
 
-def _stage_file(top: _Dir, relative: str, data: bytes) -> bytes:
-    """Create the stage file ``relative`` below ``top`` and return it as read back once closed.
+def _stage_file(top: _Dir, relative: str, data: bytes, mode: int = _STAGE_MODE) -> bytes:
+    """Create the stage file ``relative`` below ``top`` with ``mode`` and return it as read back
+    once closed.
 
     The bytes come from the closed file through the stage's descriptors, so every digest of the
     stage is of a file as written; a file that does not read back as written is refused.
     """
-    _write_tree(top, relative, data, _STAGE_MODE)
+    _write_tree(top, relative, data, mode)
     written = _read_tree(top, relative)
     if written != data:
         raise _refuse(f"the staged file {relative} does not read back as written")
@@ -4580,6 +6333,7 @@ def _withheld_metadata(redactor: _Redactor, data: bytes, shown: str) -> list[qua
 
 
 def _build_stage(
+    root: _Dir,
     attempt: _Dir,
     final: _Attempt,
     control: _Attempt,
@@ -4591,7 +6345,9 @@ def _build_stage(
 
     Every file is written and closed, then read back through the stage's descriptors, and is
     described by the digest of those bytes; the index is written next and the manifest last, from
-    the index as read back (AAP 0.5.8, 0.8.2).
+    the index as read back (AAP 0.5.8, 0.8.2). The manifest's driver commands are those the
+    attempts of the held work root ``root`` and the capture's rebuilds recorded, with
+    ``extra_commands``, the invocation now staging (:func:`_performed_commands`).
 
     Returns the candidate's name and the reasons; the candidate is promoted to ``stage/`` by the
     caller only when no reason of failure-table rows 1-5 stands. A staging that withholds a file
@@ -4601,8 +6357,26 @@ def _build_stage(
     Raises:
         InputDataError: A file to be staged holds a secret value or the session's identity
             (AAP 0.5.5: the file is withheld and the run exits 2), a staged file does not read
-            back as written, or the attempt's files cannot be read.
+            back as written, or the attempt's files cannot be read; or the checkout's copy of the
+            shipped log or listing, which admission parses, is not its blob at the capture revision.
     """
+    # Admission needs the checkout for its git and input bindings. The checkout's shipped log and
+    # listing, which the operator's admission after promotion reads, are read once here and held
+    # to the capture revision's blobs before the stage is built, and admission parses exactly
+    # those bytes (``history``), never the files again.
+    checkout = RepoPaths.checkout()
+    revision = final.record.get("git_sha_tested")
+
+    def read_checkout(relative: str) -> bytes:
+        with _Dir.open(str(checkout.repo_root)) as top:
+            return _read_tree(top, relative)
+
+    history, changed = _read_history(read_checkout, revision)
+    if history is None:
+        raise _refuse(
+            "the checkout's historical log and listing, which admission parses, are not those of "
+            f"the capture revision: {'; '.join(changed)}"
+        )
     redactor = final.redactor.with_subjects(_subject_values(final))
     entries = _stage_entries(final, control, baseline, triage)
     secrets_found, problems = _scan_entries(entries, redactor)
@@ -4612,25 +6386,32 @@ def _build_stage(
         return None, [
             qualify.row_reason("5", f"staging withheld a file: {problem}") for problem in problems
         ]
+    performed = _performed_commands(root, final, control, baseline, extra_commands)
     name = f"{_STAGE}.candidate-{secrets.token_hex(6)}"
     with (
         attempt.mkdir(name) as candidate,
         candidate.mkdir("golden") as golden,
         candidate.mkdir("external") as external,
     ):
+        # The external files hold subject values: the folder they go to must be private first.
+        _check_private(external, final.attempt_id, "its stage's external/ folder")
         for entry in entries:
-            target = golden if entry.binding.committed else external
-            entry.staged = _seal(_stage_file(target, entry.path, entry.data))
+            target, mode = (
+                (golden, _STAGE_MODE) if entry.binding.committed else (external, _EXTERNAL_MODE)
+            )
+            entry.staged = _seal(_stage_file(target, entry.path, entry.data, mode))
             if entry.raw is not None:
                 entry.raw_staged = _seal(
-                    _stage_file(external, qualify.raw_copy_path(entry.path), entry.raw)
+                    _stage_file(
+                        external, qualify.raw_copy_path(entry.path), entry.raw, _EXTERNAL_MODE
+                    )
                 )
         index = _csv_bytes(qualify.EVIDENCE_INDEX_COLUMNS, [entry.index_row() for entry in entries])
         withheld = _withheld_metadata(redactor, index, _EVIDENCE_INDEX)
         if withheld:
             return name, withheld
         index = _stage_file(golden, _EVIDENCE_INDEX, index)
-        value, reasons = _manifest(final, control, entries, index, extra_commands)
+        value, reasons = _manifest(final, control, entries, index, performed)
         if value is None:
             return name, reasons
         manifest = _json_bytes(value)
@@ -4642,17 +6423,84 @@ def _build_stage(
             golden.path,
             external_evidence=external.path,
             scope="full",
-            paths=RepoPaths.checkout(),
+            paths=checkout,
+            history=history,
         )
     return name, list(admission.reasons)
 
 
 def _external_bytes(stage: _Dir) -> dict[str, bytes]:
+    """Every file of the stage's ``external/`` folder by its relative path, read through
+    descriptors that follow no link once the whole folder is shown to be the current user's alone.
+
+    The folder is walked from its held descriptor, and every directory met is held open until the
+    files below it are read through it. Before any file is read, the walk refuses them all
+    (``InputDataError``, naming the relative path and the problem): a directory, judged on its
+    held descriptor, or a file that another user owns or that has a group or other permission bit
+    (staging makes them 0700 and ``_EXTERNAL_MODE``); an entry that is a link or a special file; a
+    file over its kind's limit (:func:`_size_limit`); or files that together pass
+    ``_ATTEMPT_LIMIT``. Each file is then read with its open descriptor judged again (``private``)
+    and no further than the size it was admitted at.
+    """
+    folder = f"{message_path(Path(stage.path).name)}/external/"
+    held: list[_Dir] = []
+    files: list[tuple[_Dir, str, str, int]] = []
+
+    def unshared(where: str, problem: str) -> InputDataError:
+        return _refuse(
+            f"{folder} is not private to the current user, so none of its files is read: "
+            f"{where} {problem}"
+        )
+
+    def walk(directory: _Dir, prefix: str) -> None:
+        problem = _privacy_problem(os.fstat(directory.fd))
+        if problem is not None:
+            raise unshared(message_path(prefix) if prefix else "the folder itself", problem)
+        for name in sorted(os.listdir(directory.fd)):
+            relative = f"{prefix}{name}"
+            info = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                child = directory.child(name)
+                held.append(child)
+                walk(child, f"{relative}/")
+            elif not stat.S_ISREG(info.st_mode):
+                raise _refuse(
+                    f"{folder} holds {message_path(relative)}, a link or a special file, so none "
+                    "of its files is read"
+                )
+            elif (problem := _privacy_problem(info)) is not None:
+                raise unshared(message_path(relative), problem)
+            else:
+                files.append((directory, name, relative, info.st_size))
+
     with stage.child("external") as external:
-        return {
-            relative: qualify.read_contained(external.path, relative)
-            for relative in qualify.list_contained(external.path)
-        }
+        try:
+            walk(external, "")
+            oversized = [
+                f"{message_path(relative)} ({size} bytes, limit {_size_limit(relative)})"
+                for _, _, relative, size in files
+                if size > _size_limit(relative)
+            ]
+            if oversized:
+                raise _refuse(
+                    f"{folder} holds files over their size limits, so none is read: "
+                    f"{', '.join(oversized)}"
+                )
+            total = sum(size for *_, size in files)
+            if total > _ATTEMPT_LIMIT:
+                raise _refuse(
+                    f"{folder} holds {total} bytes of files, more than its limit of "
+                    f"{_ATTEMPT_LIMIT}, so none is read"
+                )
+            return {
+                relative: directory.read(
+                    name, shown=message_path(relative), private=True, limit=size
+                )
+                for directory, name, relative, size in files
+            }
+        finally:
+            for directory in reversed(held):
+                directory.close()
 
 
 # --- Binding the control and the baseline to an instrumented run (K19) ----------------------------
@@ -4800,6 +6648,9 @@ class _Run:
     redactor: _Redactor
     control: _Attempt | None = None
     baseline: _Attempt | None = None
+    #: The HEAD-verified bytes :func:`_prepare_inputs` copied into source/, by repository path:
+    #: the diffs the parent derives start from these bytes, never from source/ read again.
+    sources: dict[str, bytes] = field(default_factory=dict)
 
     def write(self) -> None:
         _write_record(self.attempt, _CAPTURE_RESULT, self.record, self.redactor)
@@ -4827,20 +6678,26 @@ def _role(args: argparse.Namespace) -> str:
 _PATH_OPTIONS = ("--input", "--work-dir")
 
 
-def _command(argv: Sequence[str], root: str) -> list[str]:
-    """The driver command as it is recorded: ``python <script> <argv>``.
+def _driver_script() -> str:
+    """This script as recorded commands name it: relative to ``python/wpct/``, where they run."""
+    script = Path(__file__).resolve()
+    try:
+        return script.relative_to(_PROJECT_DIR).as_posix()
+    except ValueError:
+        return script.name
+
+
+def _command(argv: Sequence[str], root: str, redactor: _Redactor) -> list[str]:
+    """The driver command as it is recorded: ``python <script> <argv>``, each element redacted.
 
     The value of each path option (``--input``, ``--work-dir``; also as ``--option=value`` or an
     abbreviation argparse accepts) that names the work root ``root`` or a path below it, however
-    it is spelled (``./``, ``//``, ``..``, a trailing ``/``, relative), is replaced by its
-    normalised absolute form, which the redaction rule turns into ``<WORK_ROOT>`` (AAP 0.5.8).
-    Every other element is kept as given.
+    it is spelled (``./``, ``//``, ``..``, a trailing ``/``, relative) and whatever characters
+    the root's path holds, becomes ``<WORK_ROOT>`` or ``<WORK_ROOT>/<rest>`` (AAP 0.5.8). Every
+    other element, and the rest below the root, passes the redaction rule. The elements are
+    redacted one by one, before :func:`_shell_command` quotes them, so quoting never hides a
+    value from the redaction.
     """
-    script = Path(__file__).resolve()
-    try:
-        shown = script.relative_to(_PROJECT_DIR).as_posix()
-    except ValueError:
-        shown = script.name
     options = [
         option
         for action in _parser()._actions
@@ -4851,17 +6708,17 @@ def _command(argv: Sequence[str], root: str) -> list[str]:
     expects_path = False
     for element in argv:
         if expects_path:
-            elements.append(_rooted(element, root))
+            elements.append(_rooted(element, root, redactor))
             expects_path = False
             continue
         name, equals, value = element.partition("=")
         option = _long_option(name, options)
         if option in _PATH_OPTIONS and equals:
-            elements.append(f"{name}={_rooted(value, root)}")
+            elements.append(f"{redactor.text(name)}={_rooted(value, root, redactor)}")
         else:
-            elements.append(element)
+            elements.append(redactor.text(element))
             expects_path = option in _PATH_OPTIONS
-    return ["python", shown, *elements]
+    return ["python", _driver_script(), *elements]
 
 
 def _long_option(name: str, options: Sequence[str]) -> str | None:
@@ -4875,10 +6732,45 @@ def _long_option(name: str, options: Sequence[str]) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def _rooted(value: str, root: str) -> str:
-    """``value`` as its normalised absolute path when that is ``root`` or lies below it."""
-    absolute = os.path.abspath(value)
-    return absolute if _inside(Path(absolute), Path(root)) else value
+def _rooted(value: str, root: str, redactor: _Redactor) -> str:
+    """The path ``value`` as recorded: ``<WORK_ROOT>`` when it names ``root``, ``<WORK_ROOT>/``
+    and its redacted rest when it lies below it, and otherwise ``value`` redacted."""
+    absolute = Path(os.path.abspath(value))
+    if not _inside(absolute, Path(root)):
+        return redactor.text(value)
+    rest = absolute.relative_to(Path(root)).as_posix()
+    return _WORK_ROOT if rest == "." else f"{_WORK_ROOT}/{redactor.text(rest)}"
+
+
+_WORK_ROOT = qualify.REDACTION_TOKENS[2]
+#: A redacted element split at its redaction tokens, which a recorded command keeps unquoted.
+_TOKEN_PIECES = re.compile("(" + "|".join(map(re.escape, qualify.REDACTION_TOKENS)) + ")")
+
+
+def _shell_command(elements: Sequence[str]) -> str:
+    """Redacted command elements as one shell line, each element one word.
+
+    Each redaction token stands unquoted, so ``<WORK_ROOT>`` reads the same whatever the root's
+    spelling, and every other piece of an element is quoted only where the shell needs it
+    (``shlex.quote``) after its leading ``/``, which needs none, so a path below the root reads
+    ``<WORK_ROOT>/<rest>``; ``shlex.split`` gives the elements back.
+    """
+    words = []
+    for element in elements:
+        pieces = _TOKEN_PIECES.split(element)
+        word = "".join(
+            piece if index % 2 else _shell_piece(piece)
+            for index, piece in enumerate(pieces)
+            if piece
+        )
+        words.append(word or shlex.quote(element))
+    return " ".join(words)
+
+
+def _shell_piece(piece: str) -> str:
+    """``piece``, text between redaction tokens, with its leading ``/`` and the rest quoted."""
+    rest = piece.lstrip("/")
+    return piece[: len(piece) - len(rest)] + (shlex.quote(rest) if rest else "")
 
 
 def _start(args: argparse.Namespace, argv: Sequence[str], repo: RepoPaths) -> _Run:
@@ -4897,15 +6789,17 @@ def _start(args: argparse.Namespace, argv: Sequence[str], repo: RepoPaths) -> _R
     redactor = _environment_redactor(root.path)
     attempt_id = args.attempt_id or _utc_attempt_id()
     _validate_id(attempt_id, "--attempt-id")
-    # The record is built before the attempt exists, so nothing can fail between the exclusive
-    # creation and the hand-over to _run_attempt, which writes the record whatever happens.
+    # The record is built before the attempt exists, so only an interruption can come between the
+    # exclusive creation and the hand-over to _run_attempt. That writes the record when the
+    # attempt ends; the write can fail too, and the attempt is then refused (exit 2) with one
+    # stderr line.
     record: dict[str, Any] = {
         "schema_version": 1,
         "program": PROGRAM,
         "mode": args.mode,
         "role": _role(args),
         "attempt_id": attempt_id,
-        "command": redactor.text(shlex.join(_command(argv, root.path))),
+        "command": _shell_command(_command(argv, root.path, redactor)),
         "control_attempt_id": args.control_attempt_id,
         "baseline_attempt_id": args.baseline_attempt_id,
         "git_sha_tested": git_sha,
@@ -4917,7 +6811,8 @@ def _start(args: argparse.Namespace, argv: Sequence[str], repo: RepoPaths) -> _R
         "environment": {
             "python_version": _python_version(),
             "saspy_version": dependencies.get("saspy"),
-            "iom_host_configured": os.environ.get("SODA_IOM_HOST"),
+            # Recorded by the worker once the saspy configuration admits it (_Worker.connect).
+            "iom_host_configured": None,
         },
         "dependencies": dependencies,
         "inputs": None,
@@ -4943,10 +6838,19 @@ def _start(args: argparse.Namespace, argv: Sequence[str], repo: RepoPaths) -> _R
 
 
 def _prepare_inputs(run: _Run) -> None:
-    """Copy the HEAD-verified repository bytes into source/ and record their digests."""
+    """Copy the HEAD-verified repository bytes into source/ and record their digests.
+
+    The copies must keep their blobs' bytes, so none is redacted; every one is scanned for the
+    ``SODA_PASSWORD`` value before the first is written, and a hit withholds them all (exit 2).
+    The STUDYID and USUBJID values of the verified advs.xpt (:func:`_xpt_subjects`) join the run's
+    redactor, so every later record of the run is guarded against them (:func:`_write_record`).
+    """
     files = _source_files(
         run.repo, run.record["git_sha_tested"], launcher=run.args.mode == "instrumented"
     )
+    for relative, data in files.items():
+        if run.redactor.password_hit(data):
+            raise _refuse(f"{_SOURCE}/{relative} holds the SODA_PASSWORD value and is withheld")
     with run.attempt.child(_SOURCE) as source:
         for relative, data in files.items():
             _write_tree(source, relative, data, _RECORD_MODE)
@@ -4954,6 +6858,8 @@ def _prepare_inputs(run: _Run) -> None:
     if _LAUNCHER in files:
         inputs["launcher_sha256"] = _sha256(files[_LAUNCHER])
     run.record["inputs"] = inputs
+    run.sources = files
+    run.redactor = run.redactor.with_subjects(_xpt_subjects(files[_advs_relative(run.repo)]))
 
 
 def _bind(run: _Run) -> None:
@@ -4974,10 +6880,10 @@ def _bind(run: _Run) -> None:
         run.computed(_INSTRUMENTATION_DIFF, diff)
 
 
-def _expected_environment(run: _Run) -> dict[str, str | None] | None:
-    if run.control is None:
-        return None
-    environment = _environment(run.control.text(_CONTROL_LOG) or "")
+def _expected_environment(control: _Attempt) -> dict[str, str | None]:
+    """The fields of ``_ENVIRONMENT_KEYS`` the bound control's program log states, which an
+    instrumented run's session must share before any upload (:meth:`_Worker.setup`)."""
+    environment = _environment(control.text(_CONTROL_LOG) or "")
     return {key: environment[key] for key in _ENVIRONMENT_KEYS}
 
 
@@ -5015,7 +6921,7 @@ def _worker_record(run: _Run) -> dict[str, Any]:
         if not run.attempt.exists(name):
             continue
         try:
-            record = json.loads(run.attempt.read(name))
+            record = json.loads(run.attempt.read(name, limit=_METADATA_LIMIT))
         except ValueError:
             record = None
         if states is not None and isinstance(record, dict):
@@ -5046,25 +6952,74 @@ def _merge_worker(run: _Run, worker: Mapping[str, Any]) -> None:
         run.record["capabilities"] = facts.get("capabilities")
 
 
+def _job_spec(run: _Run) -> bytes:
+    """The worker's job spec, serialised and scanned: which attempt to run and what was bound.
+
+    It holds the fields of ``_SPEC_FIELDS`` only: the mode, the role, the attempt identifier, the
+    revision the capture code is bound to (None for a probe) and the bound control and baseline
+    identifiers. It names no path, holds no record and no host: the worker takes the work root's
+    path from its descriptor, continues the record from capture_result.json, binds the control
+    and baseline again itself and records ``SODA_IOM_HOST`` only once the saspy configuration has
+    admitted it. The bytes are scanned for the password and every identity form before they are
+    sent (a hit refuses the attempt, exit 2), are at most ``_SPEC_LIMIT`` bytes, and are never
+    written to disk.
+    """
+    data = _json_bytes(
+        {
+            "mode": run.args.mode,
+            "role": run.record["role"],
+            "attempt_id": run.record["attempt_id"],
+            "revision": run.record["git_sha_tested"],
+            "control_attempt_id": run.args.control_attempt_id,
+            "baseline_attempt_id": run.args.baseline_attempt_id,
+        }
+    )
+    hits = run.redactor.identity_hits(data)
+    if hits:
+        raise _refuse(f"the worker's job spec would hold {', '.join(hits)} and is not sent")
+    if len(data) > _SPEC_LIMIT:
+        raise _refuse(f"the worker's job spec is longer than {_SPEC_LIMIT} bytes")
+    return data
+
+
+def _take_session(run: _Run, seen: _Supervision) -> None:
+    """Give the run's redactor the session home the worker announced, when it announced one.
+
+    The worker redacts and scans its own texts with it (:meth:`_Worker.setup`); from here the
+    parent does too, in every later record (the identity scan of :func:`_write_record`), the texts
+    those records quote and every line it prints (:func:`_say`). Only ``run.redactor`` is
+    replaced, and the parent holds no redactor made from it before, so none is left without it.
+    """
+    if seen.oda_home:
+        run.redactor = run.redactor.with_session(seen.oda_home)
+
+
 def _execute(run: _Run) -> int:
-    """Run the worker under supervision, then decide the attempt from its verified files."""
-    spec = {
-        "mode": run.args.mode,
-        "role": run.record["role"],
-        "attempt_id": run.record["attempt_id"],
-        "root": run.root.path,
-        "attempt_dir": run.attempt.path,
-        "basename": Path(run.root.path).name,
-        "timeout_seconds": run.args.timeout_seconds,
-        "expected_environment": _expected_environment(run),
-        "record": run.record,
-    }
-    run.attempt.create(_JOB_SPEC, _json_bytes(spec), _RECORD_MODE)
+    """Run the worker under supervision, then decide the attempt from its verified files.
+
+    Nothing of the hand-over is written to disk: the worker gets its job spec (:func:`_job_spec`)
+    on a pipe and the work root and the attempt directory as the descriptors this run holds
+    (:func:`_supervise`). It continues the record written, scanned, to capture_result.json just
+    before the spawn, which shows this attempt running. Once supervision ends, returning or
+    raising, the session home the worker announced guards the parent too (:func:`_take_session`).
+    A probe's redactor first takes the subject values of advs.xpt at ``HEAD``
+    (:func:`_probe_subjects`), as another run's took those of its snapshot
+    (:func:`_prepare_inputs`), so the errors the worker relays are screened for them as well.
+    """
+    if run.record["role"] == "probe":
+        # A probe uploads no data, so its subject values are those of advs.xpt at HEAD, which its
+        # worker holds too (_Worker); from here they guard every message and record of the run.
+        subjects = _probe_subjects(run.repo)
+        if subjects is not None:
+            run.redactor = run.redactor.with_subjects(subjects)
+    spec = _job_spec(run)
     run.record["status"] = "running"
     run.write()
+    seen = _Supervision()
     try:
-        seen = _supervise(run.attempt, run.args.timeout_seconds, run.redactor)
+        _supervise(run.root, run.attempt, spec, run.args.timeout_seconds, run.redactor, seen)
     except BaseException:
+        _take_session(run, seen)
         # The terminal record written for this failure must keep what the worker had recorded.
         try:
             _merge_worker(run, _worker_record(run))
@@ -5073,11 +7028,13 @@ def _execute(run: _Run) -> int:
                 run.redactor.message(f"the worker's record could not be recovered: {exc}")
             )
         raise
+    _take_session(run, seen)
     run.record["finished_utc"] = _utc_now()
     run.record["operations"] = seen.operations
     run.record["timed_out"] = seen.timed_out
-    if seen.info.get("java_version"):
-        run.record["environment"]["java_version"] = seen.info["java_version"]
+    for key in ("java_version", "iom_host_configured"):
+        if seen.info.get(key):
+            run.record["environment"][key] = seen.info[key]
     worker = _worker_record(run)
     _merge_worker(run, worker)
     run.record["reasons"].extend(run.redactor.message(error) for error in seen.errors)
@@ -5106,10 +7063,11 @@ def _execute(run: _Run) -> int:
 def _decide(run: _Run) -> int:
     """Acceptance of a completed worker run, recomputed from the attempt's verified files."""
     role = run.record["role"]
+    # Each of the run's own files below is read within its kind's size limit (_read_tree).
     if role == "probe":
         probe = run.record["files"].get(_PROBE_LOG)
         with run.attempt.child(_DOWNLOAD) as download:
-            text = download.read(_PROBE_LOG).decode("utf-8", "replace") if probe else None
+            text = _read_tree(download, _PROBE_LOG).decode("utf-8", "replace") if probe else None
         if text is not None:
             facts = _environment(text)
             run.record["environment"].update(
@@ -5118,29 +7076,37 @@ def _decide(run: _Run) -> int:
                 sas_stat_release=facts["sas_stat_release"],
                 syshostname=_hostname(text),
             )
+        # A probe uploads no data, so its subject values are those of advs.xpt at HEAD, which guard
+        # the run's redactor since before the worker started (_execute); read again here, they
+        # decide which line of the probe's log may be quoted (_withheld).
+        subjects = _probe_subjects(run.repo)
+        if subjects is not None:
+            run.redactor = run.redactor.with_subjects(subjects)
         shown = None if text is None else run.redactor.text(text)
-        conditions = _probe_conditions(shown, run.redactor)
+        conditions = _probe_conditions(shown, run.redactor, subjects)
         if shown is not None:
             run.record["syscc"] = _probe_syscc(shown)
             run.record["error_count"] = len(qualify.error_lines(shown))
-        run.record["warnings"] = _warning_inventory((("probe", shown),))
+        run.record["warnings"] = _warning_inventory((("probe", shown),), run.redactor, subjects)
     else:
-        with run.attempt.child(_SOURCE) as source:
-            program = _read_tree(source, _PROGRAM_SAS)
-            launcher = _read_tree(source, _LAUNCHER) if role != "control" else b""
+        # The diffs start from the bytes _prepare_inputs verified, which the worker uploaded.
+        program = run.sources[_PROGRAM_SAS]
+        launcher = run.sources[_LAUNCHER] if role != "control" else b""
         with run.attempt.child(_UPLOAD) as upload, run.attempt.child(_DOWNLOAD) as download:
             if role == "control":
                 run.computed(
-                    _CONTROL_DIFF, _copy_diff(program, upload.read(_CONTROL_SAS), _CONTROL_SAS)
+                    _CONTROL_DIFF,
+                    _copy_diff(program, _read_tree(upload, _CONTROL_SAS), _CONTROL_SAS),
                 )
             else:
                 if download.exists(_STAGED_SAS):
                     run.computed(
-                        _STAGED_DIFF, _copy_diff(program, download.read(_STAGED_SAS), _STAGED_SAS)
+                        _STAGED_DIFF,
+                        _copy_diff(program, _read_tree(download, _STAGED_SAS), _STAGED_SAS),
                     )
                 run.computed(
                     _SETTINGS_DIFF,
-                    qualify.launcher_settings_diff(launcher, upload.read(_SETTINGS_SAS)),
+                    qualify.launcher_settings_diff(launcher, _read_tree(upload, _SETTINGS_SAS)),
                 )
         run.record["status"] = "verifying"
         run.write()
@@ -5152,7 +7118,9 @@ def _decide(run: _Run) -> int:
                     (
                         ("control session", attempt.text(_CONTROL_SESSION_LOG)),
                         ("control program", attempt.text(_CONTROL_LOG)),
-                    )
+                    ),
+                    attempt.redactor,
+                    _attempt_subjects(attempt),
                 )
             elif not (readers := _byte_reader_condition(attempt)).ok:
                 # The worker stopped before the launcher job: this is the one condition judged.
@@ -5173,12 +7141,9 @@ def _decide(run: _Run) -> int:
                             ),
                         )
                     )
-                warnings = _warnings(attempt, run.control)
-                run.record["warnings"] = {
-                    "expected": list(warnings.expected),
-                    "unexpected": list(warnings.unexpected),
-                    "rejecting": list(warnings.rejecting),
-                }
+                run.record["warnings"] = _classed_warnings(
+                    attempt, run.control, _attempt_subjects(attempt)
+                )
             # The SYSCC comes from qualify's completion parser, which the completion conditions
             # also read, so a log holding a failure record never records the success's SYSCC=0.
             run.record["syscc"] = (
@@ -5228,7 +7193,7 @@ def _stage_final(run: _Run, final: _Attempt) -> int:
     """Stage an accepted final capture; the stage stands only when qualify admits it."""
     assert run.control is not None and run.baseline is not None
     run.record["status"] = "accepted"
-    name, reasons = _build_stage(run.attempt, final, run.control, run.baseline, None)
+    name, reasons = _build_stage(run.root, run.attempt, final, run.control, run.baseline, None)
     return _settle_stage(run, name, reasons, previous=None)
 
 
@@ -5314,7 +7279,7 @@ def _recover_stage(directory: _Dir) -> None:
     if not directory.exists(_STAGE_SWAP):
         return
     try:
-        journal = json.loads(directory.read(_STAGE_SWAP))
+        journal = json.loads(directory.read(_STAGE_SWAP, limit=_METADATA_LIMIT))
     except (OSError, ValueError) as exc:
         raise _refuse(f"the stage swap journal cannot be read: {type(exc).__name__}") from None
     names = journal if isinstance(journal, dict) else {}
@@ -5342,48 +7307,81 @@ def _recover_stage(directory: _Dir) -> None:
     os.fsync(directory.fd)
 
 
+def _interruption(exc: BaseException) -> str:
+    """The reason a run ends with on ``exc``, a ``BaseException`` that is no ``Exception``, such as
+    the ``KeyboardInterrupt`` SIGINT raises while :class:`_ParentSignals` is not installed."""
+    cause = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+    return f"the run was interrupted by {cause}"
+
+
 def _run_attempt(args: argparse.Namespace, argv: Sequence[str], repo: RepoPaths) -> int:
-    """One probe, control or instrumented attempt; its record is written whatever happens."""
+    """One probe, control or instrumented attempt, recorded in its ``capture_result.json``.
+
+    A failure before the attempt directory is created leaves no record and reaches :func:`main`,
+    which prints it as one stderr line (exit 2). Once the directory exists, the outcome, a failure
+    included, is written to the record when the attempt ends. An ``Exception`` refuses the attempt;
+    any other ``BaseException``, a SIGINT outside the supervised worker run included, interrupts
+    it: status ``interrupted``, exit 2, as an interruption during that run is recorded. The record
+    write can fail as well: the file then keeps its last checkpoint, if one was written, the
+    attempt is refused with exit 2, and one stderr line names the refusal and the unwritten record.
+    Every line is printed through :func:`_say`, and none is a traceback; each part of that stderr
+    line is guarded on its own as well, so a refusal withheld for the value it holds (a record
+    withheld for a subject value, for one) still leaves the unwritten record named.
+    """
     run = _start(args, argv, repo)
     code = EXIT_REFUSED
+    unwritten: Exception | None = None
     try:
         _create_layout(run.attempt)
         if args.mode != "probe":
             _prepare_inputs(run)
             _bind(run)
         code = _execute(run)
-    except Exception as exc:  # noqa: BLE001 - every failure of a started attempt is recorded
-        run.record["status"] = "refused"
-        run.record["reasons"].append(run.redactor.message(f"{type(exc).__name__}: {exc}"))
+    except BaseException as exc:  # noqa: BLE001 - every failure of a started attempt is recorded
+        refused = isinstance(exc, Exception)
+        run.record["status"] = "refused" if refused else "interrupted"
+        reason = f"{type(exc).__name__}: {exc}" if refused else _interruption(exc)
+        run.record["reasons"].append(run.redactor.message(reason))
         code = EXIT_REFUSED
     finally:
         run.record["exit_code"] = code
         run.record["finished_utc"] = run.record["finished_utc"] or _utc_now()
         try:
             run.write()
-        except Exception as exc:  # noqa: BLE001
-            code = EXIT_REFUSED
-            print(f"oda_driver: error: {run.redactor.message(exc)}", file=sys.stderr)
+        except Exception as exc:  # noqa: BLE001 - reported once, with the refusal, below
+            unwritten = exc
         for bound in (run.control, run.baseline):
             if bound is not None:
                 bound.close()
         run.attempt.close()
         run.root.close()
-    print(
+    problems = run.record["reasons"][-1:] if code == EXIT_REFUSED else []
+    if unwritten is not None:
+        problems.append(
+            f"{_CAPTURE_RESULT} is not written: {type(unwritten).__name__}: {unwritten}"
+        )
+        if code != EXIT_REFUSED:
+            # No record holds the outcome, so the attempt can count as neither accepted nor
+            # rejected.
+            problems.append(f"the attempt, {run.record['status']} with exit {code}, is refused")
+            run.record["status"] = "refused"
+        code = run.record["exit_code"] = EXIT_REFUSED
+    _say(
+        run.redactor,
         f"{PROGRAM} {run.record['role']} attempt {run.record['attempt_id']}: "
-        f"{run.record['status']} (exit {code})"
+        f"{run.record['status']} (exit {code})",
     )
     # Reasons quote the attempt's own artefacts: each is printed as one redacted line.
     for condition in run.record["conditions"]:
         for reason in condition["reasons"]:
-            print(f"  {condition['name']}: {run.redactor.message(reason)}")
+            _say(run.redactor, reason, prefix=f"  {condition['name']}: ")
     # qualify's admission of the staged candidate, the reasons a staging was rejected for.
     stage = run.record.get("stage")
     for reason in stage.get("admission", []) if isinstance(stage, dict) else []:
-        print(f"  staging: {run.redactor.message(reason)}")
-    if code == EXIT_REFUSED and run.record["reasons"]:
-        last = run.redactor.message(run.record["reasons"][-1])
-        print(f"oda_driver: error: {last}", file=sys.stderr)
+        _say(run.redactor, reason, prefix="  staging: ")
+    if problems:
+        shown = "; ".join(run.redactor.message(problem) for problem in problems)
+        _say(run.redactor, shown, prefix="oda_driver: error: ", error=True)
     return code
 
 
@@ -5395,15 +7393,28 @@ def _stage_only(args: argparse.Namespace, argv: Sequence[str], repo: RepoPaths) 
     the previous stage is kept under a new name and the external store must come out unchanged.
     One rebuild runs at a time, and a stage swap an earlier run left incomplete is undone first.
     Once the run holds the stage lock, its outcome, rebuilt or refused, is recorded under
-    ``restages`` in the capture's ``capture_result.json`` (:func:`_record_restage`).
+    ``restages`` in the capture's ``capture_result.json`` (:func:`_record_restage`): ``refused``
+    for an ``Exception``, ``interrupted`` for any other ``BaseException`` (a SIGINT), each with
+    exit 2. Once the capture is bound, every line the run prints passes the capture's own
+    redactor: its work root, the session home its setup log states and, once they are
+    established, its subject values (:func:`_attempt_subjects`). An ``Exception`` or a SIGINT
+    (``KeyboardInterrupt``) is then printed here as the run's one stderr line, exit 2, and a
+    failure whose outcome cannot be recorded as one refusal naming both. A failure before the
+    capture is bound, or another ``BaseException``, is raised again; :func:`main` prints the
+    former as its one stderr line. Every line is printed through :func:`_say`.
     """
     _require_environment(_SECRET_ENV)
     # The root of an accepted capture exists; an absent one is refused, never made.
     root = _prepare_root(args.work_dir, repo, create=False)
     final = control = baseline = None
+    redactor: _Redactor | None = None
     outcome: dict[str, Any] | None = None
     try:
         final = _Attempt(root, args.attempt_id)
+        # The capture's own redactor, with the work root and the session home its setup log
+        # states, so the restage record and its reasons are redacted and scanned for both, and
+        # every line this run prints, its failure line included, is guarded by it.
+        redactor = final.redactor
         record = final.record
         if final.role != "final" or record.get("status") != "accepted":
             raise _refuse(f"attempt {args.attempt_id} is not an accepted final capture")
@@ -5411,8 +7422,7 @@ def _stage_only(args: argparse.Namespace, argv: Sequence[str], repo: RepoPaths) 
         # From here this run holds the stage lock, and its outcome is recorded in the capture's
         # capture_result.json (_record_restage), apart from the capture's own outcome.
         directory = final.directory
-        redactor = _environment_redactor(root.path)
-        command = redactor.text(shlex.join(_command(argv, root.path)))
+        command = _shell_command(_command(argv, root.path, redactor))
         outcome = {
             "command": command,
             "started_utc": _utc_now(),
@@ -5420,6 +7430,9 @@ def _stage_only(args: argparse.Namespace, argv: Sequence[str], repo: RepoPaths) 
             "exit_code": None,
             "reasons": [],
         }
+        # The capture's verified advs.xpt and css_anadata give the subject values its restage
+        # record (_write_record) and every later line of this run (_say) are guarded against.
+        redactor = redactor.with_subjects(_attempt_subjects(final) or ())
         _recover_stage(final.directory)
         if not final.directory.exists(_STAGE):
             raise _refuse(f"attempt {args.attempt_id} has no stage to rebuild")
@@ -5444,12 +7457,27 @@ def _stage_only(args: argparse.Namespace, argv: Sequence[str], repo: RepoPaths) 
         failed = [p for c in _instrumented_conditions(final, control, baseline) for p in c.problems]
         if failed:
             raise _refuse("the final capture is no longer accepted: " + "; ".join(failed))
-        with final.directory.child(_TRIAGE) as triage_dir:
-            triage = {name: triage_dir.read(name) for name in (_EVIDENCE_JSON, _FINDINGS_CSV)}
+        # Each triage output is held to its kind's size limit (a JSON text, a CSV) and refused
+        # past it before a byte of it is read. The folder and the files are judged again on the
+        # descriptors read, not on the names binding checked: triage/ private, as the attempt made
+        # it, and each output the current user's with no group or other write bit, as qualify
+        # creates them (0644).
+        with _private_child(
+            final.directory, _TRIAGE, args.attempt_id, f"its {_TRIAGE}/ folder"
+        ) as triage_dir:
+            triage = {
+                name: triage_dir.read(
+                    name,
+                    shown=f"{_TRIAGE}/{name} of attempt {args.attempt_id}",
+                    owned=True,
+                    limit=_size_limit(name),
+                )
+                for name in (_EVIDENCE_JSON, _FINDINGS_CSV)
+            }
         with final.directory.child(_STAGE) as stage:
             previous_external = _external_bytes(stage)
         candidate, reasons = _build_stage(
-            final.directory, final, control, baseline, triage, extra_commands=[command]
+            root, final.directory, final, control, baseline, triage, extra_commands=[command]
         )
         blocking = [reason for reason in reasons if reason.row is not None]
         changed = False
@@ -5463,7 +7491,7 @@ def _stage_only(args: argparse.Namespace, argv: Sequence[str], repo: RepoPaths) 
                 final.directory.rename(candidate, rejected)
             for reason in blocking:
                 # Admission reasons quote the staged artefacts: one redacted line each.
-                print(f"  row {reason.row}: {final.redactor.message(reason.text)}")
+                _say(redactor, reason.text, prefix=f"  row {reason.row}: ")
             raise _refuse(
                 "the rebuilt stage was not admitted"
                 if blocking
@@ -5474,26 +7502,39 @@ def _stage_only(args: argparse.Namespace, argv: Sequence[str], repo: RepoPaths) 
         outcome.update(status="stage rebuilt", exit_code=EXIT_OK, previous_stage=previous)
         _record_restage(directory, outcome, redactor)
         outcome = None
-        print(
-            f"{PROGRAM} final attempt {args.attempt_id}: stage rebuilt; previous stage kept as {previous}"
+        _say(
+            redactor,
+            f"{PROGRAM} final attempt {args.attempt_id}: stage rebuilt; previous stage kept as "
+            f"{previous}",
         )
         return EXIT_OK
     except BaseException as exc:
+        if redactor is None:
+            # No capture is bound: main prints the failure as the run's one line.
+            raise
+        failure: BaseException = exc
         if outcome is not None:
-            outcome.update(
-                status="refused" if isinstance(exc, Exception) else "interrupted",
-                exit_code=EXIT_REFUSED,
-            )
-            outcome["reasons"].append(redactor.message(f"{type(exc).__name__}: {exc}"))
+            refused = isinstance(exc, Exception)
+            outcome.update(status="refused" if refused else "interrupted", exit_code=EXIT_REFUSED)
+            reason = f"{type(exc).__name__}: {exc}" if refused else _interruption(exc)
+            outcome["reasons"].append(redactor.message(reason))
             try:
                 _record_restage(directory, outcome, redactor)
-            except Exception as failure:  # noqa: BLE001 - main reports the refusal itself
-                print(
-                    "oda_driver: error: the --stage-only outcome is not recorded: "
-                    f"{redactor.message(failure)}",
-                    file=sys.stderr,
+            except Exception as unrecorded:  # noqa: BLE001 - one diagnostic names both
+                cause = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                failure = _refuse(
+                    f"the --stage-only outcome is not recorded in {_CAPTURE_RESULT} "
+                    f"({type(unrecorded).__name__}: {unrecorded}) after {cause}"
                 )
-        raise
+        if not isinstance(failure, (Exception, KeyboardInterrupt)):
+            raise
+        shown = (
+            f"{type(failure).__name__}: {failure}"
+            if isinstance(failure, Exception)
+            else _interruption(failure)
+        )
+        _say(redactor, shown, prefix="oda_driver: error: ", error=True)
+        return EXIT_REFUSED
     finally:
         for attempt in (final, control, baseline):
             if attempt is not None:
@@ -5508,7 +7549,7 @@ def _record_restage(directory: _Dir, outcome: Mapping[str, Any], redactor: _Reda
     changes. The record is read again under the stage lock (:func:`_lock_stage`), so the entry
     of an earlier rebuild is kept.
     """
-    record = json.loads(directory.read(_CAPTURE_RESULT))
+    record = json.loads(directory.read(_CAPTURE_RESULT, private=True, limit=_METADATA_LIMIT))
     if not isinstance(record, dict):
         raise _refuse(f"{_CAPTURE_RESULT} is not a JSON object")
     restages = record.get("restages", [])
@@ -5525,16 +7566,20 @@ class _Parser(qualify.UsageParser):
     """Usage errors print one redacted line on stderr and exit 2.
 
     The line never shows a value given on the command line (:class:`wpct.qualify.UsageParser`):
-    it names the option and the kind of error, and unrecognized arguments are only counted. It
-    still passes :meth:`_Redactor.message`, as every line the driver prints does.
+    it names the option and the kind of error, and unrecognized arguments are only counted. It is
+    printed through :func:`_say`, the output guard every other line the driver prints passes too.
     """
 
     #: The work root a ``--work-dir`` argument names (:func:`_named_work_root`), set before parsing.
     work_root: str | None = None
 
     def usage_error(self, problem: str) -> NoReturn:
-        shown = _environment_redactor(self.work_root).message(problem)
-        sys.stderr.write(f"oda_driver: usage error: {shown}\n")
+        _say(
+            _environment_redactor(self.work_root),
+            problem,
+            prefix="oda_driver: usage error: ",
+            error=True,
+        )
         raise SystemExit(EXIT_REFUSED)
 
 
@@ -5604,24 +7649,38 @@ input:
   symbolic link, whose SHA-256 equals that of data/adam/cdisc/advs.xpt as
   committed at HEAD; from python/wpct/ that file is
   ../../data/adam/cdisc/advs.xpt. Control and instrumented runs also need the
-  program, its macros, the input, the launcher, this driver, the requirement
-  files, RUNBOOK.md and the loaded wpct modules tracked by git and equal to
-  their HEAD blobs.
+  program, its macros, the input, the 2016 log and listing
+  (whitepapers/WPCT/outputs_sas/{PROGRAM}.log and .lst), the launcher, this
+  driver, the requirement files, RUNBOOK.md and the loaded wpct modules
+  tracked by git and equal to their HEAD blobs. The 2016 log and listing are
+  copied, verified, into <attempt>/source/ beside the uploaded files; the
+  pinned row counts, control acceptance and the bridge parse the bytes of that
+  copy as read and re-verified against its blobs at the attempt's revision,
+  and staging holds the checkout's copy to the same blobs and gives admission
+  exactly those bytes. The worker uploads only the source/ bytes it verified.
 
 environment:
   SODA_USER, SODA_PASSWORD
                 required by probe, control and instrumented runs and by
                 --stage-only. The driver uses them only to redact what it
-                prints and writes and to scan it: every file it writes is
-                scanned for the SODA_PASSWORD value, every redacted text and
-                record for the SODA_USER value too, and a hit withholds the
-                file (exit 2). Neither value is ever printed or written.
+                prints and writes and to scan each file before it is created.
+                The raw files of an attempt (the verified repository copies in
+                source/, the uploaded copies in upload/ and their transfer
+                files, the downloads, session logs and derived diffs in
+                download/) and every stage file are scanned for the
+                SODA_PASSWORD value; the attempt records, worker.log, the
+                committed stage files, the evidence index and the manifest
+                also for the SODA_USER value and the session's home and
+                account. A hit withholds the file (exit 2). Neither value is
+                ever printed or written.
   SODA_IOM_HOST required by probe, control and instrumented runs, not by
                 --stage-only. It must equal one of the iomhost entries of the
                 saspy configuration {_CONFIG_NAME}: saspy ignores a host override while
                 its configuration is locked down, so the driver checks
                 membership before connecting and passes no override. Its value
-                is recorded in {_CAPTURE_RESULT} as iom_host_configured.
+                is recorded in {_CAPTURE_RESULT} as iom_host_configured only
+                once that check has admitted it, just before the session
+                opens; a run refused before then records null.
   An unset or empty variable is refused before anything is created, with exit
   2 and a stderr line that names the variable and never shows a value.
 
@@ -5770,6 +7829,22 @@ def _usage_problem(args: argparse.Namespace) -> str | None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Run the driver on ``argv``, ``sys.argv[1:]`` when it is None, and return the exit status.
+
+    A first argument ``--internal-worker`` hands the rest to the worker process
+    (:func:`_worker_main`), which only the supervising parent starts. Any other argument list is
+    parsed: ``--help`` prints the usage and returns 0, and a usage error is one stderr line.
+    ``--stage-only`` then rebuilds the stage of an accepted final capture (:func:`_stage_only`);
+    any other run is one probe, control or instrumented attempt (:func:`_run_attempt`).
+
+    Returns:
+        0 for success, 1 when SAS ran but the attempt or its stage was rejected, and 2 for a usage
+        error, a refused precondition or verification, or a failure; the module docstring states
+        each mode's conditions. An ``Exception`` either mode raises, or a ``KeyboardInterrupt``
+        (a SIGINT, exit 2), is printed here as one redacted stderr line, never a traceback;
+        ``--stage-only`` prints its own once the capture is bound, through the capture's redactor
+        (:func:`_stage_only`). Every line passes :func:`_say`.
+    """
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments[:1] == [_WORKER_FLAG]:
         return _worker_main(arguments[1:])
@@ -5781,7 +7856,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(exc.code) if isinstance(exc.code, int) else EXIT_REFUSED
     problem = _usage_problem(args)
     if problem is not None:
-        sys.stderr.write(f"oda_driver: usage error: {problem}\n")
+        _say(
+            _environment_redactor(parser.work_root),
+            problem,
+            prefix="oda_driver: usage error: ",
+            error=True,
+        )
         return EXIT_REFUSED
     # The work root as _prepare_root plans it, so a message that names it shows <WORK_ROOT>.
     try:
@@ -5794,9 +7874,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _stage_only(args, arguments, RepoPaths.checkout())
         return _run_attempt(args, arguments, RepoPaths.checkout())
     except Exception as exc:  # noqa: BLE001 - one redacted line, never a traceback
-        sys.stderr.write(f"oda_driver: error: {type(exc).__name__}: {redactor.message(exc)}\n")
+        _say(redactor, f"{type(exc).__name__}: {exc}", prefix="oda_driver: error: ", error=True)
+        return EXIT_REFUSED
+    except KeyboardInterrupt as exc:
+        _say(redactor, _interruption(exc), prefix="oda_driver: error: ", error=True)
         return EXIT_REFUSED
 
 
 if __name__ == "__main__":
+    # The modules are loaded: a SIGINT is a KeyboardInterrupt again, which main reports.
+    if signal.getsignal(signal.SIGINT) is _interrupted_while_loading:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     sys.exit(main())
