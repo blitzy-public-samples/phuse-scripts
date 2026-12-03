@@ -70,8 +70,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import urllib.parse
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -13284,79 +13287,148 @@ def test_external_reasons_name_each_stratum_apart(
     assert not [text for _row, text in given if "native file is unavailable" in text], given
 
 
-def test_unlisted_golden_files_are_named_only_by_a_plain_path(
-    reference: ReferenceFixture, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A file in the golden folder that the index does not list is row 5 (AAP 0.5.8), named when
-    its path is plain ASCII and holds no protected value. Any other is counted under the nearest
-    folder that may be named, or at the top level, so neither an unusual name nor a subject value
-    is shown (AAP 0.6.4)."""
-    reference.install_seam(monkeypatch)
-    subject = min(_subject_values(reference))
-    for relative in (
-        "notes/extra_evidence.txt",
-        "notes/odd name;$x.txt",
-        "odd dir;/inner/file.txt",
-        f"{subject}.txt",
-    ):
-        path = reference.references / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"an evidence file the index does not list\n")
-    result = _run(reference)
-
-    _assert_outcome(result, "BLOCKED", 2, row="5")
-    unlisted = [reason.text for reason in result.reasons if "not listed in the index" in reason.text]
-    assert unlisted == [
-        (
-            "4 files in the golden folder are not listed in the index: notes/extra_evidence.txt, "
-            "2 files whose names are not shown at the top level, 1 file whose name is not shown "
-            "in notes/"
-        )
-    ], [reason.text for reason in result.reasons]
-    assert not [reason.text for reason in result.reasons if subject in reason.text]
-
-
 @pytest.mark.parametrize(
-    ("python_failed", "named"),
+    ("relatives", "expected"),
     [
         pytest.param(
-            False,
-            "3 files in the golden folder are not listed in the index: notes/extra_evidence.txt, "
-            "2 files whose names are not shown at the top level",
-            id="python_subjects_known",
+            (
+                "extra_evidence.txt",
+                "{subject}.csv",
+                "q_notes/extra_evidence.txt",
+                "q_notes/odd name;$x.txt",
+                "odd dir;/q_inner/file.txt",
+                "{subject}/q_inner.txt",
+            ),
+            "6 files in the golden folder are not listed in the index: 2 at the top level, "
+            "4 in subfolders; no unlisted file is named",
+            id="top_level_and_nested",
         ),
         pytest.param(
-            True,
-            "3 files in the golden folder are not listed in the index: 3 files whose names are "
-            "not shown at the top level",
-            id="no_subject_known",
+            ("{subject}.csv",),
+            "1 file in the golden folder is not listed in the index: 1 at the top level; no "
+            "unlisted file is named",
+            id="one_at_the_top_level",
+        ),
+        pytest.param(
+            ("q_notes/q_inner/extra_evidence.txt",),
+            "1 file in the golden folder is not listed in the index: 1 in a subfolder; no "
+            "unlisted file is named",
+            id="one_in_a_subfolder",
         ),
     ],
 )
-def test_unlisted_golden_files_without_a_store_are_named_only_once_subjects_are_known(
+@pytest.mark.parametrize(
+    ("external", "python_failed"),
+    [
+        pytest.param(True, False, id="store_read"),
+        pytest.param(False, False, id="no_store"),
+        pytest.param(False, True, id="no_store_no_subject_known"),
+    ],
+)
+def test_no_unlisted_golden_file_or_folder_name_is_shown(
     reference: ReferenceFixture,
     monkeypatch: pytest.MonkeyPatch,
+    relatives: tuple[str, ...],
+    expected: str,
+    external: bool,
     python_failed: bool,
-    named: str,
 ) -> None:
-    """With no external store read, the in-memory Python outcome's subject values still keep an
-    unlisted file or folder named by one from being shown (AAP 0.4.2, 0.6.4). While no subject
-    value is known at all, the Python run having failed, no unlisted file or folder is named, so
-    each is counted at the top level. Nothing asserted here can show the value."""
+    """A file in the golden folder that the index does not list is row 5 (AAP 0.5.8). Its path is
+    the folder's own text, which nothing binds, so the reason counts the unlisted files at the top
+    level and in subfolders and names none of them and none of their folders: not a plain name, an
+    unusual one or one holding a subject value, with the store read, without it, or with no
+    subject value known, the Python run having failed (AAP 0.6.4). ``{subject}`` stands for a
+    subject value of the Python outcome. Nothing asserted here can show the value."""
     reference.install_seam(monkeypatch)
     subject = min(_subject_values(reference))
-    for relative in ("notes/extra_evidence.txt", f"{subject}.csv", f"{subject}/inner.txt"):
+    placed = [relative.format(subject=subject) for relative in relatives]
+    for relative in placed:
         path = reference.references / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"an evidence file the index does not list\n")
     failure = qualify.PythonRunFailure("error", "RuntimeError: synthetic failure")
 
-    result = _run(reference, python_tables=failure if python_failed else None, external=False)
+    result = _run(reference, python_tables=failure if python_failed else None, external=external)
 
     texts = [reason.text for reason in result.reasons]
-    matches = [text for text in texts if "not listed in the index" in text] == [named]
-    held = any(subject in text for text in texts)
-    assert (result.verdict, result.exit_code, matches, held) == (_BLOCKED, _STOP, True, False)
+    matches = [text for text in texts if "not listed in the index" in text] == [expected]
+    names = {subject, *(part for relative in placed for part in relative.split("/"))}
+    held = sum(text.count(name) for text in texts for name in names)
+    outcome = (result.verdict, result.exit_code, result.row, matches, held)
+    assert outcome == (_BLOCKED, _STOP, "5", True, 0)
+
+
+@pytest.mark.parametrize(
+    "selected",
+    [
+        pytest.param(False, id="subjects_excluded_by_selection"),
+        pytest.param(True, id="selected_subject"),
+    ],
+)
+def test_an_unlisted_file_named_by_a_pinned_subject_value_is_shown_by_no_output(
+    selected: bool,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    write_paths: RepoPaths,
+    repo_paths: RepoPaths,
+    result_07_02: ProgramResult,
+    tmp_path: Path,
+) -> None:
+    """An unlisted golden-folder file named ``<value>.csv`` after a ``STUDYID`` or ``USUBJID``
+    value of the pinned ADVS input is counted, never named, in stdout, stderr and ``--json``,
+    with no external store read: for each value of a subject the selection excluded, which no
+    in-memory frame and no store holds, and for one selected subject (AAP 0.5.8, 0.6.4, 0.10.2).
+    The command runs the production program itself. The values are read at run time through the
+    production XPT reader and the default run's ``css_anadata``, so none is written into this
+    module, and a failure shows counts only."""
+    frame, _metadata = xpt_reader.read_xpt(repo_paths.input_xpt(PROGRAM_07_02), PROGRAM_07_02)
+    anadata = result_07_02.datasets["css_anadata"]
+    pinned, kept = (
+        {
+            value
+            for column in ("STUDYID", "USUBJID")
+            for value in table[column]
+            if isinstance(value, str) and value
+        }
+        for table in (frame, anadata)
+    )
+    excluded = pinned - kept
+    assert excluded, f"pinned values {len(pinned)}, selected values {len(kept)}: none excluded"
+    subjects = {value for value in anadata["USUBJID"] if isinstance(value, str) and value}
+    values = [min(subjects & pinned)] if selected else sorted(excluded)
+    reference.install_seam(monkeypatch)
+    for value in values:
+        path = reference.references / f"{value}.csv"
+        path.write_bytes(b"an evidence file the index does not list\n")
+    target = tmp_path / "qualify.json"
+    monkeypatch.setattr(qualify, "RepoPaths", SimpleNamespace(checkout=lambda: write_paths))
+    argv = ["--program", PROGRAM_07_02, "--references", str(reference.references)]
+
+    code, out, err = _cli([*argv, "--json", str(target)], capsys)
+
+    count = len(values)
+    files = (
+        "1 file in the golden folder is not listed"
+        if count == 1
+        else f"{count} files in the golden folder are not listed"
+    )
+    reason = f"{files} in the index: {count} at the top level; no unlisted file is named"
+    payload = target.read_bytes()
+    stated = (
+        any(line.startswith(f"verdict: {_BLOCKED}") for line in out),
+        f"reason: blocked: {reason}" in out,
+        reason.encode("utf-8") in payload,
+    )
+    hits = [
+        (
+            sum(line.count(value) for line in out),
+            sum(line.count(value) for line in err),
+            payload.count(value.encode("utf-8")),
+        )
+        for value in values
+    ]
+    assert (code, stated, hits) == (_STOP, (True, True, True), [(0, 0, 0)] * count)
 
 
 def test_a_missing_final_listing_leaves_the_independent_checks_running(
@@ -15239,6 +15311,30 @@ def _without_git_variables(environment: Mapping[str, str]) -> dict[str, str]:
     return {name: value for name, value in environment.items() if not name.startswith("GIT_")}
 
 
+#: Synthetic stand-ins for the ``SODA_USER`` and ``SODA_PASSWORD`` values, set in the test's own
+#: environment only. No git qualify starts, its own or one of a ``wpct.provenance`` call it
+#: delegates, may receive either, while qualify's redaction and scans still read both (AAP 0.3.2,
+#: 0.8.1).
+_GIT_CREDENTIALS = MappingProxyType(
+    {"SODA_USER": "synthetic-user-f02", "SODA_PASSWORD": "synthetic-pass-f02"}
+)
+
+
+def _set_git_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in _GIT_CREDENTIALS.items():
+        monkeypatch.setenv(name, value)
+
+
+def _credentials_in(environment: Mapping[str, str]) -> list[str]:
+    """The names, never the values, of the :data:`_GIT_CREDENTIALS` variables ``environment``
+    holds by name, or whose value any of its variables holds."""
+    return sorted(
+        name
+        for name, value in _GIT_CREDENTIALS.items()
+        if name in environment or any(value in held for held in environment.values())
+    )
+
+
 def _changed_names(before: Mapping[str, str], after: Mapping[str, str]) -> list[str]:
     """The names, never the values, of the variables ``after`` holds otherwise than ``before``."""
     return sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
@@ -15304,8 +15400,10 @@ def test_every_git_qualify_starts_gets_only_the_offline_git_variables(
 ) -> None:
     """Every git qualify starts, its own and those of the ``wpct.provenance`` calls it delegates,
     gets exactly the offline git variables in place of every inherited one, whichever redirect,
-    configuration or relaxed restriction the caller's environment holds, and every other variable
-    as inherited (AAP 0.4.3, 0.6.4)."""
+    configuration or relaxed restriction the caller's environment holds, neither the
+    ``SODA_USER`` nor the ``SODA_PASSWORD`` variable, and every other variable as inherited;
+    ``os.environ`` holds every inherited variable, both credentials included, again afterwards
+    (AAP 0.3.2, 0.4.3, 0.6.4, 0.8.1)."""
     root = repo_paths.repo_root
     inherited = {
         "GIT_DIR": str(tmp_path / "elsewhere"),
@@ -15319,6 +15417,7 @@ def test_every_git_qualify_starts_gets_only_the_offline_git_variables(
     }
     for name, value in inherited.items():
         monkeypatch.setenv(name, value)
+    _set_git_credentials(monkeypatch)
     real = subprocess.run
     seen: list[tuple[str, dict[str, str]]] = []
 
@@ -15338,12 +15437,18 @@ def test_every_git_qualify_starts_gets_only_the_offline_git_variables(
 
     assert (problem, tracked, collected.head_commit) == ("", True, head)
     assert {caller for caller, _ in seen} == {"wpct.qualify", "wpct.provenance"}
-    others = _without_git_variables(os.environ)
+    others = {
+        name: value
+        for name, value in _without_git_variables(os.environ).items()
+        if name not in _GIT_CREDENTIALS
+    }
     assert others["WPCT_SYNTHETIC_KEPT"] == "kept"
     for caller, environment in seen:
         assert _off_offline_git(environment) == [], caller
+        assert _credentials_in(environment) == [], caller
         assert _changed_names(others, _without_git_variables(environment)) == [], caller
-    assert {name: os.environ.get(name) for name in inherited} == inherited
+    expected = {**inherited, **_GIT_CREDENTIALS}
+    assert [name for name, value in expected.items() if os.environ.get(name) != value] == []
 
 
 @pytest.mark.parametrize("raises", [False, True], ids=["returns", "raises"])
@@ -15366,16 +15471,19 @@ def test_a_delegated_provenance_git_call_restores_the_environment(
     raises: bool,
 ) -> None:
     """While a ``wpct.provenance`` function qualify delegates to runs, ``os.environ`` holds the
-    offline git variables in place of the inherited ones; afterwards, whether the function
-    returned or raised, ``os.environ`` is exactly what it was (AAP 0.4.3)."""
+    offline git variables in place of the inherited ones and neither the ``SODA_USER`` nor the
+    ``SODA_PASSWORD`` variable; afterwards, whether the function returned or raised,
+    ``os.environ`` is exactly what it was, both credentials included, for qualify's redaction and
+    scans (AAP 0.3.2, 0.4.3, 0.8.1)."""
     monkeypatch.setenv("GIT_DIR", str(tmp_path / "elsewhere"))
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     monkeypatch.delenv("GIT_TERMINAL_PROMPT", raising=False)
+    _set_git_credentials(monkeypatch)
     before = dict(os.environ)
-    during: list[list[str]] = []
+    during: list[tuple[list[str], list[str]]] = []
 
     def delegated(*_args: object) -> str:
-        during.append(_off_offline_git(os.environ))
+        during.append((_off_offline_git(os.environ), _credentials_in(os.environ)))
         if raises:
             raise RuntimeError("synthetic provenance failure")
         return "0" * 40
@@ -15388,7 +15496,110 @@ def test_a_delegated_provenance_git_call_restores_the_environment(
         call(repo_paths)
 
     assert _changed_names(before, os.environ) == []
-    assert during == [[]]
+    assert during == [([], [])]
+    assert _credentials_in(os.environ) == sorted(_GIT_CREDENTIALS)
+
+
+def test_overlapping_delegations_keep_both_credentials_for_redaction_and_scans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While a delegated ``wpct.provenance`` git call runs in one thread, a second delegation and
+    every read of the ``SODA_USER`` and ``SODA_PASSWORD`` values in other threads wait until it has
+    restored the environment. No delegated call sees a credential, the other threads' secret scan
+    and redaction still see both values, and ``os.environ`` is again exactly what it was, both
+    credentials included, even when the second delegation ends after the first (AAP 0.3.2, 0.8.1).
+    Messages name variables and calls and give counts, never a value."""
+    _set_git_credentials(monkeypatch)
+    before = dict(os.environ)
+    timeout = 30.0
+    inside, release, first_done = threading.Event(), threading.Event(), threading.Event()
+    seen: list[list[str]] = []
+
+    def delegated(*_args: object) -> str:
+        seen.append(_credentials_in(os.environ))
+        if len(seen) == 1:
+            inside.set()
+            release.wait(timeout)
+        else:
+            first_done.wait(timeout)
+        return "0" * 40
+
+    def first() -> str:
+        try:
+            return qualify._head_commit()
+        finally:
+            first_done.set()
+
+    monkeypatch.setattr(provenance, "head_commit", delegated)
+    message = (
+        f"synthetic note: {_GIT_CREDENTIALS['SODA_USER']} signed on with "
+        f"{_GIT_CREDENTIALS['SODA_PASSWORD']}."
+    )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        calls: dict[str, Future[Any]] = {"first": pool.submit(first)}
+        try:
+            assert inside.wait(timeout), "the first delegation never started"
+            calls["second"] = pool.submit(qualify.resolve_head)
+            calls["secrets"] = pool.submit(qualify._secret_values)
+            calls["redacted"] = pool.submit(qualify._environment_redact, message)
+            # A short bounded wait: the later calls have had the time to finish, yet none may
+            # while the first delegation is inside.
+            futures_wait([calls["second"], calls["secrets"], calls["redacted"]], timeout=0.3)
+            while_inside = (len(seen), sorted(name for name, call in calls.items() if call.done()))
+        finally:
+            release.set()
+        outcomes = {name: call.result(timeout) for name, call in calls.items()}
+
+    assert while_inside == (1, [])
+    assert seen == [[], []]
+    assert (outcomes["first"], outcomes["second"]) == ("0" * 40, ("0" * 40, ""))
+    secrets = outcomes["secrets"]
+    assert isinstance(secrets, tuple)
+    assert [name for name, value in _GIT_CREDENTIALS.items() if secrets.count(value) != 1] == []
+    redacted = outcomes["redacted"]
+    assert isinstance(redacted, str)
+    leaked = [name for name, value in _GIT_CREDENTIALS.items() if value in redacted]
+    tokens = {token: redacted.count(token) for token in ("<SODA_USER>", "<SODA_PASSWORD>")}
+    assert (leaked, tokens) == ([], {"<SODA_USER>": 1, "<SODA_PASSWORD>": 1})
+    assert _changed_names(before, os.environ) == []
+    assert [name for name, value in _GIT_CREDENTIALS.items() if os.environ.get(name) != value] == []
+
+
+def test_no_git_of_a_full_admission_receives_a_credential(
+    reference: ReferenceFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the ``SODA_USER`` and ``SODA_PASSWORD`` values set, the nominal fixture with its
+    external store still gives EXACT PASS, and no git its full admission starts, qualify's own
+    blob and ancestry checks or a delegated ``wpct.provenance`` call, receives either variable by
+    name or by value; qualify's redaction and scans read both values again afterwards (AAP 0.3.2,
+    0.4.3, 0.8.1)."""
+    _set_git_credentials(monkeypatch)
+    reference.install_seam(monkeypatch)
+    real = subprocess.run
+    seen: list[tuple[str, list[str]]] = []
+
+    def recording(argv: Sequence[str], *args: Any, **kwargs: Any) -> Any:
+        command = list(argv)
+        if os.path.basename(str(command[0])) == "git":
+            environment = kwargs.get("env")
+            subcommand = command[3] if command[1:2] == ["-C"] else command[1]
+            held = _credentials_in(os.environ if environment is None else environment)
+            seen.append((str(subcommand), held))
+        return real(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", recording)
+    try:
+        result = _run(reference)
+    finally:
+        monkeypatch.setattr(subprocess, "run", real)
+
+    _assert_outcome(result, _EXACT, _PASS, row="13")
+    subcommands = sorted({subcommand for subcommand, _ in seen})
+    assert {"cat-file", "merge-base"} <= set(subcommands), subcommands
+    assert [(subcommand, held) for subcommand, held in seen if held] == [], len(seen)
+    secrets = qualify._secret_values()
+    assert [name for name, value in _GIT_CREDENTIALS.items() if secrets.count(value) != 1] == []
 
 
 def test_qualify_git_neither_fetches_a_missing_blob_nor_follows_a_replace_ref(
@@ -19162,41 +19373,46 @@ def test_a_native_reader_failure_names_the_file_by_its_binding_never_its_listed_
 
 
 @pytest.mark.parametrize(
-    ("area", "bound", "subjects_known", "listed", "cause", "stated"),
+    ("area", "bound", "listed", "cause", "stated"),
     [
         pytest.param(
-            "golden", True, False, "{subject}_css_stats.sas7bdat", "No module named 'pyreadstat'",
+            "golden",
+            True,
+            "{subject}_css_stats.sas7bdat",
+            "No module named 'pyreadstat'",
             "the committed native file (final css_stats sas7bdat) cannot be read: ImportError: "
             "No module named 'pyreadstat'",
             id="bound",
         ),
         pytest.param(
-            "golden", False, True, "css_stats.sas7bdat", "No module named 'pyreadstat'",
-            "the committed native file css_stats.sas7bdat cannot be read: ImportError: No module "
-            "named 'pyreadstat'",
-            id="plain_path_once_subjects_are_known",
-        ),
-        pytest.param(
-            "golden", False, False, "css_stats.sas7bdat", "No module named 'pyreadstat'",
+            "golden",
+            False,
+            "css_stats.sas7bdat",
+            "No module named 'pyreadstat'",
             "a committed native file cannot be read: ImportError: No module named 'pyreadstat'",
-            id="plain_path_before_subjects_are_known",
+            id="unbound_plain_path",
         ),
         pytest.param(
             "external",
             False,
-            True,
             "{subject}_css_anadata.sas7bdat",
             "No module named 'pyreadstat'",
             "an external native file cannot be read: ImportError: No module named 'pyreadstat'",
             id="path_holding_a_subject_value",
         ),
         pytest.param(
-            "external", False, True, "raw/../css_anadata.sas7bdat", "No module named 'pyreadstat'",
+            "external",
+            False,
+            "raw/../css_anadata.sas7bdat",
+            "No module named 'pyreadstat'",
             "an external native file cannot be read: ImportError: No module named 'pyreadstat'",
             id="path_that_is_not_plain",
         ),
         pytest.param(
-            "external", True, True, "css_anadata.sas7bdat", "the reader met {subject}",
+            "external",
+            True,
+            "css_anadata.sas7bdat",
+            "the reader met {subject}",
             "the external native file (final css_anadata sas7bdat) cannot be read: ImportError",
             id="failure_text_holding_a_subject_value",
         ),
@@ -19205,7 +19421,6 @@ def test_a_native_reader_failure_names_the_file_by_its_binding_never_its_listed_
 def test_a_native_reader_failure_names_its_file_only_by_trusted_text(
     area: str,
     bound: bool,
-    subjects_known: bool,
     listed: str,
     cause: str,
     stated: str,
@@ -19213,9 +19428,10 @@ def test_a_native_reader_failure_names_its_file_only_by_trusted_text(
     repo_paths: RepoPaths,
 ) -> None:
     """A native reader's tool failure names its file by the label of the validated index row that
-    binds it; else by its path, only once the store's subject values are known and when the path
-    is plain and holds none of them; else as a committed or external native file. It keeps the
-    failure's class, and its text unless that holds a protected value (AAP 0.6.4, 0.8.3)."""
+    binds it, else as a committed or external native file: never by its path, which is the
+    folder's or the store's own text and may hold a subject value no protected set holds, such as
+    one of a subject the selection excluded, however plain it is. It keeps the failure's class,
+    and its text unless that holds a protected value (AAP 0.5.8, 0.6.4, 0.8.3)."""
     subject = min(_subject_values(reference))
     path = listed.format(subject=subject)
     admitter = qualify._Admitter(
@@ -19227,7 +19443,6 @@ def test_a_native_reader_failure_names_its_file_only_by_trusted_text(
         paths=repo_paths,
     )
     admitter.protected = qualify.ProtectedValues.of((), _subject_values(reference))
-    admitter.subjects_known = subjects_known
     if bound:
         table = "css_stats" if area == "golden" else "css_anadata"
         row = qualify._IndexRow(

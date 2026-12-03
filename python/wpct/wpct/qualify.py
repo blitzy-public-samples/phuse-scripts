@@ -69,6 +69,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -2920,6 +2921,16 @@ _GIT_ENVIRONMENT = MappingProxyType(
         "GIT_TERMINAL_PROMPT": "0",
     }
 )
+#: The SAS OnDemand credential variables. Their values serve only the checker's own redaction and
+#: secret scans (AAP 0.3.2, 0.8.1), so no git the checker starts, its own or one ``wpct.provenance``
+#: starts for it, receives either of them.
+_SECRET_ENV = ("SODA_USER", "SODA_PASSWORD")
+#: Held by :func:`_git_environ` from its snapshot of the process environment to its restore, and
+#: by every read of a credential variable (:func:`_credential`): delegated ``wpct.provenance`` git
+#: calls in several threads never interleave, and no redaction or scan reads the environment while
+#: a delegation has removed the credentials (AAP 0.3.2, 0.8.1). Reentrant, so a thread that holds
+#: it is never blocked by it.
+_ENVIRON_LOCK = threading.RLock()
 
 
 def _repo_root(repo_root: str | os.PathLike[str] | None) -> Path:
@@ -2928,16 +2939,22 @@ def _repo_root(repo_root: str | os.PathLike[str] | None) -> Path:
 
 def _git_environment(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """The environment of every git the checker starts: ``environ`` (default: ``os.environ``)
-    without any ``GIT_*`` variable, plus :data:`_GIT_ENVIRONMENT` (AAP 0.4.3, 0.6.4).
+    without any ``GIT_*`` variable and without the credential variables of :data:`_SECRET_ENV`,
+    plus :data:`_GIT_ENVIRONMENT` (AAP 0.3.2, 0.4.3, 0.6.4, 0.8.1).
 
     No inherited variable can so point git at another repository, work tree, index or object
     store (``GIT_DIR``, ``GIT_WORK_TREE``, ``GIT_INDEX_FILE``, ``GIT_OBJECT_DIRECTORY`` and the
     like), add configuration (``GIT_CONFIG_PARAMETERS``, ``GIT_CONFIG_COUNT``) or undo a
     restriction: ``git -C <root>`` finds its repository from the root alone, and reads objects
-    that are present without ever fetching one.
+    that are present without ever fetching one. Git needs no credential for that, so the
+    ``SODA_USER`` and ``SODA_PASSWORD`` values stay with the checker's redaction and scans.
     """
     inherited = os.environ if environ is None else environ
-    environment = {name: value for name, value in inherited.items() if not name.startswith("GIT_")}
+    environment = {
+        name: value
+        for name, value in inherited.items()
+        if not name.startswith("GIT_") and name not in _SECRET_ENV
+    }
     environment.update(_GIT_ENVIRONMENT)
     return environment
 
@@ -2957,15 +2974,29 @@ def _git_environ() -> Iterator[None]:
 
     ``wpct.provenance`` starts git with the process environment and may not change, so for the
     length of the context ``os.environ`` is :func:`_git_environment`; when the context ends, by
-    return or by exception, every variable is restored to what it was. Neither the checker nor
-    the ODA driver starts a thread, so no other code runs while the environment is changed.
+    return or by exception, every variable is restored to what it was. :data:`_ENVIRON_LOCK` is
+    held from the snapshot to the restore, so delegations in several threads never interleave and
+    each restores the complete environment it found, and a credential read in another thread
+    (:func:`_credential`) waits until the delegation has restored it. Nothing inside the context
+    reads a credential, so the ``SODA_USER`` and ``SODA_PASSWORD`` values are back before any other
+    qualify code can read them (AAP 0.3.2, 0.8.1).
     """
-    saved = dict(os.environ)
-    try:
-        _set_environ(_git_environment(saved))
-        yield
-    finally:
-        _set_environ(saved)
+    with _ENVIRON_LOCK:
+        saved = dict(os.environ)
+        try:
+            _set_environ(_git_environment(saved))
+            yield
+        finally:
+            _set_environ(saved)
+
+
+def _credential(name: str) -> str | None:
+    """The value of the credential variable ``name`` (:data:`_SECRET_ENV`), None when it is unset,
+    read under :data:`_ENVIRON_LOCK`: never while a delegation in another thread has removed it
+    (:func:`_git_environ`), so the checker's redaction and scans always see it (AAP 0.3.2, 0.8.1).
+    """
+    with _ENVIRON_LOCK:
+        return os.environ.get(name)
 
 
 @dataclass(frozen=True)
@@ -4206,7 +4237,7 @@ def _environment_redact(text: str, paths: RepoPaths | None = None) -> str:
             lambda match: "" if match.group().endswith("/") else ".",
             text,
         )
-    password = os.environ.get("SODA_PASSWORD")
+    password = _credential("SODA_PASSWORD")
     if password:
         text = re.sub(_value_pattern(password, path=False), "<SODA_PASSWORD>", text)
     homes = _directory_forms(os.environ.get("HOME"), os.path.expanduser("~"))
@@ -4216,7 +4247,7 @@ def _environment_redact(text: str, paths: RepoPaths | None = None) -> str:
     return _redact_values(
         text,
         (
-            (os.environ.get("SODA_USER"), REDACTION_TOKENS[0], False),
+            (_credential("SODA_USER"), REDACTION_TOKENS[0], False),
             *((oda_home, REDACTION_TOKENS[1], True) for oda_home in oda_homes),
             *((work_root, REDACTION_TOKENS[2], True) for work_root in work_roots),
             *((home, REDACTION_TOKENS[3], True) for home in homes),
@@ -6567,16 +6598,11 @@ class _Admitter:
         # The (area, path) of every file that was present but refused: by the no-follow walk, its
         # size, digest or row count, or its CSV format (_native_refused).
         self.refused: set[tuple[str, str]] = set()
-        # The reason that counts the golden folder's unlisted files, and those files, which
-        # _name_unlisted names once every protected value is known.
-        self.unlisted: tuple[Reason, tuple[str, ...]] | None = None
         # The native reader's tool failure, with the file's (area, path): held while the committed
         # files are counted, before the index binds a path, then raised (_native).
         self.reader_failure: tuple[str, str, Exception] | None = None
-        # Whether the index was read, so a reader failure is raised at once, and whether the store's
-        # subject values are known, so held_by covers them (_reader_failure_error).
+        # Whether the index was read, so a reader failure is raised at once (_native).
         self.index_read = False
-        self.subjects_known = False
         # The bytes this admission's reads took, failed reads included, held within
         # _ADMISSION_READ_BUDGET (_read).
         self.bytes_read = 0
@@ -6658,10 +6684,11 @@ class _Admitter:
 
         A reader that fails otherwise, for example a pyreadstat that cannot be imported, is a tool
         failure, never a fault of the file. ``relative`` is unvalidated manifest or index text, so
-        the failure names the file only by trusted text (:meth:`_reader_failure_error`), and the
-        index alone binds a path to a label. A failure met before the index is read, while the
-        committed files are counted, is therefore held: ``None`` is returned and no other native
-        file is read until :meth:`_admit` raises it, once the index is read.
+        the failure never shows it: it names the file only by the label of the index row that binds
+        it, else generically (:meth:`_reader_failure_error`), and the index alone binds a path to a
+        label. A failure met before the index is read, while the committed files are counted, is
+        therefore held: ``None`` is returned and no other native file is read until :meth:`_admit`
+        raises it, once the index is read.
 
         Raises:
             OSError: The memory file cannot be made, the platform having none included: qualify's
@@ -6691,10 +6718,11 @@ class _Admitter:
         turns into one stderr line and exit 2 (AAP 0.6.4).
 
         The message names the file only by trusted text: by the label of the validated index row
-        that binds its path (:func:`_identity_label`); else, once the store's subject values are
-        known, by its path when that is a plain path (:data:`_SHOWN_PATH`) holding no protected
-        value (:meth:`ProtectedValues.held_by`); else as a committed or external native file. It
-        gives the failure's class and, unless it holds a protected value, its text.
+        that binds its path (:func:`_identity_label`), else as a committed or external native
+        file. ``relative`` itself is never shown: it is the folder's or the store's own text, which
+        may hold a subject value no protected set of this run holds, such as one of a subject the
+        selection excluded (AAP 0.5.8, 0.6.4). It gives the failure's class and, unless it holds a
+        protected value (:meth:`ProtectedValues.held_by`), its text.
         """
         committed = area == "golden"
         store = "committed" if committed else "external"
@@ -6705,12 +6733,6 @@ class _Admitter:
         ]
         if len(bound) == 1:
             name = f"the {store} native file ({_identity_label(bound[0])})"
-        elif (
-            self.subjects_known
-            and _SHOWN_PATH.fullmatch(relative) is not None
-            and not self.protected.held_by(relative)
-        ):
-            name = f"the {store} native file {relative}"
         else:
             name = "a committed native file" if committed else "an external native file"
         text = str(exc)
@@ -6786,7 +6808,6 @@ class _Admitter:
         """
         self._admit()
         self._folder_scan()
-        self._name_unlisted()
         return self._result()
 
     def _admit(self) -> None:
@@ -6815,7 +6836,6 @@ class _Admitter:
         # every admitted table as full admission does (AAP 0.6.4 validate_references).
         self._shapes()
         self._subject_values()
-        self.subjects_known = True
         self._subject_scan()
         self._native_text_scan()
         if self.scope == "full":
@@ -6982,53 +7002,6 @@ class _Admitter:
             self._concern_reason(
                 labelled, {*(held[1] if held is not None else ()), _binding_evidence(identity)}
             )
-
-    def _name_unlisted(self) -> None:
-        """Name the golden folder's unlisted files in the reason that counts them (row 5).
-
-        A name is the folder's own, unvalidated text, so a file is named only when its path is a
-        plain path (:data:`_SHOWN_PATH`) that holds no protected value of this run in any byte form
-        (:meth:`ProtectedValues.held_by`); any other file is counted under the nearest folder that
-        may be named, or at the top level. It runs once admission is over, so the subject values of
-        a store that was read are protected beside those the run seeded (:meth:`protect_subjects`).
-        While no subject value is known, neither seeded nor read from a store, no path can be shown
-        to hold none, so no file or folder is named and every file is counted at the top level.
-        """
-        if self.unlisted is None:
-            return
-        reason, paths = self.unlisted
-        position = next((i for i, r in enumerate(self.reasons) if r is reason), None)
-        if position is None:
-            return
-        established = bool(self.subject_values)
-
-        def shown(path: str) -> bool:
-            return (
-                established
-                and _SHOWN_PATH.fullmatch(path) is not None
-                and not self.protected.held_by(path)
-            )
-
-        named = [path for path in paths if shown(path)]
-        hidden: Counter[str] = Counter()
-        for path in paths:
-            if shown(path):
-                continue
-            folder = path.rpartition("/")[0]
-            while folder and not shown(folder):
-                folder = folder.rpartition("/")[0]
-            hidden[folder] += 1
-        parts = [
-            *named,
-            *(
-                count_phrase(
-                    count, "file whose name is not shown", "files whose names are not shown"
-                )
-                + (f" in {folder}/" if folder else " at the top level")
-                for folder, count in sorted(hidden.items())
-            ),
-        ]
-        self.reasons[position] = dataclasses.replace(reason, text=f"{reason.text}: {', '.join(parts)}")
 
     def _evidence_file(self) -> None:
         """Bind the recomputation evidence to the indexed ``final recomputation_evidence json``
@@ -7320,13 +7293,25 @@ class _Admitter:
             return
         unlisted = present - indexed - {"manifest.json", self.index_path}
         if unlisted:
+            # An unlisted path is the folder's own text, which nothing binds, and it may hold a
+            # subject value no protected set of this run holds, such as one of a subject the
+            # selection excluded: neither the file nor any of its folders is named, only counted
+            # by where it lies (AAP 0.5.8, 0.6.4).
+            nested = sum("/" in path for path in unlisted)
+            where = [
+                count_phrase(count, singular, plural)
+                for count, singular, plural in (
+                    (len(unlisted) - nested, "at the top level", "at the top level"),
+                    (nested, "in a subfolder", "in subfolders"),
+                )
+                if count
+            ]
             files = count_phrase(
                 len(unlisted),
                 "file in the golden folder is not listed",
                 "files in the golden folder are not listed",
             )
-            self.add("5", f"{files} in the index")
-            self.unlisted = (self.reasons[-1], tuple(sorted(unlisted)))
+            self.add("5", f"{files} in the index: {', '.join(where)}; no unlisted file is named")
         for table, name in zip(_LOADER_TABLES, LOADER_CSV_NAMES, strict=True):
             row = self.index_rows.get(("final", table, table, "csv", ""))
             if row is not None and row.path != name:
@@ -8671,13 +8656,6 @@ def _binding_evidence(identity: tuple[str, str, str, str, str]) -> tuple[str, st
     no table."""
     run, role, table, _format, _stratum = identity
     return (run, table or role, "")
-
-
-#: A path below the golden folder that an admission reason may show: components of ASCII letters,
-#: digits, ``.``, ``_`` and ``-``, none leading with ``.`` or ``-``, 128 characters in all at most.
-_SHOWN_PATH = re.compile(
-    r"(?=.{1,128}\Z)[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)*"
-)
 
 
 #: A SAS column name (``VALIDVARNAME=V7``) and a storage width as ``external_columns.csv`` writes
@@ -15354,7 +15332,7 @@ def validate_run_record(
 
 def _secret_values() -> tuple[str, ...]:
     return tuple(
-        value for value in (os.environ.get("SODA_USER"), os.environ.get("SODA_PASSWORD")) if value
+        value for value in (_credential("SODA_USER"), _credential("SODA_PASSWORD")) if value
     )
 
 
