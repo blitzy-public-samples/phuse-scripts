@@ -6340,7 +6340,7 @@ def _build_stage(
     baseline: _Attempt,
     triage: Mapping[str, bytes] | None,
     extra_commands: Sequence[str] = (),
-) -> tuple[str | None, list[qualify.Reason]]:
+) -> tuple[str | None, list[qualify.Reason], str | None]:
     """Write a candidate stage below the attempt, then admit it with qualify in full scope.
 
     Every file is written and closed, then read back through the stage's descriptors, and is
@@ -6349,10 +6349,13 @@ def _build_stage(
     attempts of the held work root ``root`` and the capture's rebuilds recorded, with
     ``extra_commands``, the invocation now staging (:func:`_performed_commands`).
 
-    Returns the candidate's name and the reasons; the candidate is promoted to ``stage/`` by the
-    caller only when no reason of failure-table rows 1-5 stands. A staging that withholds a file
-    for its subject values or redaction, or whose bridge or manifest cannot be built, is rejected
-    rather than refused (AAP 0.5.8): the name is ``None`` when no file was written yet.
+    Returns the candidate's name, the reasons and the SHA-256 of the manifest as read back, the
+    digest qualify admitted the candidate under (``trusted_manifest_sha256``) and the one the
+    promotion's qualify command needs in ``WPCT_TRUSTED_MANIFEST_SHA256``; the digest is ``None``
+    when no manifest was written. The candidate is promoted to ``stage/`` by the caller only when
+    no reason of failure-table rows 1-5 stands. A staging that withholds a file for its subject
+    values or redaction, or whose bridge or manifest cannot be built, is rejected rather than
+    refused (AAP 0.5.8): the name is ``None`` when no file was written yet.
 
     Raises:
         InputDataError: A file to be staged holds a secret value or the session's identity
@@ -6383,9 +6386,11 @@ def _build_stage(
     if secrets_found:
         raise _refuse("staging withheld files: " + "; ".join(secrets_found))
     if problems:
-        return None, [
-            qualify.row_reason("5", f"staging withheld a file: {problem}") for problem in problems
-        ]
+        return (
+            None,
+            [qualify.row_reason("5", f"staging withheld a file: {problem}") for problem in problems],
+            None,
+        )
     performed = _performed_commands(root, final, control, baseline, extra_commands)
     name = f"{_STAGE}.candidate-{secrets.token_hex(6)}"
     with (
@@ -6409,24 +6414,25 @@ def _build_stage(
         index = _csv_bytes(qualify.EVIDENCE_INDEX_COLUMNS, [entry.index_row() for entry in entries])
         withheld = _withheld_metadata(redactor, index, _EVIDENCE_INDEX)
         if withheld:
-            return name, withheld
+            return name, withheld, None
         index = _stage_file(golden, _EVIDENCE_INDEX, index)
         value, reasons = _manifest(final, control, entries, index, performed)
         if value is None:
-            return name, reasons
+            return name, reasons, None
         manifest = _json_bytes(value)
         withheld = _withheld_metadata(redactor, manifest, _MANIFEST)
         if withheld:
-            return name, withheld
-        _stage_file(golden, _MANIFEST, manifest)
+            return name, withheld, None
+        digest = _sha256(_stage_file(golden, _MANIFEST, manifest))
         admission = qualify.admit_references(
             golden.path,
             external_evidence=external.path,
             scope="full",
             paths=checkout,
             history=history,
+            trusted_manifest_sha256=digest,
         )
-    return name, list(admission.reasons)
+    return name, list(admission.reasons), digest
 
 
 def _external_bytes(stage: _Dir) -> dict[str, bytes]:
@@ -7193,16 +7199,26 @@ def _stage_final(run: _Run, final: _Attempt) -> int:
     """Stage an accepted final capture; the stage stands only when qualify admits it."""
     assert run.control is not None and run.baseline is not None
     run.record["status"] = "accepted"
-    name, reasons = _build_stage(run.root, run.attempt, final, run.control, run.baseline, None)
-    return _settle_stage(run, name, reasons, previous=None)
+    name, reasons, digest = _build_stage(
+        run.root, run.attempt, final, run.control, run.baseline, None
+    )
+    return _settle_stage(run, name, reasons, digest, previous=None)
 
 
 def _settle_stage(
-    run: _Run, candidate: str | None, reasons: Sequence[qualify.Reason], previous: str | None
+    run: _Run,
+    candidate: str | None,
+    reasons: Sequence[qualify.Reason],
+    manifest_sha256: str | None,
+    previous: str | None,
 ) -> int:
     """Promote an admitted candidate to ``stage/``, or record the rejected staging (exit 1).
 
     A ``None`` candidate is a staging that withheld its files before writing any (AAP 0.5.8).
+    The stage record keeps ``manifest_sha256``, the digest qualify admitted the stage's manifest
+    under, only for a stage that stands: it is the digest the promotion's qualify command and
+    every later replay take in ``WPCT_TRUSTED_MANIFEST_SHA256``, which :func:`_run_attempt`
+    prints. A rejected staging records ``None``, so no digest of a refused manifest is offered.
     """
     blocking = [reason for reason in reasons if reason.row is not None]
     run.record["stage"] = {
@@ -7211,8 +7227,10 @@ def _settle_stage(
             for reason in reasons
         ],
         "candidate": candidate,
+        "manifest_sha256": None,
     }
-    if blocking or candidate is None:
+    # A candidate with no admitted manifest digest cannot stand: nothing could authorize it.
+    if blocking or candidate is None or manifest_sha256 is None:
         rejected = None
         if candidate is not None:
             rejected = f"{_STAGE}.rejected-{_utc_attempt_id()}-{secrets.token_hex(3)}"
@@ -7225,7 +7243,16 @@ def _settle_stage(
     else:
         run.attempt.rename(candidate, _STAGE)
     run.record["stage"]["kept_as"] = _STAGE
+    run.record["stage"]["manifest_sha256"] = manifest_sha256
     return EXIT_OK
+
+
+def _trusted_manifest_line(manifest_sha256: str) -> str:
+    """The stdout line that hands an admitted stage's manifest digest to the operator, as a
+    shell assignment of ``WPCT_TRUSTED_MANIFEST_SHA256`` (:data:`wpct.qualify.TRUSTED_MANIFEST_ENV`)
+    to export for the promotion's qualify command and every later replay (AAP 0.5.8); it is
+    printed through :func:`_say`, as every line is."""
+    return f"{qualify.TRUSTED_MANIFEST_ENV}={manifest_sha256}"
 
 
 _CANDIDATE_NAME = re.compile(rf"{_STAGE}\.candidate-[0-9a-f]{{12}}")
@@ -7379,6 +7406,11 @@ def _run_attempt(args: argparse.Namespace, argv: Sequence[str], repo: RepoPaths)
     stage = run.record.get("stage")
     for reason in stage.get("admission", []) if isinstance(stage, dict) else []:
         _say(run.redactor, reason, prefix="  staging: ")
+    # The digest the stage was admitted under, as recorded: the promotion's qualify command and
+    # every later replay take it in the environment (AAP 0.5.1, 0.5.8). Printed only once the
+    # record holding it is written, for a stage that stands.
+    if code == EXIT_OK and isinstance(stage, dict) and stage.get("kept_as") == _STAGE:
+        _say(run.redactor, _trusted_manifest_line(stage["manifest_sha256"]))
     if problems:
         shown = "; ".join(run.redactor.message(problem) for problem in problems)
         _say(run.redactor, shown, prefix="oda_driver: error: ", error=True)
@@ -7395,13 +7427,15 @@ def _stage_only(args: argparse.Namespace, argv: Sequence[str], repo: RepoPaths) 
     Once the run holds the stage lock, its outcome, rebuilt or refused, is recorded under
     ``restages`` in the capture's ``capture_result.json`` (:func:`_record_restage`): ``refused``
     for an ``Exception``, ``interrupted`` for any other ``BaseException`` (a SIGINT), each with
-    exit 2. Once the capture is bound, every line the run prints passes the capture's own
-    redactor: its work root, the session home its setup log states and, once they are
-    established, its subject values (:func:`_attempt_subjects`). An ``Exception`` or a SIGINT
-    (``KeyboardInterrupt``) is then printed here as the run's one stderr line, exit 2, and a
-    failure whose outcome cannot be recorded as one refusal naming both. A failure before the
-    capture is bound, or another ``BaseException``, is raised again; :func:`main` prints the
-    former as its one stderr line. Every line is printed through :func:`_say`.
+    exit 2; a rebuilt stage's entry keeps ``manifest_sha256``, the digest qualify admitted the
+    rebuilt manifest under, which is then printed as ``WPCT_TRUSTED_MANIFEST_SHA256=<digest>``.
+    Once the capture is bound, every line the run prints passes the capture's own redactor: its
+    work root, the session home its setup log states and, once they are established, its subject
+    values (:func:`_attempt_subjects`). An ``Exception`` or a SIGINT (``KeyboardInterrupt``) is
+    then printed here as the run's one stderr line, exit 2, and a failure whose outcome cannot be
+    recorded as one refusal naming both. A failure before the capture is bound, or another
+    ``BaseException``, is raised again; :func:`main` prints the former as its one stderr line.
+    Every line is printed through :func:`_say`.
     """
     _require_environment(_SECRET_ENV)
     # The root of an accepted capture exists; an absent one is refused, never made.
@@ -7476,7 +7510,7 @@ def _stage_only(args: argparse.Namespace, argv: Sequence[str], repo: RepoPaths) 
             }
         with final.directory.child(_STAGE) as stage:
             previous_external = _external_bytes(stage)
-        candidate, reasons = _build_stage(
+        candidate, reasons, digest = _build_stage(
             root, final.directory, final, control, baseline, triage, extra_commands=[command]
         )
         blocking = [reason for reason in reasons if reason.row is not None]
@@ -7484,8 +7518,10 @@ def _stage_only(args: argparse.Namespace, argv: Sequence[str], repo: RepoPaths) 
         if candidate is not None:
             with final.directory.child(candidate) as built:
                 changed = _external_bytes(built) != previous_external
-        # A staging that withheld its files wrote no candidate; --stage-only refuses it (exit 2).
-        if blocking or changed or candidate is None:
+        # A staging that withheld its files wrote no candidate, and a candidate with no admitted
+        # manifest digest could never be authorized; --stage-only refuses both (exit 2).
+        admitted = not blocking and candidate is not None and digest is not None
+        if not admitted or changed:
             if candidate is not None:
                 rejected = f"{_STAGE}.rejected-{_utc_attempt_id()}-{secrets.token_hex(3)}"
                 final.directory.rename(candidate, rejected)
@@ -7494,12 +7530,19 @@ def _stage_only(args: argparse.Namespace, argv: Sequence[str], repo: RepoPaths) 
                 _say(redactor, reason.text, prefix=f"  row {reason.row}: ")
             raise _refuse(
                 "the rebuilt stage was not admitted"
-                if blocking
+                if not admitted
                 else "the rebuilt stage's external store differs from the previous stage's"
             )
         previous = f"{_STAGE}.previous-{_utc_attempt_id()}-{secrets.token_hex(3)}"
         _swap_stage(final.directory, candidate, previous)
-        outcome.update(status="stage rebuilt", exit_code=EXIT_OK, previous_stage=previous)
+        # The rebuilt manifest's digest replaces the one printed for the earlier stage: the copy
+        # of the changed files over the golden folder is admitted again under it (AAP 0.5.8).
+        outcome.update(
+            status="stage rebuilt",
+            exit_code=EXIT_OK,
+            previous_stage=previous,
+            manifest_sha256=digest,
+        )
         _record_restage(directory, outcome, redactor)
         outcome = None
         _say(
@@ -7507,6 +7550,7 @@ def _stage_only(args: argparse.Namespace, argv: Sequence[str], repo: RepoPaths) 
             f"{PROGRAM} final attempt {args.attempt_id}: stage rebuilt; previous stage kept as "
             f"{previous}",
         )
+        _say(redactor, _trusted_manifest_line(digest))
         return EXIT_OK
     except BaseException as exc:
         if redactor is None:
@@ -7625,6 +7669,12 @@ modes:
                 outputs and keeps the previous stage under a new name. --input
                 is not used; a --control-attempt-id or --baseline-attempt-id
                 that is given must name the attempt the capture was bound to.
+  A stage that stands, staged or rebuilt, is followed on stdout by the line
+  {qualify.TRUSTED_MANIFEST_ENV}=<SHA-256 of its manifest.json>, the
+  digest qualify admitted it under, also recorded in {_CAPTURE_RESULT}
+  (stage.manifest_sha256, or the restage's manifest_sha256). Export it before
+  the promotion's qualify command and every later replay: qualify admits the
+  promoted golden folder only under that digest.
 
 work root and attempt identifiers:
   --work-dir must lie outside the checkout, and the checkout outside it. It is

@@ -70,7 +70,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -85,7 +85,6 @@ from wpct.errors import AnalysisHalted, InputDataError, OutputPathError
 from wpct.paths import (
     RepoPaths,
     check_write_destination,
-    open_fixed_destination,
     vet_fixed_destination,
 )
 from wpct.programs import ProgramResult, wpct_f_07_02, wpct_f_07_07
@@ -123,6 +122,7 @@ __all__ = [
     "STRATA",
     "TABLE_FORMATS",
     "TRIAGE_FINDINGS_COLUMNS",
+    "TRUSTED_MANIFEST_ENV",
     "Admission",
     "AdmittedEvidence",
     "BridgeResult",
@@ -175,6 +175,7 @@ __all__ = [
     "control_completion",
     "count_phrase",
     "create_exclusive",
+    "delivered_manifest_sha256",
     "differing_cells",
     "environment_agreement",
     "error_lines",
@@ -343,10 +344,15 @@ def _admitted_apart_from_aliasing(
 
 
 #: The final run's tables only the SAS aliasing reads (AAP 0.5.4, 0.6.1): the replica fit's
-#: estimates and its InvXPX. No comparison of rows 7-13 and no other acceptance check reads them,
-#: and triage names them as a gap when the aliasing they give is unestablished, so an admission
-#: finding about any of their files, index rows, manifest entries, shapes or matrix bindings
-#: withholds only the ``ALIASED`` comparison of the strata it concerns (AAP 0.6.4).
+#: estimates and its InvXPX. No comparison of rows 7-13 reads them: the ``ALIASED`` comparison and
+#: triage read only the aliasing they establish (:meth:`_Admitter._aliasing`). Admission still
+#: checks them as it checks every reference table, their shapes and cardinality and each InvXPX
+#: stratum's binding to ParameterEstimates included (:meth:`_Admitter._shapes`), and any reason it
+#: finds keeps the verdict BLOCKED. Such a reason confines which comparison is skipped only when its
+#: site records it to concern these tables and no other (:meth:`_Admitter._concern`): it then
+#: withholds just the ``ALIASED`` comparison of the strata it concerns, both strata for a whole
+#: table (AAP 0.6.4). Any other reason about them, such as one that also concerns
+#: ``parameter_estimates`` because an InvXPX stratum cannot be bound, stops every comparison.
 _ALIASING_ONLY_TABLES = ("glm_replica_estimates", "glm_invxpx")
 #: The ``(run, table)`` of each table of :data:`_ALIASING_ONLY_TABLES`.
 _ALIASING_ONLY_EVIDENCE: frozenset[tuple[str, str]] = frozenset(
@@ -675,11 +681,17 @@ class WarningClasses:
 class CompletionRecord:
     """What a session log's completion records establish (AAP 0.5.6 Completion), parsed once.
 
-    ``problems`` are the completion condition's reasons, none when it holds. ``syscc`` is the SYSCC
-    the records establish: a failure record's when one stands, so a log that also holds a success
-    record never yields 0; otherwise the one success record's; ``None`` when no record states one.
-    The acceptance check, the attempt record and the manifest's ``log.syscc`` all read this one
-    result, so they cannot disagree.
+    ``problems`` are the completion condition's reasons, none when it holds. They alone decide
+    acceptance: a ``syscc`` of 0 alone does not show that the condition holds.
+
+    ``syscc`` is the SYSCC the records print, as :func:`syscc_value` reads it. From
+    :func:`completion_record` it is the last failure record's whenever one stands, which can be 0,
+    and ``None`` when that record prints no integer; else the success record's when it is the only
+    status record; else ``None``, so two or more success records yield ``None`` whatever they
+    print. From :func:`control_completion` it is the last ``(WPCT ODA)`` record's when that is a
+    ``Control finished`` record, and ``None`` otherwise or when a ``Control halted`` record stands.
+    The acceptance check reads ``problems``, and the attempt record and the manifest's
+    ``log.syscc`` read ``syscc``, all from this one parse of the log.
     """
 
     syscc: int | None
@@ -708,8 +720,9 @@ class QualificationResult:
     environment record corroborates both, otherwise ``None``. ``tolerance_result`` is the
     07.02 PASS, FAIL and NOT COMPARED counts, when the caller supplies them; it never changes the
     verdict. ``loader_csvs`` holds the verified bytes of the two loader CSVs of admitted references.
-    ``run_record_problem`` says why the run record holds a subject value of the admitted store;
-    ``main`` then exits 2 before it prints, writes ``--json`` or writes the report.
+    ``run_record_problem`` says why the run record is invalid against :attr:`protected`, on every
+    path row 0 included; ``main`` then exits 2 before it prints, writes ``--json`` or writes the
+    report.
     """
 
     verdict: str
@@ -739,8 +752,9 @@ class QualificationResult:
     loader_csvs: Mapping[str, bytes] | None = field(
         default=None, repr=False, compare=False, hash=False
     )
-    #: The secret values and the admitted store's subject values, in every byte form, that no
-    #: path or label an output shows may hold (:meth:`ProtectedValues.held_by`).
+    #: The secret values and the subject values of the Python outcome and of a store that was read,
+    #: in every byte form, that no path, label or run record an output shows may hold
+    #: (:meth:`ProtectedValues.held_by`).
     protected: ProtectedValues | None = field(default=None, repr=False, compare=False, hash=False)
     #: When the comparisons ran (:attr:`Admission.comparable`), each stratum whose SAS aliasing is
     #: unestablished with its row-5 reason among ``reasons``: the comparisons ran on the admitted
@@ -1190,9 +1204,8 @@ def _reference_tables() -> Mapping[str, ReferenceTable]:
             ("PARAMCD", "ATPTN", "Label"),
             # The ODS NObs table (Label char, N NObsUsed NObsRead SumFreqsUsed SumFreqsRead num,
             # Label1 char, nvalue1 num, DependentVariables char), as PROC GLM wrote it on SAS
-            # 9.04.01M9P060525 with SAS/STAT 15.4 for the same fit; the planning values from the
-            # procedure documentation lacked all but Label and N. Extension (c) adds PARAMCD, ATPTN
-            # and the recorded WHERE, CLASS and MODEL texts first, in this storage order.
+            # 9.04.01M9P060525 with SAS/STAT 15.4 for the same fit. Extension (c) adds PARAMCD,
+            # ATPTN and the recorded WHERE, CLASS and MODEL texts first, in this storage order.
             _columns(
                 "PARAMCD ATPTN WPCT_WHERE WPCT_CLASS WPCT_MODEL Label N NObsUsed NObsRead "
                 "SumFreqsUsed SumFreqsRead Label1 nvalue1 DependentVariables",
@@ -1584,6 +1597,32 @@ _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 _READ_CHUNK = 1 << 20
+#: The size caps of a contained read, per artefact class: a file larger than its cap is refused
+#: from its ``fstat`` size before any byte is read, and a file that grows while it is read is
+#: refused once it passes the cap, so no input can exhaust memory (AAP 0.6.4). Each is far above
+#: what a real capture writes; a run record is about 320 KB.
+_JSON_READ_LIMIT = 64 << 20  # manifest.json, the recomputation evidence and the run record
+_TEXT_READ_LIMIT = 256 << 20  # the evidence index, CSV and HEX16 tables, logs, listings and diffs
+_NATIVE_READ_LIMIT = 512 << 20  # sas7bdat files
+#: The cap of each manifest and evidence-index format.
+_READ_LIMITS: Mapping[str, int] = MappingProxyType(
+    {
+        "json": _JSON_READ_LIMIT,
+        "csv": _TEXT_READ_LIMIT,
+        "hex16": _TEXT_READ_LIMIT,
+        "text": _TEXT_READ_LIMIT,
+        "sas7bdat": _NATIVE_READ_LIMIT,
+    }
+)
+#: The bytes one admission may read in all, both stores together: the class caps bound each file,
+#: this bounds a folder that lists many files at their caps. Every byte read counts, the bytes of
+#: a read that is then refused included, such as a file that changed size while it was read, and
+#: no read may take more than what remains (_Admitter._read).
+_ADMISSION_READ_BUDGET = 2 << 30
+#: The budgets of a directory inventory (:func:`list_contained`): the entries it enumerates in
+#: all, and the levels of directories below its root.
+_INVENTORY_ENTRIES = 10_000
+_INVENTORY_DEPTH = 16
 
 
 def _relative_parts(relative: str | os.PathLike[str]) -> tuple[str, ...]:
@@ -1634,25 +1673,56 @@ def _open_directories(parts: Sequence[str], shown: str) -> int:
     return descriptor
 
 
-def read_contained(root: str | os.PathLike[str], relative: str | os.PathLike[str]) -> bytes:
+def _over_limit(text: str, bound: int) -> InputDataError:
+    """The ``InputDataError`` of a contained file that holds more than ``bound`` bytes, marked with
+    ``read_limit`` (the bound) so a caller that keeps a byte budget or a per-format cap tells it
+    from the file's other faults (:func:`_read_limit_of`)."""
+    error = InputDataError(text)
+    error.read_limit = bound
+    return error
+
+
+def _read_limit_of(error: BaseException) -> int | None:
+    """The bound a contained read refused ``error``'s file past (:func:`_over_limit`), or None
+    when ``error`` is any other fault."""
+    bound = getattr(error, "read_limit", None)
+    return bound if isinstance(error, InputDataError) and isinstance(bound, int) else None
+
+
+def read_contained(
+    root: str | os.PathLike[str],
+    relative: str | os.PathLike[str],
+    *,
+    limit: int | None = None,
+    size: int | None = None,
+    charge: Callable[[int], object] | None = None,
+) -> bytes:
     """Read the regular file ``relative`` below ``root`` through a no-follow descriptor walk.
 
     ``root`` is made absolute without resolving links; ``/`` and then every component of ``root``
     and ``relative`` is opened relative to the previous descriptor with ``O_NOFOLLOW``, so the path
     that was checked is the file that is read. The file must be a regular file with one hard link.
+    The read is bounded as :func:`read_contained_at` bounds it, by ``limit`` (by default
+    :data:`_NATIVE_READ_LIMIT`) and ``size``, and ``charge`` is told the length of every chunk
+    read, as :func:`read_contained_at` tells it.
 
     Raises:
         FileNotFoundError: The file or a directory on its way does not exist.
         InputDataError: A component is a link or not a directory, the relative path holds an
             empty, ``.`` or ``..`` component or is absolute, or the file is a link, a special
-            file or a file with more than one hard link. The message names ``relative`` only.
+            file or a file with more than one hard link, or it holds more bytes than the bound
+            (marked as :func:`read_contained_at` marks it). The message names ``relative`` only.
+        ValueError: ``limit`` is negative, or ``size`` is given and the file is not ``size``
+            bytes long.
         OSError: Any other failure to open or read.
     """
     parts = _relative_parts(relative)
     shown = "/".join(parts)
     directory = _open_directories((*_absolute_parts(root), *parts[:-1]), shown)
     try:
-        return read_contained_at(directory, parts[-1], shown=shown)
+        return read_contained_at(
+            directory, parts[-1], shown=shown, limit=limit, size=size, charge=charge
+        )
     finally:
         os.close(directory)
 
@@ -1665,6 +1735,8 @@ def read_contained_at(
     private: bool = False,
     owned: bool = False,
     limit: int | None = None,
+    size: int | None = None,
+    charge: Callable[[int], object] | None = None,
 ) -> bytes:
     """Read the regular file ``name`` of the open directory ``directory`` without following a link.
 
@@ -1678,22 +1750,34 @@ def read_contained_at(
     other permission bit, so no other user can have written or read it. With ``owned``, it must be
     owned by the current user and carry no group or other write bit, so no other user can have
     written it; group and other read stay allowed, as for the 0644 files :func:`create_exclusive`
-    makes. Both are checked on the open descriptor before any byte is read. With ``limit`` (a byte
-    count, at least 0), a file whose open descriptor shows more than ``limit`` bytes is refused
-    before any byte is read, and at most ``limit + 1`` bytes are ever read, so a file that grows
-    while it is read is refused too; the bytes held never exceed ``limit``.
+    makes. Both are checked on the open descriptor before any byte is read.
+
+    The read is always bounded. ``limit`` (a byte count, at least 0) is the caller's bound; without
+    it the bound is :data:`_NATIVE_READ_LIMIT`, the largest class cap of :data:`_READ_LIMITS`. A
+    file whose open descriptor shows more bytes than the bound, or a size other than ``size`` when
+    that is given, is refused before any byte is read. At most one byte past the bound (``size``
+    when it is given, else the bound) is ever asked for, so a file that grows while it is read is
+    refused too and the bytes held never exceed the bound.
+
+    ``charge``, when it is given, is called with the length of each chunk as soon as it is read,
+    before any check of the bytes, so a caller that keeps a budget counts every byte read, the
+    bytes of a read that is then refused included. Without it nothing is counted.
 
     Raises:
         FileNotFoundError: The file does not exist.
         InputDataError: ``name`` is not one plain path component; the file is a link, a special
             file or a file with more than one hard link; with ``private`` or ``owned``, it is owned
             by another user; with ``private``, it has a group or other permission bit; with
-            ``owned``, a group or other write bit; or it holds more than ``limit`` bytes.
-        ValueError: ``limit`` is negative.
+            ``owned``, a group or other write bit; or it holds more bytes than the bound, when it
+            is opened or while it is read, a refusal that carries the bound as ``read_limit``
+            (:func:`_read_limit_of`).
+        ValueError: ``limit`` is negative, or ``size`` is given and the file is not ``size`` bytes
+            long, when it is opened or when it is read.
         OSError: Any other failure to open or read.
     """
     if limit is not None and limit < 0:
         raise ValueError("a read limit must be at least 0 bytes")
+    bound_limit = _NATIVE_READ_LIMIT if limit is None else limit
     if len(_relative_parts(name)) != 1:
         raise InputDataError("a contained file name must be one path component")
     shown = name if shown is None else shown
@@ -1723,25 +1807,34 @@ def read_contained_at(
                 f"{shown}: is writable by its group or others "
                 f"(mode {stat.S_IMODE(info.st_mode):04o})"
             )
-        if limit is not None and info.st_size > limit:
-            raise InputDataError(
-                f"{shown}: holds {info.st_size} bytes, more than its limit of {limit}"
+        if size is not None and info.st_size != size:
+            raise ValueError(f"{shown}: is not of the expected size")
+        if info.st_size > bound_limit:
+            raise _over_limit(
+                f"{shown}: holds {info.st_size} bytes, more than its limit of {bound_limit}",
+                bound_limit,
             )
         os.set_blocking(descriptor, True)
+        # The bytes themselves are bounded too, as the size may change after the fstat.
+        bound = bound_limit if size is None else size
         chunks = []
-        held = 0
-        while True:
-            # One byte past the limit is the most ever asked for: it tells growth from the end.
-            wanted = _READ_CHUNK if limit is None else min(_READ_CHUNK, limit + 1 - held)
-            chunk = os.read(descriptor, wanted)
+        total = 0
+        while total <= bound:
+            # One byte past the bound is the most ever asked for: it tells growth from the end.
+            chunk = os.read(descriptor, min(_READ_CHUNK, bound + 1 - total))
             if not chunk:
                 break
+            if charge is not None:
+                charge(len(chunk))
             chunks.append(chunk)
-            held += len(chunk)
-            if limit is not None and held > limit:
-                raise InputDataError(
-                    f"{shown}: grew past its limit of {limit} bytes while it was read"
-                )
+            total += len(chunk)
+        if total > bound_limit:
+            raise _over_limit(
+                f"{shown}: grew past its limit of {bound_limit} bytes while it was read",
+                bound_limit,
+            )
+        if size is not None and total != size:
+            raise ValueError(f"{shown}: changed size while it was read")
         return b"".join(chunks)
     finally:
         os.close(descriptor)
@@ -1752,19 +1845,36 @@ def list_contained(root: str | os.PathLike[str]) -> tuple[str, ...]:
 
     The walk opens each directory without following a link. A link or any entry that is neither
     a regular file nor a directory raises ``InputDataError``; a missing ``root`` raises
-    ``FileNotFoundError``.
+    ``FileNotFoundError``. The walk is bounded while it enumerates: more than
+    :data:`_INVENTORY_ENTRIES` entries in all, or a directory more than :data:`_INVENTORY_DEPTH`
+    levels below ``root``, raises ``OSError`` with ``errno.EFBIG``, and its message names no entry.
     """
     found: list[str] = []
+    entries = 0
     top = _open_directories(_absolute_parts(root), "the directory itself")
 
-    def walk(descriptor: int, prefix: str) -> None:
-        for name in sorted(os.listdir(descriptor)):
+    def walk(descriptor: int, prefix: str, depth: int) -> None:
+        nonlocal entries
+        names: list[str] = []
+        with os.scandir(descriptor) as listing:
+            for entry in listing:
+                entries += 1
+                if entries > _INVENTORY_ENTRIES:
+                    raise OSError(
+                        errno.EFBIG, f"the inventory holds more than {_INVENTORY_ENTRIES} entries"
+                    )
+                names.append(entry.name)
+        for name in sorted(names):
             relative = f"{prefix}{name}"
             info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
             if stat.S_ISDIR(info.st_mode):
+                if depth == _INVENTORY_DEPTH:
+                    raise OSError(
+                        errno.EFBIG, f"the inventory nests more than {_INVENTORY_DEPTH} levels"
+                    )
                 child = os.open(name, _DIRECTORY_FLAGS, dir_fd=descriptor)
                 try:
-                    walk(child, f"{relative}/")
+                    walk(child, f"{relative}/", depth + 1)
                 finally:
                     os.close(child)
             elif stat.S_ISREG(info.st_mode):
@@ -1773,7 +1883,7 @@ def list_contained(root: str | os.PathLike[str]) -> tuple[str, ...]:
                 raise InputDataError(f"{relative}: is a link or a special file")
 
     try:
-        walk(top, "")
+        walk(top, "", 0)
     finally:
         os.close(top)
     return tuple(found)
@@ -1789,18 +1899,188 @@ def _is_directory(path: str | os.PathLike[str]) -> bool:
     return True
 
 
-def _exclusive_parent(path: str | os.PathLike[str]) -> tuple[int, str]:
+class _Protected(NamedTuple):
+    """A directory no new output may be placed in or below, known by its device and inode, and
+    the refusal that names it. Below ``exempt``, when given, placement is permitted again: the
+    checkout refuses ``--json`` everywhere but below ``python/wpct/outputs/``."""
+
+    identity: tuple[int, int]
+    refusal: str
+    exempt: tuple[int, int] | None = None
+
+
+def _identity(path: str | os.PathLike[str] | None) -> tuple[int, int] | None:
+    """The device and inode of what ``path`` names now, links followed; None when it names
+    nothing that can be inspected."""
+    if path is None:
+        return None
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _protected_directory(
+    path: str | os.PathLike[str] | None,
+    refusal: str,
+    exempt: str | os.PathLike[str] | None = None,
+) -> tuple[_Protected, ...]:
+    """``path`` as the one :class:`_Protected` directory it names now, or none when it names
+    nothing: a missing directory holds no file a placement could reach."""
+    identity = _identity(path)
+    if identity is None:
+        return ()
+    return (_Protected(identity, refusal, _identity(exempt)),)
+
+
+#: Why :func:`_placed_directory` refuses a shared directory where ``private`` is asked for.
+_NOT_PRIVATE = (
+    "the directory is not private: another user owns it or may write to it, so a file created "
+    "there could be replaced before it is removed again"
+)
+
+
+def _placed_directory(
+    parts: Sequence[str],
+    protected: Sequence[_Protected],
+    target: str | os.PathLike[str],
+    resolved: str | os.PathLike[str] | None = None,
+    *,
+    private: bool = False,
+) -> int:
+    """Open ``/`` and then each of ``parts`` relative to the previous descriptor with
+    ``O_DIRECTORY|O_NOFOLLOW``; return the last descriptor, which belongs to the caller.
+
+    Every directory is identified by ``fstat`` of the descriptor just opened, and the last one is
+    the descriptor the caller then creates in, so the placement decision is bound to the
+    directories used, never to a path looked up again (CWE-367). Meeting a ``protected``
+    directory refuses the placement, unless the walk then meets that directory's exemption. With
+    ``private``, the last directory must be owned by this process's effective user and writable
+    by no one else, so no other user can replace a name in it. ``target``, and ``resolved`` (else
+    its absolute form), name the destination in a refusal.
+
+    Raises:
+        OutputPathError: The walk meets a protected directory and not its exemption, or the last
+            directory is not private where ``private`` asks it to be.
+        FileNotFoundError: A component is missing.
+        InputDataError: A component is ``.``, ``..``, a link or not a directory.
+        OSError: Any other failure to open or inspect a directory.
+    """
+    shown = os.path.abspath(os.fspath(target)) if resolved is None else resolved
+    descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        pending: list[_Protected] = []
+        info = os.fstat(descriptor)
+        for index in range(len(parts) + 1):
+            if index:
+                part = parts[index - 1]
+                if part in (".", ".."):
+                    raise InputDataError(
+                        f"the destination's directory: the path steps through '{part}'"
+                    )
+                try:
+                    child = os.open(part, _DIRECTORY_FLAGS, dir_fd=descriptor)
+                except FileNotFoundError:
+                    raise FileNotFoundError(
+                        errno.ENOENT, "not found", "the destination's directory"
+                    ) from None
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK):
+                        raise InputDataError(
+                            "the destination's directory: a component of the path is a link or "
+                            "not a directory"
+                        ) from exc
+                    raise
+                os.close(descriptor)
+                descriptor = child
+                info = os.fstat(descriptor)
+            identity = (info.st_dev, info.st_ino)
+            pending = [root for root in pending if root.exempt != identity]
+            pending.extend(root for root in protected if root.identity == identity)
+        if pending:
+            raise OutputPathError(target, shown, pending[0].refusal)
+        shared = info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        if private and (info.st_uid != os.geteuid() or shared):
+            raise OutputPathError(target, shown, _NOT_PRIVATE)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _refuse_protected_ancestry(
+    descriptor: int,
+    protected: Sequence[_Protected],
+    target: str | os.PathLike[str],
+    shown: str | os.PathLike[str],
+) -> None:
+    """Refuse a placement in the open directory ``descriptor`` that now lies in or below a
+    ``protected`` directory, decided on the directories that hold it at this moment (CWE-367).
+
+    A walk from ``/`` (:func:`_placed_directory`) judges each directory as it passes it, so an
+    ancestor moved beneath a store once the walk has passed it goes unseen, while the descriptor
+    walked to follows its directory to the new place. This climbs from ``descriptor`` itself
+    instead: each ``..`` is opened relative to the directory before it with
+    ``O_DIRECTORY|O_NOFOLLOW`` and identified by ``fstat``, until a directory is its own parent,
+    as ``/`` is. The chain is then judged from the top as :func:`_placed_directory` judges the
+    directories it opens: a protected directory refuses unless its exemption lies between it and
+    ``descriptor``. Nothing is created or changed, and ``descriptor`` stays open. POSIX has no
+    create that holds its directory's ancestry fixed, so this check and the create it guards stay
+    two operations: a directory moved between them is seen by the caller's next check.
+
+    Raises:
+        OutputPathError: A protected directory holds ``descriptor`` and no exemption lies below
+            it; ``target`` and ``shown`` name the destination.
+        OSError: A parent cannot be opened or inspected, as when the directory was removed.
+    """
+    if not protected:
+        return
+    info = os.fstat(descriptor)
+    chain = [(info.st_dev, info.st_ino)]
+    current = descriptor
+    try:
+        while True:
+            parent = os.open("..", _DIRECTORY_FLAGS, dir_fd=current)
+            if current != descriptor:
+                os.close(current)
+            current = parent
+            info = os.fstat(current)
+            identity = (info.st_dev, info.st_ino)
+            if identity in chain:
+                break
+            chain.append(identity)
+    finally:
+        if current != descriptor:
+            os.close(current)
+    pending: list[_Protected] = []
+    for identity in reversed(chain):
+        pending = [root for root in pending if root.exempt != identity]
+        pending.extend(root for root in protected if root.identity == identity)
+    if pending:
+        raise OutputPathError(target, shown, pending[0].refusal)
+
+
+def _exclusive_parent(
+    path: str | os.PathLike[str],
+    protected: Sequence[_Protected] = (),
+    *,
+    private: bool = False,
+) -> tuple[int, str]:
     """Open the directory that is to hold the new file ``path``; return its descriptor, which
     belongs to the caller, and the file's name.
 
-    A relative path is taken against the working directory. ``/`` and then each directory
-    component is opened with ``O_DIRECTORY|O_NOFOLLOW`` relative to the previous descriptor: an
-    empty or ``.`` component names the directory already open and is skipped, while ``..`` and
-    links are refused. A path ending in ``/`` or ``/.`` names a directory, not a file.
+    The path is walked as given, never normalised first, so the directory checked is the one
+    opened: a relative path is taken against the working directory, and ``/`` and then each
+    directory component is opened with ``O_DIRECTORY|O_NOFOLLOW`` relative to the previous
+    descriptor. An empty or ``.`` component names the directory already open and is skipped,
+    while ``..`` and links are refused. A path ending in ``/`` or ``/.`` names a directory, not a
+    file. ``protected`` and ``private`` are the placement rules of :func:`_placed_directory`,
+    decided on the descriptors walked.
 
     Raises:
-        OutputPathError: The path steps through ``..`` or a link, names a directory, or its parent
-            is missing or not a directory.
+        OutputPathError: The path steps through ``..`` or a link, names a directory, its parent
+            is missing or not a directory, or the placement rules refuse it.
         OSError: Any other failure to open a directory.
     """
     text = os.fspath(path)
@@ -1811,8 +2091,11 @@ def _exclusive_parent(path: str | os.PathLike[str]) -> tuple[int, str]:
     if name in ("", "."):
         raise OutputPathError(path, os.path.abspath(text), "the path names a directory, not a file")
     try:
-        parent = _open_directories(
-            [part for part in directories if part not in ("", ".")], "the destination's directory"
+        parent = _placed_directory(
+            [part for part in directories if part not in ("", ".")],
+            protected,
+            path,
+            private=private,
         )
     except (FileNotFoundError, InputDataError) as exc:
         raise OutputPathError(
@@ -1821,18 +2104,21 @@ def _exclusive_parent(path: str | os.PathLike[str]) -> tuple[int, str]:
     return parent, name
 
 
-def _vet_exclusive(path: str | os.PathLike[str]) -> None:
-    """Refuse now, before any work, a destination :func:`create_exclusive` would refuse.
+def _vet_exclusive(
+    path: str | os.PathLike[str], protected: Sequence[_Protected] = ()
+) -> None:
+    """Refuse now, before any work, a destination :func:`_create_placed` would refuse.
 
-    The parent is opened through the same walk and the name must be absent. The exclusive create
-    still decides at write time, so an entry made in between is refused then.
+    The parent is opened through the same walk, under the same ``protected`` directories, and the
+    name must be absent. The exclusive create still decides at write time, walking again, so a
+    directory or an entry changed in between is refused then.
 
     Raises:
-        OutputPathError: As :func:`create_exclusive` for the walk, or the name exists, as a
+        OutputPathError: As :func:`_create_placed` for the walk, or the name exists, as a
             directory, a link or any other entry.
         OSError: The name cannot be inspected, for example because it is too long.
     """
-    parent, name = _exclusive_parent(path)
+    parent, name = _exclusive_parent(path, protected)
     try:
         reason = _existing_refusal(parent, name)
     finally:
@@ -1871,9 +2157,39 @@ def create_exclusive(path: str | os.PathLike[str], data: bytes) -> None:
             missing or not a directory, or the file already exists.
         OSError: Any other failure to create or write.
     """
-    parent, name = _exclusive_parent(path)
+    _create_placed(path, data, ())
+
+
+def _create_placed(
+    path: str | os.PathLike[str], data: bytes, protected: Sequence[_Protected]
+) -> None:
+    """:func:`create_exclusive` under the placement rules ``protected``, decided at write time on
+    the very descriptors the file is created through (:func:`_placed_directory`), so a decision
+    made before the run is never trusted in place of this one. The parent's ancestry, climbed
+    through ``..`` (:func:`_refuse_protected_ancestry`), is checked again immediately before the
+    create and once the file exists, before a byte is written: a parent moved beneath a protected
+    directory after the walk is refused, and a file created in that instant is removed again
+    while its name still holds it (:func:`_remove_created`).
+
+    Raises:
+        OutputPathError: As :func:`create_exclusive`, or the walk or the ancestry meets a
+            protected directory.
+        OSError: Any other failure to create or write, or to inspect the ancestry.
+    """
+    parent, name = _exclusive_parent(path, protected)
+    shown = os.path.abspath(os.fspath(path))
     try:
+        _refuse_protected_ancestry(parent, protected, path, shown)
         descriptor = _create_at(parent, name, path)
+        identity: tuple[int, int] | None = None
+        try:
+            info = os.fstat(descriptor)
+            identity = (info.st_dev, info.st_ino)
+            _refuse_protected_ancestry(parent, protected, path, shown)
+        except BaseException:
+            os.close(descriptor)
+            _remove_created(parent, [(name, identity)])
+            raise
     finally:
         os.close(parent)
     _write_new_file(descriptor, data)
@@ -1902,38 +2218,53 @@ def _create_at(parent: int, name: str, path: str | os.PathLike[str]) -> int:
 
 
 def _create_exclusive_together(
-    directory: Path, files: Sequence[tuple[str, bytes]]
+    directory: str | os.PathLike[str],
+    files: Sequence[tuple[str, bytes]],
+    protected: Sequence[_Protected] = (),
+    *,
+    private: bool = False,
 ) -> tuple[Path, ...]:
-    """Create each file ``name`` of ``files`` in ``directory`` holding its bytes: all or none.
+    """Create each file ``name`` of ``files`` in ``directory`` holding its bytes, each exclusively,
+    with a best-effort rollback: the call never promises all of them or none.
 
-    ``directory`` is opened once through the walk of :func:`create_exclusive`, and every name is
-    vetted in it, as :func:`_vet_exclusive` vets one, before the first file is created there. When
-    a create or a write still fails, each file this call created is removed again through the same
-    directory descriptor, and only while its name still holds the file that was created, so no
-    entry this call did not create is ever removed. Returns the paths, in the order of ``files``.
+    ``directory`` is walked as given, never normalised first, and opened once through the walk of
+    :func:`create_exclusive` under the placement rules ``protected`` and ``private``
+    (:func:`_placed_directory`). Every name is vetted in it, as :func:`_vet_exclusive` vets one,
+    before the first file is created there. The directory's ancestry, climbed through ``..``
+    (:func:`_refuse_protected_ancestry`), is checked again once the names are vetted and after
+    each file is created, before its bytes are written, so a directory moved beneath a protected
+    one after the walk is refused there. When a create, a write or that check still fails, each
+    file this call created is removed again by name through the same directory descriptor, and
+    only while that name still holds the file that was created (:func:`_remove_created`). A file
+    that cannot be removed, or whose name another entry took, survives, and the error names it.
+    Returns the paths, in the order of ``files``, below the absolute form of ``directory``.
 
     Raises:
-        OutputPathError: As :func:`create_exclusive`, for the first file refused; the message
-            names every file and says that none was left, or which could not be removed.
+        OutputPathError: As :func:`create_exclusive`, or the placement rules, for the first file
+            refused; the message names every file and says that none was written, that none was
+            left, or which could not be removed.
         OSError: Any other failure to inspect, create or write, with its errno; the message names
             every file in the same way.
         ValueError: ``files`` is empty.
     """
     if not files:
         raise ValueError("there is no file to create")
-    paths = tuple(directory / name for name, _ in files)
+    text = os.fspath(directory)
     together = f"{' and '.join(name for name, _ in files)} are written together or not at all"
-    current = paths[0]
+    current = Path(os.path.join(text, files[0][0]))
     try:
-        parent, _ = _exclusive_parent(current)
+        parent, _ = _exclusive_parent(current, protected, private=private)
     except (OutputPathError, OSError) as exc:
         raise _naming_together(exc, current, f"{together}, and none was written") from exc
+    # The walk refused every '..', so the absolute form names the directory that was opened.
+    paths = tuple(Path(os.path.abspath(text)) / name for name, _ in files)
     try:
         try:
             for (name, _), current in zip(files, paths):
                 reason = _existing_refusal(parent, name)
                 if reason is not None:
                     raise OutputPathError(current, os.path.abspath(current), reason)
+            _refuse_protected_ancestry(parent, protected, current, os.path.abspath(current))
         except (OutputPathError, OSError) as exc:
             raise _naming_together(exc, current, f"{together}, and none was written") from exc
         created: list[tuple[str, tuple[int, int] | None]] = []
@@ -1947,6 +2278,13 @@ def _create_exclusive_together(
                     os.close(descriptor)
                     raise
                 created.append((name, (info.st_dev, info.st_ino)))
+                try:
+                    _refuse_protected_ancestry(
+                        parent, protected, current, os.path.abspath(current)
+                    )
+                except BaseException:
+                    os.close(descriptor)
+                    raise
                 _write_new_file(descriptor, data)
         except BaseException as exc:
             left = _remove_created(parent, created)
@@ -1968,6 +2306,11 @@ def _remove_created(
     A name is removed only while it still holds the created file, the device and inode recorded at
     creation seen without following a link; a name whose identity was never recorded, that now
     holds another entry or that cannot be removed is left and returned. A name already gone is not.
+    The check and the removal are two operations on the name, with no way to unlink by descriptor,
+    so another user's entry is safe from them only where no other user can write to ``parent``:
+    the triage writer creates its outputs only in a private directory (``private`` of
+    :func:`_placed_directory`). A writer running as this same user could still swap a name in
+    between, and its entry would be removed.
     """
     left = []
     for name, identity in reversed(created):
@@ -1997,7 +2340,8 @@ def _naming_together(
 
 
 def _write_new_file(descriptor: int, data: bytes) -> None:
-    """Write ``data`` through the raw ``descriptor`` of a file just created, then close it.
+    """Write ``data`` through the raw ``descriptor`` of a file just created, or of the report
+    :func:`_open_report` just truncated, then close it.
 
     The descriptor is closed even when it cannot be wrapped in a file object, so no raw descriptor
     outlives the call.
@@ -2009,6 +2353,192 @@ def _write_new_file(descriptor: int, data: bytes) -> None:
         raise
     with handle:
         handle.write(data)
+
+
+def _report_protected(
+    references: str | os.PathLike[str] | None, external_evidence: str | os.PathLike[str] | None
+) -> tuple[_Protected, ...]:
+    """The reference stores as the directories the report may not lie in, as they are now."""
+    return (
+        *_protected_directory(references, "the report destination lies inside --references"),
+        *_protected_directory(
+            external_evidence, "the report destination lies inside --external-evidence"
+        ),
+    )
+
+
+def _report_parts(paths: RepoPaths) -> tuple[Path, str, tuple[str, ...]]:
+    """The report file, its resolved form for messages, and the components from ``/`` of its
+    directory: the resolved write root's, then those below the write root."""
+    target = paths.report_file
+    relative = target.relative_to(paths.write_root)
+    parts = (*_absolute_parts(os.path.realpath(paths.write_root)), *relative.parts[:-1])
+    return target, os.path.realpath(target), parts
+
+
+def _bind_report(paths: RepoPaths, protected: Sequence[_Protected], opened: int) -> None:
+    """Refuse the open report file ``opened`` unless the report's path, walked again from ``/``,
+    leads through no ``protected`` store to that very file (AAP 0.6.4).
+
+    The resolved write root and each directory below it to the report's are opened from ``/``
+    without following a link and identified by ``fstat`` (:func:`_placed_directory`). Every one
+    must be there, and the report's name in the last must hold the file that is open, seen
+    without following a link. :func:`_open_report` calls this before it truncates the file, so a
+    store moved into the place of the report's directory after that directory was opened is
+    refused while every byte of the store's files is still in place.
+
+    Raises:
+        OutputPathError: A store holds the report's directory, a directory on the way is missing,
+            a link or not a directory, or the open file is not the one its name holds.
+        OSError: Any other failure to open or inspect a directory or the report.
+    """
+    target, resolved, parts = _report_parts(paths)
+    try:
+        parent = _placed_directory(parts, protected, target, resolved)
+    except (FileNotFoundError, InputDataError) as exc:
+        raise OutputPathError(
+            target, resolved, f"the report's directory cannot be opened safely: {exc}"
+        ) from exc
+    try:
+        try:
+            entry = os.stat(target.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            entry = None
+        if entry is None or not os.path.samestat(entry, os.fstat(opened)):
+            raise OutputPathError(
+                target,
+                resolved,
+                "the report file that was opened is not the one its directory holds, so nothing "
+                "was written to it",
+            )
+    finally:
+        os.close(parent)
+
+
+#: How the report file is opened: created when missing, never truncated by the open, never
+#: through a link, and without waiting on a FIFO.
+_REPORT_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+#: Why an open of the report file is refused, by the errno the open gave.
+_REPORT_OPEN_REFUSALS = MappingProxyType(
+    {
+        errno.ELOOP: "the report file is a link",
+        errno.EMLINK: "the report file is a link",
+        errno.EISDIR: "the report file is a directory, not a regular file",
+        errno.ENXIO: "the report file is a special file, not a regular file",
+    }
+)
+
+
+def _open_report(
+    paths: RepoPaths,
+    protected: Sequence[_Protected],
+    stores: tuple[str | os.PathLike[str] | None, str | os.PathLike[str] | None],
+) -> int:
+    """Open ``paths.report_file`` for writing and return its raw descriptor, truncated and
+    blocking, which belongs to the caller. Nothing is truncated before the file and every
+    directory holding it are shown to lie in no ``protected`` store (AAP 0.6.4, 0.8.3).
+
+    ``vet_fixed_destination``, the paths guard's check, runs before this. Its opener,
+    ``open_fixed_destination``, truncates the file it opens before it returns, so a store moved
+    into the report directory's place before that call would lose its file's bytes before any
+    check of the open file could refuse it; this opener takes its place, in the same walk
+    (CWE-367):
+
+    - The resolved write root and each directory below it to the report's are opened from ``/``
+      without following a link, each identified by ``fstat`` and refused when it is a protected
+      store (:func:`_placed_directory`). A missing directory is made in the one above it, once
+      that one's ancestry, climbed through ``..``, holds no store
+      (:func:`_refuse_protected_ancestry`), and is then opened the same way.
+    - The report's name is opened in the last directory after the same ancestry check, with
+      ``O_WRONLY|O_CREAT|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`` and mode 0644: a missing file is
+      created, an existing one keeps its bytes, and a link, a directory or a FIFO is refused.
+    - The open file must be a regular file with a single hard link, the ancestry of its directory
+      must still hold no store, and the report's path, walked again from ``/`` under the
+      ``protected`` stores and those ``stores`` name now, must lead to that very file
+      (:func:`_bind_report`).
+
+    Only then is the file truncated and made blocking. A refusal or failure after the open closes
+    the file untruncated and, when this call created it, removes it again while its name still
+    holds it (:func:`_remove_created`). POSIX leaves a window between each check and the call it
+    guards, so a directory moved beneath a store in that instant can receive a directory made on
+    the way, which stays, or the new empty report file, which the next check refuses and removes.
+
+    Raises:
+        OutputPathError: A store holds the report or a directory above it; a directory on the
+            way is a link or not a directory; the report is a link, a directory, a special file
+            or a file with more than one hard link; or the open file is not the one its path
+            names.
+        OSError: Any other failure to make, open or inspect a directory or the report, or to
+            truncate it.
+    """
+    target, resolved, parts = _report_parts(paths)
+    present = len(parts)
+    while True:
+        try:
+            parent = _placed_directory(parts[:present], protected, target, resolved)
+            break
+        except FileNotFoundError as exc:
+            if not present:
+                raise OutputPathError(
+                    target, resolved, f"the report's directory cannot be opened safely: {exc}"
+                ) from exc
+            present -= 1
+        except InputDataError as exc:
+            raise OutputPathError(
+                target, resolved, f"the report's directory cannot be opened safely: {exc}"
+            ) from exc
+    try:
+        for part in parts[present:]:
+            _refuse_protected_ancestry(parent, protected, target, resolved)
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, dir_fd=parent)
+            try:
+                child = os.open(part, _DIRECTORY_FLAGS, dir_fd=parent)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK):
+                    raise OutputPathError(
+                        target,
+                        resolved,
+                        "the report's directory cannot be opened safely: a component of the "
+                        "path is a link or not a directory",
+                    ) from exc
+                raise
+            os.close(parent)
+            parent = child
+        _refuse_protected_ancestry(parent, protected, target, resolved)
+        created = True
+        try:
+            try:
+                descriptor = os.open(target.name, _REPORT_FLAGS | os.O_EXCL, 0o644, dir_fd=parent)
+            except FileExistsError:
+                created = False
+                descriptor = os.open(target.name, _REPORT_FLAGS, 0o644, dir_fd=parent)
+        except OSError as exc:
+            if exc.errno in _REPORT_OPEN_REFUSALS:
+                raise OutputPathError(target, resolved, _REPORT_OPEN_REFUSALS[exc.errno]) from exc
+            raise
+        identity: tuple[int, int] | None = None
+        try:
+            info = os.fstat(descriptor)
+            identity = (info.st_dev, info.st_ino)
+            if not stat.S_ISREG(info.st_mode):
+                raise OutputPathError(target, resolved, "the report file is not a regular file")
+            if info.st_nlink != 1:
+                raise OutputPathError(
+                    target, resolved, f"the report file has {info.st_nlink} hard links"
+                )
+            _refuse_protected_ancestry(parent, protected, target, resolved)
+            _bind_report(paths, (*protected, *_report_protected(*stores)), descriptor)
+            os.ftruncate(descriptor, 0)
+            os.set_blocking(descriptor, True)
+        except BaseException:
+            os.close(descriptor)
+            if created:
+                _remove_created(parent, [(target.name, identity)])
+            raise
+    finally:
+        os.close(parent)
+    return descriptor
 
 
 _SCRATCH_PREFIX = "wpct-qualify-"
@@ -2030,41 +2560,106 @@ def scratch_candidates() -> list[str]:
     return candidates
 
 
-class _PrivateCopies:
-    """One private directory (mode 0700) of the hash-verified loader CSVs, for the export loader
-    that reads a directory (:func:`_load_exports`, AAP 0.4.5); no other verified bytes are copied.
+#: Why a temporary directory is refused for the private copies.
+_COPIES_INSIDE = (
+    "the temporary directory for qualify's private copies lies inside the checkout, --references "
+    "or --external-evidence"
+)
+#: Random names tried for the private copies' directory before the candidate is given up.
+_SCRATCH_ATTEMPTS = 100
 
-    The directory is made in the first of :func:`scratch_candidates` that exists and can hold
-    it, as :mod:`tempfile` would choose, but each existing candidate is first checked, links
-    resolved, to lie outside every ``protected`` directory (the checkout and the reference
-    stores), so no copy and no probe is ever written inside one (AAP 0.6.4, 0.8.3). Each copy is
-    created exclusively with mode 0600 below an ``area`` subdirectory, keeping its relative path.
-    ``_private_copies`` removes the directory when its context ends.
+
+def _remove_tree_at(directory: int) -> None:
+    """Remove every entry of the open directory ``directory``, depth first, through directory
+    descriptors and never following a link; the directory itself stays. An entry already gone
+    is passed over.
 
     Raises:
-        OutputPathError: The first existing candidate lies inside a protected directory.
-        OSError: No candidate can hold a new private directory.
+        OSError: An entry cannot be inspected, opened or removed.
+    """
+    for name in os.listdir(directory):
+        try:
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            child = os.open(name, _DIRECTORY_FLAGS, dir_fd=directory)
+            try:
+                _remove_tree_at(child)
+            finally:
+                os.close(child)
+            os.rmdir(name, dir_fd=directory)
+        else:
+            os.unlink(name, dir_fd=directory)
+
+
+class _PrivateCopies:
+    """One private directory (mode 0700) of the export bytes :func:`_load_exports` hands the
+    export loader, which reads a directory (AAP 0.4.5): the hash-verified loader CSVs of admitted
+    references or, when none was admitted, the snapshots of the default export directory's fixed
+    export names, read through descriptors (:func:`_default_export_snapshots`); no other bytes
+    are copied.
+
+    The directory is made in the first of :func:`scratch_candidates` that exists and can hold it,
+    as :mod:`tempfile` would choose, without its write probe. Each candidate is resolved, then
+    walked from ``/`` without following a link, every directory identified by ``fstat`` on its
+    own descriptor (:func:`_placed_directory`), so one that is or lies in a ``protected``
+    directory (the checkout and the reference stores) is refused before anything is written
+    there (AAP 0.6.4, 0.8.3). The new directory is made through the candidate's descriptor with
+    mode 0700, opened without following a link, accepted only as a directory this user owns, and
+    held open with its parent. ``root`` is its ``/proc/self/fd/<n>`` path, so the export loader,
+    which takes a path, reads the copies through that descriptor: a directory renamed or replaced
+    on the way to it after the check can neither move the copies nor put other bytes in their
+    place. Each copy is created exclusively, mode 0600, through the descriptors below an ``area``
+    subdirectory, keeping its relative path, and :meth:`close` removes everything through the
+    same descriptors. ``location`` is where the directory was made, for messages.
+    ``_private_copies`` removes the directory when its context ends.
+
+    An ancestor moved beneath a protected directory after the walk would carry the descriptors
+    with it, so the ancestry is climbed again from the descriptor about to be used
+    (:func:`_refuse_protected_ancestry`): the candidate's immediately before the directory is made
+    in it, the new directory's once it is open, and the new directory's before each copy is
+    created and after it is written, which is the last step before the loader reads. A refusal
+    removes what was made first, through the descriptors: the new directory while it is still
+    empty, else every copy in it, so no copy stays inside a store.
+
+    Raises:
+        OutputPathError: The first existing candidate is or lies inside a protected directory,
+            or comes to lie inside one before the new directory is made or opened.
+        OSError: No candidate can hold a new private directory, for example because none is
+            writable or ``/proc/self/fd`` does not show the directory made.
     """
 
     def __init__(self, protected: Iterable[str | os.PathLike[str] | None]) -> None:
-        roots = [Path(os.path.realpath(root)) for root in protected if root is not None]
+        roots = tuple(
+            entry
+            for root in protected
+            if root is not None
+            for entry in _protected_directory(root, _COPIES_INSIDE)
+        )
         failure: OSError | None = None
         for candidate in scratch_candidates():
-            if not os.path.isdir(candidate):
-                continue
-            resolved = Path(os.path.realpath(candidate))
-            if any(resolved == root or resolved.is_relative_to(root) for root in roots):
-                raise OutputPathError(
-                    candidate,
-                    resolved,
-                    "the temporary directory for qualify's private copies lies inside the "
-                    "checkout, --references or --external-evidence",
-                )
+            resolved = os.path.realpath(candidate)
             try:
-                self.root = Path(tempfile.mkdtemp(prefix=_SCRATCH_PREFIX, dir=candidate))
+                parent = _placed_directory(_absolute_parts(resolved), roots, candidate, resolved)
+            except (FileNotFoundError, InputDataError):
+                continue
             except OSError as exc:
                 failure = exc
                 continue
+            try:
+                self._name, self._directory = self._make(parent, roots, candidate, resolved)
+            except OSError as exc:
+                os.close(parent)
+                failure = exc
+                continue
+            except BaseException:
+                os.close(parent)
+                raise
+            self._roots = roots
+            self._parent = parent
+            self.location = Path(resolved, self._name)
+            self.root = Path(f"/proc/self/fd/{self._directory}")
             self.closed = False
             return
         raise OSError(
@@ -2072,14 +2667,119 @@ class _PrivateCopies:
             + ("" if failure is None else f" ({failure.strerror or type(failure).__name__})")
         )
 
+    @staticmethod
+    def _make(
+        parent: int, roots: Sequence[_Protected], candidate: str, resolved: str
+    ) -> tuple[str, int]:
+        """Make a new directory of a random name in the open directory ``parent`` and return its
+        name and its descriptor, which belongs to the caller.
+
+        ``parent``'s ancestry is checked against ``roots`` immediately before each ``mkdir``, and
+        the new directory's once it is open (:func:`_refuse_protected_ancestry`). A directory
+        made before a refusal or failure is removed again, only while its name in ``parent``
+        still holds it; ``rmdir`` removes only an empty directory, and POSIX leaves a window
+        between that check and the removal in which a writer as this user could swap the name.
+        ``candidate`` and ``resolved`` name the candidate in a refusal.
+
+        Raises:
+            OutputPathError: ``parent`` or the new directory lies in or below one of ``roots``.
+            OSError: No unused name was found, the directory cannot be made or opened, the entry
+                opened is not a directory this user owns, ``/proc/self/fd`` does not show it, or
+                an ancestor cannot be inspected.
+        """
+        for _attempt in range(_SCRATCH_ATTEMPTS):
+            name = f"{_SCRATCH_PREFIX}{os.urandom(6).hex()}"
+            _refuse_protected_ancestry(parent, roots, candidate, resolved)
+            try:
+                os.mkdir(name, 0o700, dir_fd=parent)
+            except FileExistsError:
+                continue
+            break
+        else:
+            raise FileExistsError(errno.EEXIST, "no unused name for the private copies' directory")
+        directory = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent)
+        info: os.stat_result | None = None
+        try:
+            info = os.fstat(directory)
+            if info.st_uid != os.geteuid():
+                raise OSError(
+                    errno.EPERM, "the private copies' directory was replaced as it was made"
+                )
+            os.fchmod(directory, 0o700)
+            if not os.path.samestat(os.stat(f"/proc/self/fd/{directory}"), info):
+                raise OSError(
+                    errno.ENOENT,
+                    "the private copies' directory is not reachable through /proc/self/fd",
+                )
+            _refuse_protected_ancestry(directory, roots, candidate, os.path.join(resolved, name))
+        except BaseException:
+            os.close(directory)
+            # Only the directory made here is removed again, and only while its name still holds it.
+            with contextlib.suppress(OSError):
+                entry = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                ours = info is not None and info.st_uid == os.geteuid()
+                if ours and os.path.samestat(entry, info):
+                    os.rmdir(name, dir_fd=parent)
+            raise
+        return name, directory
+
     def write(self, area: str, relative: str, data: bytes) -> Path:
-        target = self.root.joinpath(area, *_relative_parts(relative))
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _write_new_file(os.open(target, _CREATE_FLAGS, 0o600), data)
-        return target
+        """Copy ``data`` to ``relative`` below the subdirectory ``area``, each missing directory
+        made with mode 0700 and the copy created exclusively with mode 0600, all through the
+        directory's descriptors; return the copy's path below ``root``.
+
+        The directory's ancestry is checked before anything is made and again once the copy is
+        written (:meth:`_hold_outside`), so the copies the loader then reads never lie inside a
+        protected directory.
+
+        Raises:
+            InputDataError: ``area`` or ``relative`` is not a contained relative path.
+            OutputPathError: The directory has come to lie inside a protected directory; every
+                copy in it has been removed.
+            FileExistsError: The copy exists already.
+            OSError: Any other failure to make a directory, to create or write the copy, or to
+                inspect the ancestry or remove the copies.
+        """
+        parts = (*_relative_parts(area), *_relative_parts(relative))
+        self._hold_outside()
+        opened: list[int] = []
+        descriptor = self._directory
+        try:
+            for part in parts[:-1]:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=descriptor)
+                descriptor = os.open(part, _DIRECTORY_FLAGS, dir_fd=descriptor)
+                opened.append(descriptor)
+            _write_new_file(os.open(parts[-1], _CREATE_FLAGS, 0o600, dir_fd=descriptor), data)
+        finally:
+            for item in opened:
+                os.close(item)
+        self._hold_outside()
+        return self.root.joinpath(*parts)
+
+    def _hold_outside(self) -> None:
+        """Refuse the copies once their directory lies in or below a protected directory, an
+        ancestor having been moved there since it was made (:func:`_refuse_protected_ancestry`):
+        every copy is removed through the directory's descriptors first, and the directory itself
+        is left for :meth:`close`.
+
+        Raises:
+            OutputPathError: The directory lies in or below a protected directory.
+            OSError: The ancestry cannot be inspected, or a copy cannot be removed.
+        """
+        try:
+            _refuse_protected_ancestry(self._directory, self._roots, self.location, self.location)
+        except OutputPathError:
+            _remove_tree_at(self._directory)
+            raise
 
     def close(self) -> None:
-        """Remove the directory and every copy in it; a second call does nothing.
+        """Remove the directory and every copy in it through the descriptors held; a second call
+        does nothing. The directory's name is removed only while ``fstatat`` of it in the parent
+        descriptor shows the directory held open, and ``rmdir`` removes only an empty directory.
+        That check and the removal are two operations on the name, with no way to remove a
+        directory by descriptor, so POSIX leaves a window between them in which a writer running
+        as this same user could swap the name, and its empty directory would be removed.
 
         Raises:
             OSError: The removal failed and the directory is still present. The message names the
@@ -2088,15 +2788,25 @@ class _PrivateCopies:
         """
         if self.closed:
             return
-        try:
-            shutil.rmtree(self.root)
-        except OSError as exc:
-            if os.path.lexists(self.root):
-                raise OSError(
-                    f"the private copies in {self.root} cannot be removed "
-                    f"({exc.strerror or type(exc).__name__}); remove that directory"
-                ) from exc
         self.closed = True
+        try:
+            _remove_tree_at(self._directory)
+            try:
+                entry = os.stat(self._name, dir_fd=self._parent, follow_symlinks=False)
+            except FileNotFoundError:
+                entry = None
+            if entry is not None:
+                if not os.path.samestat(entry, os.fstat(self._directory)):
+                    raise OSError(errno.EEXIST, "its name holds another entry")
+                os.rmdir(self._name, dir_fd=self._parent)
+        except OSError as exc:
+            raise OSError(
+                f"the private copies in {self.location} cannot be removed "
+                f"({exc.strerror or type(exc).__name__}); remove that directory"
+            ) from exc
+        finally:
+            os.close(self._directory)
+            os.close(self._parent)
 
 
 @contextlib.contextmanager
@@ -2170,10 +2880,82 @@ def _sha256(data: bytes) -> str:
 _GIT_TIMEOUT_SECONDS = 10
 _REVISION = re.compile(r"[0-9A-Za-z_][0-9A-Za-z_./^~-]*")
 _OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+#: The git variables of every git the checker starts, its own and those ``wpct.provenance`` starts
+#: for it, in place of every inherited ``GIT_*`` variable (AAP 0.4.3, 0.6.4). Each is git's
+#: documented environment form of a command-line option or setting, so it also reaches a git whose
+#: command line this module does not write:
+#:
+#: * ``GIT_NO_LAZY_FETCH`` (``--no-lazy-fetch``): a partial clone never fetches a missing object
+#:   from its promisor remote;
+#: * ``GIT_ALLOW_PROTOCOL`` empty: git allows no transport at all, whatever the repository sets
+#:   for ``protocol.<name>.allow``, so nothing git starts reaches a remote;
+#: * ``GIT_NO_REPLACE_OBJECTS`` (``--no-replace-objects``): no replace ref stands in for an object;
+#: * ``GIT_CONFIG_NOSYSTEM`` and ``GIT_CONFIG_GLOBAL``: only the repository's own configuration is
+#:   read, never the system's or the user's;
+#: * ``core.fsmonitor=false`` as the one ``GIT_CONFIG_KEY_<n>``/``GIT_CONFIG_VALUE_<n>`` pair
+#:   (``-c``): no file-system monitor hook runs;
+#: * ``GIT_OPTIONAL_LOCKS=0`` (``--no-optional-locks``) and ``GIT_TERMINAL_PROMPT=0``: git takes no
+#:   optional lock in the repository and never prompts.
+_GIT_ENVIRONMENT = MappingProxyType(
+    {
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ALLOW_PROTOCOL": "",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.fsmonitor",
+        "GIT_CONFIG_VALUE_0": "false",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+)
 
 
 def _repo_root(repo_root: str | os.PathLike[str] | None) -> Path:
     return RepoPaths.checkout().repo_root if repo_root is None else Path(repo_root)
+
+
+def _git_environment(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment of every git the checker starts: ``environ`` (default: ``os.environ``)
+    without any ``GIT_*`` variable, plus :data:`_GIT_ENVIRONMENT` (AAP 0.4.3, 0.6.4).
+
+    No inherited variable can so point git at another repository, work tree, index or object
+    store (``GIT_DIR``, ``GIT_WORK_TREE``, ``GIT_INDEX_FILE``, ``GIT_OBJECT_DIRECTORY`` and the
+    like), add configuration (``GIT_CONFIG_PARAMETERS``, ``GIT_CONFIG_COUNT``) or undo a
+    restriction: ``git -C <root>`` finds its repository from the root alone, and reads objects
+    that are present without ever fetching one.
+    """
+    inherited = os.environ if environ is None else environ
+    environment = {name: value for name, value in inherited.items() if not name.startswith("GIT_")}
+    environment.update(_GIT_ENVIRONMENT)
+    return environment
+
+
+def _set_environ(target: Mapping[str, str]) -> None:
+    """Make ``os.environ`` equal ``target``, setting or removing only the variables that differ."""
+    for name in [name for name in os.environ if name not in target]:
+        del os.environ[name]
+    for name, value in target.items():
+        if os.environ.get(name) != value:
+            os.environ[name] = value
+
+
+@contextlib.contextmanager
+def _git_environ() -> Iterator[None]:
+    """Run a delegated :mod:`wpct.provenance` git call in the checker's git environment.
+
+    ``wpct.provenance`` starts git with the process environment and may not change, so for the
+    length of the context ``os.environ`` is :func:`_git_environment`; when the context ends, by
+    return or by exception, every variable is restored to what it was. Neither the checker nor
+    the ODA driver starts a thread, so no other code runs while the environment is changed.
+    """
+    saved = dict(os.environ)
+    try:
+        _set_environ(_git_environment(saved))
+        yield
+    finally:
+        _set_environ(saved)
 
 
 @dataclass(frozen=True)
@@ -2217,7 +2999,9 @@ class GitRun:
 def _git_run(args: Sequence[str], repo_root: str | os.PathLike[str] | None) -> GitRun:
     """Run one read-only git command as an argument list with a 10 s timeout; its outcome.
 
-    No shell is involved and stdin is closed. A git that runs past the timeout is killed.
+    No shell is involved and stdin is closed. A git that runs past the timeout is killed. Git runs
+    in the environment of :func:`_git_environment`, so it works in the repository at the root
+    whatever the caller's environment names, and never fetches or follows a replace ref.
     """
     git = shutil.which("git")
     if git is None:
@@ -2227,6 +3011,7 @@ def _git_run(args: Sequence[str], repo_root: str | os.PathLike[str] | None) -> G
         completed = subprocess.run(
             [git, "-C", root, *args],
             cwd=root,
+            env=_git_environment(),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
@@ -2392,8 +3177,23 @@ def revision_diff(
     )
 
 
+def _head_commit(repo_root: str | os.PathLike[str] | None = None) -> str:
+    """:func:`wpct.provenance.head_commit` of ``repo_root`` (default: this checkout), its git run
+    in the checker's git environment (:func:`_git_environ`)."""
+    with _git_environ():
+        return provenance.head_commit(None if repo_root is None else Path(repo_root))
+
+
+def _provenance_collect(paths: RepoPaths) -> provenance.Provenance:
+    """:func:`wpct.provenance.collect` for the existing report sections, its git run in the
+    checker's git environment (:func:`_git_environ`)."""
+    with _git_environ():
+        return provenance.collect(paths)
+
+
 def resolve_head(repo_root: str | os.PathLike[str] | None = None) -> tuple[str | None, str]:
-    """The full ``HEAD`` commit, resolved once by :func:`wpct.provenance.head_commit`.
+    """The full ``HEAD`` commit, resolved once by :func:`wpct.provenance.head_commit` in the
+    checker's git environment (:func:`_git_environ`).
 
     Returns ``(commit, "")``, or ``(None, problem)`` when git cannot give it. The problem names
     the cause for a reason or a refusal: git is not on ``PATH``, cannot be started or timed out,
@@ -2401,7 +3201,7 @@ def resolve_head(repo_root: str | os.PathLike[str] | None = None) -> tuple[str |
     never taken from that second, diagnostic git command.
     """
     root = _repo_root(repo_root)
-    head = provenance.head_commit(root)
+    head = _head_commit(root)
     if head != provenance.UNAVAILABLE:
         return head, ""
     probe = _git_run(["rev-parse", "--verify", "--quiet", "HEAD"], root)
@@ -2774,7 +3574,8 @@ def check_table_csv(
     driver at acceptance and ``qualify`` on admission apply this one check. Problems name only the
     columns the reference table declares, and count every other header column, an XPX or InvXPX
     matrix column included, since its name is the file's own; they never give a value. An empty
-    result means the file passes.
+    result means the file passes. On admission, ``qualify`` then holds each loader CSV's cells to
+    its admitted HEX16 and native table (:func:`_loader_csv_problems`).
     """
     outside = sum(1 for byte in data if byte >= 0x80)
     if outside:
@@ -2885,6 +3686,201 @@ def _csv_key_problems(
                 unsplit += 1
         if unsplit:
             problems.append(f"Parameter labels that name no effect and level: {unsplit}")
+    return problems
+
+
+#: The first characters a spreadsheet reads as the start of a formula (CWE-1236). A loader CSV's
+#: character cell that begins with one is refused, whatever the native file holds.
+_FORMULA_PREFIXES = ("=", "+", "@", "\t", "\r")
+#: The widest numeric cell a loader CSV may hold: the 32 characters of the widest format the
+#: launcher names (``E32.17``, ``BEST32.``). A wider cell is no format's text of a double.
+_LOADER_NUMBER_WIDTH = 32
+#: The width of ``BEST16.``, the loader CSVs' numeric format (AAP 0.4.4). It prints every digit its
+#: 16 characters hold and drops only trailing zeros, so a narrower cell is exact to the digits that
+#: width would show, and no cell is a shortened, coarser text of its value.
+_LOADER_CELL_WIDTH = 16
+#: The largest decimal exponent a numeric cell may print: beyond every double's, from the 324 of
+#: the smallest subnormal, so the exact arithmetic of the check stays small.
+_LOADER_EXPONENT_LIMIT = 400
+
+
+def _loader_fault_text(fault: str, cells: int) -> str:
+    """The text of one loader CSV cell fault held by ``cells`` cells (:func:`_loader_csv_problems`):
+    ``text``, a character cell that is not its native text; ``form``, ``missing`` and ``value``,
+    a numeric cell's faults (:func:`_loader_number_fault`)."""
+    if fault == "text":
+        return count_phrase(
+            cells, "cell differs from its native text", "cells differ from their native texts"
+        )
+    if fault == "form":
+        return count_phrase(
+            cells, "cell is not canonical numeric text", "cells are not canonical numeric text"
+        )
+    if fault == "missing":
+        return count_phrase(
+            cells,
+            "cell differs from its HEX16 value in missingness or missing code",
+            "cells differ from their HEX16 values in missingness or missing code",
+        )
+    return count_phrase(
+        cells,
+        "cell is not its HEX16 value at the cell's printed precision",
+        "cells are not their HEX16 values at their printed precision",
+    )
+
+
+def _loader_number_fault(cell: str, pattern: int, decoder: DecoderTable | None) -> str | None:
+    """How a loader CSV's numeric ``cell`` departs from its HEX16 ``pattern``, or ``None``.
+
+    - ``form``: the cell is not canonical numeric text: blanks around it, a ``+`` sign, more than
+      :data:`_LOADER_NUMBER_WIDTH` characters, neither a number nor a missing form, an exponent
+      beyond :data:`_LOADER_EXPONENT_LIMIT`, or a negative zero (``-0``) where the pattern is not
+      the negative-zero pattern.
+    - ``missing``: a missing form (``.``, ``._``, ``.A``-``.Z`` or blank) where the pattern is
+      finite, a number where it is missing, or a special code other than the one ``decoder``
+      gives the pattern. ``.`` and blank stand for every missing code, because the launcher
+      writes a special missing value as the ordinary one; without a decoder, which its own
+      reason reports, no code is compared.
+    - ``value``: the pattern's double does not round to the cell at the cell's own printed
+      precision: the cell is more than half a unit of its last digit away from the double, read
+      exactly or through its 17-significant-digit decimal form, through which a formatter may
+      round. A tie is accepted either way. A cell narrower than :data:`_LOADER_CELL_WIDTH`
+      characters is held to the digits that width shows, as zeros after its own, so a cell
+      cut short of its value's digits is refused.
+    """
+    if cell != cell.strip() or cell.startswith("+") or len(cell) > _LOADER_NUMBER_WIDTH:
+        return "form"
+    if not cell or _CSV_MISSING.match(cell):
+        if not _non_finite(pattern):
+            return "missing"
+        code = None if decoder is None else classify(pattern, decoder)
+        return None if cell in ("", ".") or code is None or code == cell else "missing"
+    match = _CSV_NUMBER.match(cell)
+    if match is None:
+        return "form"
+    exponent = int(cell[match.end("mantissa") + 1 :] or "0")
+    if abs(exponent) > _LOADER_EXPONENT_LIMIT:
+        return "form"
+    if _non_finite(pattern):
+        return "missing"
+    shown = Fraction(cell)
+    if shown == 0 and cell.startswith("-") and pattern != _SIGN_BIT:
+        return "form"
+    places = len(match["mantissa"].partition(".")[2]) - exponent
+    places += max(0, _LOADER_CELL_WIDTH - len(cell) - ("." not in match["mantissa"]))
+    half = Fraction(1, 2 * 10**places) if places >= 0 else Fraction(10**-places, 2)
+    value = _bits_float(pattern)
+    if abs(Fraction(value) - shown) <= half:
+        return None
+    if abs(Fraction(format(value, ".17g")) - shown) <= half:
+        return None
+    return "value"
+
+
+def _loader_csv_problems(
+    data: bytes, role: str, table: _SasTable | None, decoder: DecoderTable | None
+) -> list[str]:
+    """Cross-check a loader CSV with its admitted HEX16 and native table, row by row (row 5).
+
+    The loader reads the two :data:`LOADER_CSV_NAMES` files for the tolerance result alone, and a
+    CSV never supplies a bit (AAP 0.6.3), so each must hold what the bit-verified table holds, or
+    the printed tolerance result could be steered (CWE-1236). ``role`` names the table, ``table``
+    is its admitted pair, or ``None`` when it was not admitted and its own reasons stand, and
+    ``decoder`` is the verified decoder table, or ``None``. Over the
+    :data:`LAUNCHER_CSV_COLUMNS` columns of the role:
+
+    - a character cell that begins with a :data:`_FORMULA_PREFIXES` character is refused
+      outright, admitted table or not;
+    - rows pair with the admitted table by key, character keys without trailing blanks and
+      numeric keys by their double, each CSV key and each admitted key once;
+    - in a paired row, a character cell without trailing blanks equals the native text, and a
+      numeric cell, numeric keys included, is canonical text of its HEX16 pattern
+      (:func:`_loader_number_fault`).
+
+    A CSV that does not parse, lacks a key column or repeats a key is left unpaired, since the
+    form check (:func:`check_table_csv`) reports it. Each problem names a declared column, or
+    counts rows by the key, and gives the number of cells or rows, never a value.
+    """
+    try:
+        header, records = parse_csv(data)
+    except ValueError:
+        return []
+    spec = REFERENCE_TABLES[role]
+    names = [name.upper() for name in header]
+    columns = [
+        (name, names.index(name.upper()), spec.column_type(name) or "char")
+        for name in LAUNCHER_CSV_COLUMNS[role]
+        if name.upper() in names
+    ]
+    problems = []
+    for name, position, kind in columns:
+        if kind != "char":
+            continue
+        formulas = sum(1 for record in records if record[position].startswith(_FORMULA_PREFIXES))
+        if formulas:
+            cells = count_phrase(formulas, "cell begins", "cells begin")
+            problems.append(f"column {name}: {cells} with a spreadsheet formula character")
+    if table is None or any(name.upper() not in names for name in spec.key):
+        return problems
+    key_columns = [
+        (names.index(name.upper()), spec.column_type(name) or "char") for name in spec.key
+    ]
+    keys: list[tuple[str | int | None, ...]] = []
+    for record in records:
+        key: list[str | int | None] = []
+        for position, kind in key_columns:
+            text = record[position].rstrip(" ")
+            if kind == "char":
+                key.append(text)
+                continue
+            number = _csv_integer(text.strip(" "))
+            key.append(None if number is None else float_bits(number))
+        keys.append(tuple(key))
+    if len(set(keys)) != len(keys):
+        return problems
+    admitted = table.index()
+    unpaired = [key for key in keys if key not in admitted]
+    if unpaired:
+        held = [{key[at] for key in table.keys} for at in range(len(spec.key))]
+        named: Counter[str] = Counter()
+        unnamed = 0
+        for key in unpaired:
+            off = [name for at, name in enumerate(spec.key) if key[at] not in held[at]]
+            named.update(off)
+            if not off:
+                unnamed += 1
+        for name in spec.key:
+            if named[name]:
+                cells = count_phrase(named[name], "cell names", "cells name")
+                problems.append(f"key column {name}: {cells} no admitted key value")
+        if unnamed:
+            rows = count_phrase(unnamed, "row has a key", "rows have keys")
+            problems.append(f"{rows} the admitted table does not hold")
+    absent = len(admitted.keys() - set(keys))
+    if absent:
+        problems.append(count_phrase(absent, "admitted key has no row", "admitted keys have no row"))
+    faults: Counter[tuple[str, str]] = Counter()
+    for record, key in zip(records, keys, strict=True):
+        row = admitted.get(key)
+        if row is None:
+            continue
+        for name, position, kind in columns:
+            cell = record[position]
+            fault = None
+            if kind == "num":
+                patterns = table.num.get(name.upper())
+                if patterns is not None:
+                    fault = _loader_number_fault(cell, patterns[row], decoder)
+            else:
+                texts = table.char.get(name.upper())
+                if texts is not None and cell.rstrip(" ") != texts[row]:
+                    fault = "text"
+            if fault is not None:
+                faults[name, fault] += 1
+    for name, _position, _kind in columns:
+        for fault in ("text", "form", "missing", "value"):
+            if faults[name, fault]:
+                problems.append(f"column {name}: {_loader_fault_text(fault, faults[name, fault])}")
     return problems
 
 
@@ -3028,8 +4024,9 @@ class NativeTable:
 def _read_native(path: str | os.PathLike[str]) -> NativeTable:
     """Read one ``.sas7bdat`` with ``pyreadstat.read_sas7bdat(user_missing=True)``.
 
-    This is the only reader of native files and the only seam tests replace: callers always look
-    it up as the module global at call time. Dates stay SAS numbers.
+    This is the only reader of native files and the one native-reading seam: callers always look
+    it up as the module global at call time, so synthetic tests that replace it supply native
+    frames, markers and column metadata through it. Dates stay SAS numbers.
 
     Raises:
         InputDataError: pyreadstat refuses the bytes (``ReadstatError`` or ``PyreadstatError``):
@@ -3101,19 +4098,33 @@ def redact(
     The ``SODA_USER`` value becomes ``<SODA_USER>``, the session's home ``<ODA_HOME>``, the local
     work root ``<WORK_ROOT>`` and the local home ``<HOME>``. The three directories are replaced at
     path boundaries and the user value at word boundaries (:func:`_value_pattern`), so a home
-    ``/root`` leaves ``/root1`` and ``/tmp/root`` as they are. The text is read once, longer values
-    first at each position, so a work root below the home keeps its own token and no token
-    already written is read again. Empty and missing values are skipped, and so is a directory
-    that is ``/`` alone, which would name every absolute path.
+    ``/home/example-user`` leaves ``/home/example-user2`` and ``/srv/home/example-user`` as they
+    are. The text is read once, longer values first at each position, so a work root below the
+    home keeps its own token and no token already written is read again. Empty and missing values
+    are skipped, and so is a directory that is ``/`` alone, which would name every absolute path.
     """
-    values = (
-        (user, REDACTION_TOKENS[0], False),
-        (oda_home, REDACTION_TOKENS[1], True),
-        (work_root, REDACTION_TOKENS[2], True),
-        (home, REDACTION_TOKENS[3], True),
-    )
-    kept = sorted(
+    return _redact_values(
+        text,
         (
+            (user, REDACTION_TOKENS[0], False),
+            (oda_home, REDACTION_TOKENS[1], True),
+            (work_root, REDACTION_TOKENS[2], True),
+            (home, REDACTION_TOKENS[3], True),
+        ),
+    )
+
+
+def _redact_values(text: str, values: Iterable[tuple[str | None, str, bool]]) -> str:
+    """:func:`redact` over any number of values per token: each ``(value, token, path)`` becomes
+    ``token`` where ``value`` stands whole, at path boundaries when ``path`` is true and at word
+    boundaries otherwise (:func:`_value_pattern`).
+
+    The text is read once, longer values first at each position and, among values of one length,
+    in the order given, so no token already written is read again. Empty and missing values are
+    skipped, and so is a directory that is ``/`` alone, which would name every absolute path.
+    """
+    kept = sorted(
+        dict.fromkeys(
             (value, token, path)
             for value, token, path in values
             if value and (not path or value.strip("/"))
@@ -3165,8 +4176,13 @@ def _environment_redact(text: str, paths: RepoPaths | None = None) -> str:
     A path below the checkout (``paths.repo_root``, as given and resolved) is printed relative to
     it and the checkout itself as ``.``, so a message reads the same from every checkout of a
     revision (AAP 0.4.5). The ``SODA_PASSWORD`` value, which must never occur, becomes
-    ``<SODA_PASSWORD>`` wherever it stands whole, as the driver masks it; the ``SODA_USER`` value
-    and the local home then take their tokens (:func:`redact`).
+    ``<SODA_PASSWORD>`` wherever it stands whole, as the driver masks it. Then the rest of the one
+    redaction rule (AAP 0.5.8) applies in a single pass, longer values first
+    (:func:`_redact_values`): the ``SODA_USER`` value becomes ``<SODA_USER>``; a SAS OnDemand home
+    (:data:`_ODA_HOME_PATH`) ``<ODA_HOME>``; the local work root ``$WPCT_ODA_WORK`` ``<WORK_ROOT>``;
+    and the local home (``$HOME`` and ``~``) ``<HOME>``, each local directory as given and resolved
+    (:func:`_directory_forms`). A message therefore reaches stdout, ``--json``, the report or
+    stderr with the role tokens a run record and a committed artefact carry.
     """
     root = (RepoPaths.checkout() if paths is None else paths).repo_root
     forms = {str(root)}
@@ -3183,7 +4199,46 @@ def _environment_redact(text: str, paths: RepoPaths | None = None) -> str:
     password = os.environ.get("SODA_PASSWORD")
     if password:
         text = re.sub(_value_pattern(password, path=False), "<SODA_PASSWORD>", text)
-    return redact(text, user=os.environ.get("SODA_USER"), home=os.path.expanduser("~"))
+    homes = _directory_forms(os.environ.get("HOME"), os.path.expanduser("~"))
+    work_roots = _directory_forms(os.environ.get("WPCT_ODA_WORK"))
+    local = {*homes, *work_roots}
+    oda_homes = sorted({match.group() for match in _ODA_HOME_PATH.finditer(text)} - local)
+    return _redact_values(
+        text,
+        (
+            (os.environ.get("SODA_USER"), REDACTION_TOKENS[0], False),
+            *((oda_home, REDACTION_TOKENS[1], True) for oda_home in oda_homes),
+            *((work_root, REDACTION_TOKENS[2], True) for work_root in work_roots),
+            *((home, REDACTION_TOKENS[3], True) for home in homes),
+        ),
+    )
+
+
+#: A SAS OnDemand session's home, ``/home/u<digits>``, the form the service gives each account's
+#: home folder. ``qualify`` opens no SAS session that could name it, so every absolute path of this
+#: form that is not a local directory of the run takes ``<ODA_HOME>`` (:func:`_environment_redact`).
+_ODA_HOME_PATH = re.compile(rf"{_PATH_BEFORE}/home/u[0-9]+{_PATH_AFTER}")
+
+
+def _directory_forms(*values: str | None) -> tuple[str, ...]:
+    """The absolute forms of the local directories ``values``, for redaction: each as given when
+    it is absolute, trailing ``/`` removed, as made absolute and normalised
+    (``os.path.abspath``) and as resolved (``os.path.realpath``). An unset or empty value has none,
+    and ``/`` alone is never a form, as :func:`redact` skips it."""
+    forms: dict[str, None] = {}
+    for value in values:
+        if not value:
+            continue
+        candidates = [value.rstrip("/")] if os.path.isabs(value) else []
+        try:
+            candidates.extend((os.path.abspath(value), os.path.realpath(value)))
+        except (OSError, ValueError):
+            # A value the platform cannot resolve, a NUL byte included, keeps its given form.
+            pass
+        for form in candidates:
+            if form.strip("/"):
+                forms.setdefault(form, None)
+    return tuple(forms)
 
 
 def protected_value_forms(value: str) -> frozenset[bytes]:
@@ -3223,6 +4278,14 @@ class ProtectedValues:
 
     @classmethod
     def of(cls, secrets: Iterable[str] = (), subjects: Iterable[str] = ()) -> ProtectedValues:
+        """The protection of the secret values ``secrets`` and the subject values ``subjects``,
+        each in every byte form it can take (:func:`protected_value_forms`); an empty value
+        protects nothing.
+
+        The two domains are held apart because :meth:`held_by` matches them differently: a secret
+        only where it stands as a whole token, a subject value wherever it stands, inside longer
+        text included.
+        """
         return cls(
             frozenset(
                 form.decode("latin-1") for value in secrets for form in protected_value_forms(value)
@@ -3269,26 +4332,232 @@ def holds_protected_value(
     return ProtectedValues.of(secrets, subjects).held_by(data)
 
 
+#: The bounds of :func:`consistent_substitution`: the most characters either text may hold, the
+#: longest string a token may stand for (``PATH_MAX``: the tokens stand for a login and three
+#: directories), and the most steps and characters one check may spend comparing and searching.
+_SUBSTITUTION_MAX_TEXT = 1 << 26
+_SUBSTITUTION_MAX_VALUE = 4096
+_SUBSTITUTION_MAX_STEPS = 1 << 20
+_SUBSTITUTION_MAX_CHARACTERS = 1 << 28
+
+#: A line of a committed text that holds a token, as its pieces, literal text and tokens in turn
+#: (literal, token, literal, ..., literal), beside the raw line it must match.
+_SubstitutionLine = tuple[tuple[str, ...], str]
+
+
+class _SubstitutionRefused(Exception):
+    """A consistent-substitution check reached a bound of its work; the check answers no."""
+
+
+class _SubstitutionWork:
+    """The steps and characters a consistent-substitution check has left to spend."""
+
+    def __init__(self) -> None:
+        self.steps = _SUBSTITUTION_MAX_STEPS
+        self.characters = _SUBSTITUTION_MAX_CHARACTERS
+
+    def spend(self, characters: int) -> None:
+        """Spend one step that compares or searches ``characters`` characters; once either
+        budget is overdrawn the check is refused (:class:`_SubstitutionRefused`)."""
+        self.steps -= 1
+        self.characters -= characters
+        if self.steps < 0 or self.characters < 0:
+            raise _SubstitutionRefused
+
+
 def consistent_substitution(committed: str, raw: str) -> bool:
     """Whether ``raw`` equals ``committed`` with each token replaced by one string throughout.
 
-    Each token stands for one non-empty single-line string, used at every occurrence of that
-    token; no secret value or digest is needed.
+    Each token stands for one non-empty string without a line feed, used at every occurrence of
+    that token, and the text around the tokens must match exactly; no secret value or digest is
+    needed. The match is deterministic and bounded, so no pair of texts makes it search at length
+    (CWE-1333). As no token's string holds a line feed, the line feeds of the two texts pair off
+    in order: text without a token is compared whole, and each line holding a token only with its
+    own raw line (:func:`_substitution_lines`). In those lines a bound token is compared as its
+    string, and a free token is bound at its first occurrence to an end the fixed text after it
+    allows (:func:`_bind_token`); lines with fewer adjacent tokens are matched first.
+
+    The answer is False, as for any other mismatch and never by an exception, when a text holds
+    more than ``_SUBSTITUTION_MAX_TEXT`` characters, when a token would stand for more than
+    ``_SUBSTITUTION_MAX_VALUE`` characters, and when the check would take more than
+    ``_SUBSTITUTION_MAX_STEPS`` steps (a token occurrence, a comparison, a search or an end tried)
+    or, beyond reading each text once for its tokens and line feeds, compare and search more than
+    ``_SUBSTITUTION_MAX_CHARACTERS`` characters.
     """
+    if len(committed) > _SUBSTITUTION_MAX_TEXT or len(raw) > _SUBSTITUTION_MAX_TEXT:
+        return False
+    work = _SubstitutionWork()
+    try:
+        lines = _substitution_lines(committed, raw, work)
+        if lines is None:
+            return False
+        lines.sort(key=lambda line: sum(not literal for literal in line[0][2:-1:2]))
+        return _substitute(lines, 0, 0, 0, {}, work)
+    except _SubstitutionRefused:
+        return False
+
+
+def _substitution_lines(
+    committed: str, raw: str, work: _SubstitutionWork
+) -> list[_SubstitutionLine] | None:
+    """Each line of ``committed`` that holds a token, beside its raw line, in order; None when
+    the text outside those lines differs or one of them cannot match (:func:`_cut_line`).
+
+    The n-th line feed of ``raw`` stands for the n-th of ``committed``, so the text from the end
+    of one line holding a token to the start of the next is compared whole, and each raw line
+    runs from there to the next line feed.
+    """
+    lines: list[_SubstitutionLine] = []
     pieces: list[str] = []
-    groups: dict[str, str] = {}
-    position = 0
+    start = position = 0
     for match in _TOKEN_PATTERN.finditer(committed):
-        pieces.append(re.escape(committed[position : match.start()]))
-        token = match.group()
-        if token in groups:
-            pieces.append(f"(?P={groups[token]})")
+        work.spend(0)
+        literal = committed[position : match.start()]
+        if "\n" in literal:
+            first, last = literal.index("\n"), literal.rindex("\n") + 1
+            between = literal[:last]
+            if pieces:
+                pieces.append(literal[:first])
+                line, start = _cut_line(pieces, raw, start, work)
+                if line is None:
+                    return None
+                lines.append(line)
+                between = literal[first:last]
+            work.spend(len(between))
+            if not raw.startswith(between, start):
+                return None
+            start += len(between)
+            pieces = [literal[last:]]
         else:
-            groups[token] = f"t{len(groups)}"
-            pieces.append(f"(?P<{groups[token]}>[^\\n]+?)")
+            pieces.append(literal)
+        pieces.append(match.group())
         position = match.end()
-    pieces.append(re.escape(committed[position:]))
-    return re.fullmatch("".join(pieces), raw, flags=re.DOTALL) is not None
+    rest = committed[position:]
+    if not pieces:
+        work.spend(len(rest))
+        return [] if rest == raw else None
+    first = rest.find("\n")
+    pieces.append(rest if first < 0 else rest[:first])
+    line, end = _cut_line(pieces, raw, start, work)
+    rest = "" if first < 0 else rest[first:]
+    work.spend(len(rest))
+    if line is None or len(raw) - end != len(rest) or not raw.startswith(rest, end):
+        return None
+    lines.append(line)
+    return lines
+
+
+def _cut_line(
+    pieces: list[str], raw: str, start: int, work: _SubstitutionWork
+) -> tuple[_SubstitutionLine | None, int]:
+    """The line of ``pieces`` beside its raw line, which runs from ``start`` to the next line
+    feed or the end of ``raw``, and where that raw line ends.
+
+    The line is None when it cannot match: its raw line is shorter than its literal text and one
+    character per token, or does not start with its first literal or end with its last.
+    """
+    end = raw.find("\n", start)
+    end = len(raw) if end < 0 else end
+    text = raw[start:end]
+    work.spend(len(text))
+    literals = pieces[::2]
+    if (
+        len(text) < sum(map(len, literals)) + len(pieces) // 2
+        or not text.startswith(literals[0])
+        or not text.endswith(literals[-1])
+    ):
+        return None, end
+    return (tuple(pieces), text), end
+
+
+def _substitute(
+    lines: Sequence[_SubstitutionLine],
+    line: int,
+    piece: int,
+    offset: int,
+    bound: dict[str, str],
+    work: _SubstitutionWork,
+) -> bool:
+    """Whether ``lines`` match on from piece ``piece`` of line ``line``, at ``offset`` of its raw
+    line: each token of ``bound`` stands for its string, and each other token for one string bound
+    at its first occurrence (:func:`_bind_token`)."""
+    while line < len(lines):
+        pieces, text = lines[line]
+        while piece < len(pieces):
+            fixed = bound.get(pieces[piece]) if piece % 2 else pieces[piece]
+            if fixed is None:
+                return _bind_token(lines, line, piece, offset, bound, work)
+            work.spend(len(fixed))
+            if not text.startswith(fixed, offset):
+                return False
+            offset += len(fixed)
+            piece += 1
+        if offset != len(text):
+            return False
+        line, piece, offset = line + 1, 0, 0
+    return True
+
+
+def _bind_token(
+    lines: Sequence[_SubstitutionLine],
+    line: int,
+    piece: int,
+    offset: int,
+    bound: dict[str, str],
+    work: _SubstitutionWork,
+) -> bool:
+    """Whether a string for the free token at piece ``piece`` of line ``line``, from ``offset`` of
+    its raw line, lets ``lines`` match (:func:`_substitute`).
+
+    The string holds 1 to ``_SUBSTITUTION_MAX_VALUE`` characters and ends only where the fixed
+    text after the token (literal text and bound tokens up to the next free token) can follow it:
+    where that text ends the line when it runs to the line's end, else wherever it occurs with a
+    character left for the next free token. Ends are tried shortest first. Each call binds one
+    more token, so the calls nest no deeper than there are tokens.
+    """
+    pieces, text = lines[line]
+    index = piece + 1
+    anchor: list[str] = []
+    while index < len(pieces):
+        fixed = bound.get(pieces[index]) if index % 2 else pieces[index]
+        if fixed is None:
+            break
+        work.spend(0)
+        anchor.append(fixed)
+        index += 1
+    follow = "".join(anchor)
+    ends: Iterable[int]
+    if index == len(pieces):
+        end = len(text) - len(follow)
+        ends = (end,) if offset < end <= offset + _SUBSTITUTION_MAX_VALUE else ()
+    else:
+        last = min(offset + _SUBSTITUTION_MAX_VALUE, len(text) - len(follow) - 1)
+        ends = _anchored_ends(text, follow, offset + 1, last, work)
+    token = pieces[piece]
+    for end in ends:
+        work.spend(end - offset)
+        bound[token] = text[offset:end]
+        if _substitute(lines, line, piece + 1, end, bound, work):
+            return True
+        del bound[token]
+    return False
+
+
+def _anchored_ends(
+    text: str, follow: str, first: int, last: int, work: _SubstitutionWork
+) -> Iterator[int]:
+    """The positions of ``text`` from ``first`` to ``last`` at which ``follow`` occurs, in order;
+    every one of them when ``follow`` is empty."""
+    if not follow:
+        yield from range(first, last + 1)
+        return
+    while first <= last:
+        found = text.find(follow, first, last + len(follow))
+        work.spend((last if found < 0 else found) - first + len(follow))
+        if found < 0:
+            return
+        yield found
+        first = found + 1
 
 
 # --- Unified diffs: staged copies, launcher settings and instrumentation (AAP 0.5.3, 0.5.8) ------
@@ -3321,9 +4590,11 @@ class _Hunk:
 def unified_diff(old: str, new: str, old_name: str, new_name: str) -> str:
     """The zero-context unified diff of two texts, every line ending in LF.
 
-    The driver writes the staged, settings and instrumentation diffs with this function and the
-    checks recompute them with it, so the committed bytes and the recomputation can agree byte for
-    byte.
+    The driver writes with it the staged and control staged diffs, from the original program to
+    each copy, and, through :func:`launcher_settings_diff`, the launcher settings diff, which
+    :func:`settings_copy_problems` recomputes with it, in the driver and at admission, so the raw
+    diff and the recomputation can agree byte for byte. The launcher instrumentation diff is git's,
+    from :func:`revision_diff`, in the driver and at admission (:func:`_instrumentation_baseline`).
     """
     lines = difflib.unified_diff(
         old.splitlines(keepends=True),
@@ -4062,13 +5333,36 @@ def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _load_json(data: bytes) -> Any:
-    """Parse UTF-8 JSON, refusing repeated keys and non-finite numbers."""
+    """Parse UTF-8 JSON, refusing repeated keys, non-finite numbers and over-long integers.
+
+    A non-finite number is a ``NaN``, ``Infinity`` or ``-Infinity`` token, or a number such as
+    ``1e999`` that overflows a float. An over-long integer has more digits than the interpreter
+    converts (``sys.get_int_max_str_digits``, 4,300 by default). The refusal of an overflowing
+    number or an over-long integer repeats neither its digits nor the interpreter's message.
+    """
 
     def refuse(constant: str) -> float:
         raise ValueError(f"holds the non-finite number {constant}")
 
+    def finite(text: str) -> float:
+        value = float(text)
+        if not math.isfinite(value):
+            raise ValueError("holds a number beyond the finite float range")
+        return value
+
+    def whole(text: str) -> int:
+        try:
+            return int(text)
+        except ValueError:
+            # JSON's integer grammar leaves the digit limit as int()'s only refusal.
+            raise ValueError("holds an integer too long to read") from None
+
     return json.loads(
-        data.decode("utf-8"), object_pairs_hook=_reject_duplicates, parse_constant=refuse
+        data.decode("utf-8"),
+        object_pairs_hook=_reject_duplicates,
+        parse_constant=refuse,
+        parse_float=finite,
+        parse_int=whole,
     )
 
 
@@ -5075,6 +6369,8 @@ class AdmittedEvidence:
     attempts: Mapping[str, str]
 
     def table(self, name: str, run: str = "final") -> _SasTable | None:
+        """The decoded table ``name`` of the run ``run``: ``final`` by default, or ``control`` or
+        ``baseline``. None when admission bound no such table for that run."""
         return self.tables.get((run, name))
 
 
@@ -5119,6 +6415,10 @@ class Admission:
 
     @property
     def admitted(self) -> bool:
+        """Whether the folder was admitted outright: no reason among :attr:`reasons` stands on a
+        failure-table row from 0 to 5, warnings having none. Stricter than :attr:`comparable`,
+        which also lets the comparisons run where every admission finding concerns only the SAS
+        aliasing; such a finding still makes this false and keeps the verdict BLOCKED."""
         return not (_rows_of(self.reasons) & _ADMISSION_ROWS)
 
     @property
@@ -5145,8 +6445,28 @@ def text_lines(text: str) -> list[str]:
     return [line.rstrip("\r").rstrip(" ") for line in lines]
 
 
+#: The environment variable that delivers the trusted SHA-256 of a references folder's
+#: ``manifest.json``, the digest that authorizes that exact capture (AAP 0.5.1, 0.8.1): for a
+#: supplied folder, the digest the user delivers; for a promoted stage, the one the ODA driver
+#: recorded and printed when qualify admitted the stage. 64 lowercase hexadecimal digits; any
+#: other value delivers no digest. Neither the folder's own hashes nor its presence in git history
+#: stand in for it.
+TRUSTED_MANIFEST_ENV = "WPCT_TRUSTED_MANIFEST_SHA256"
+
+
+def delivered_manifest_sha256() -> str | None:
+    """The manifest digest delivered in :data:`TRUSTED_MANIFEST_ENV`; None when the variable is
+    unset or is not 64 lowercase hexadecimal digits."""
+    value = os.environ.get(TRUSTED_MANIFEST_ENV)
+    return value if value is not None and _SHA256.fullmatch(value) else None
+
+
 class _Admitter:
-    """One admission run over a references folder and, in full scope, its external store."""
+    """One admission run over a references folder and, in full scope, its external store.
+
+    Full scope reads nothing the folder states until a trusted digest from outside the folder
+    authorizes its ``manifest.json`` bytes (:meth:`_authorized`).
+    """
 
     def __init__(
         self,
@@ -5157,13 +6477,23 @@ class _Admitter:
         evidence_path: str | os.PathLike[str] | None,
         run_record: RunRecord | None,
         paths: RepoPaths,
+        trusted_manifest_sha256: str | None = None,
         history: HistoricalReferences | None = None,
     ) -> None:
         if scope not in ("committed", "full"):
             raise ValueError(f"scope must be 'committed' or 'full', got {scope!r}")
+        if trusted_manifest_sha256 is not None and (
+            not isinstance(trusted_manifest_sha256, str)
+            or _SHA256.fullmatch(trusted_manifest_sha256) is None
+        ):
+            raise ValueError("trusted_manifest_sha256 must be 64 lowercase hexadecimal digits")
         self.root = Path(references_dir)
         self.external = None if external_dir is None else Path(external_dir)
         self.scope = scope
+        # The digest the caller trusts for manifest.json, which full admission checks before
+        # anything the folder states is read (_authorized); None takes the digest delivered in
+        # TRUSTED_MANIFEST_ENV.
+        self.trusted_manifest_sha256 = trusted_manifest_sha256
         self.evidence_path = None if evidence_path is None else Path(evidence_path)
         self.run_record = run_record
         self.paths = paths
@@ -5198,8 +6528,12 @@ class _Admitter:
         self.glm_specs: dict[str, dict[str, str]] = {}
         self.findings: tuple[TriageFinding, ...] = ()
         self.subject_values: frozenset[str] = frozenset()
-        # The values no output of this run may show, in every byte form: the secrets from the
-        # start, the subject values once the external store is read (_subject_values).
+        # The subject values the run already holds in memory, protected from the start
+        # (protect_subjects); _subject_values adds the external store's to them.
+        self.seeded_subjects: frozenset[str] = frozenset()
+        # The values no output of this run may show, in every byte form: the secrets and the
+        # seeded subject values from the start, the store's subject values once it is read
+        # (_subject_values).
         self.protected = ProtectedValues.of(_secret_values())
         # The bindings whose committed file failed the subject scan; no text quoted from such a
         # file is shown (_shown_warning, _findings).
@@ -5233,6 +6567,22 @@ class _Admitter:
         # subject values are known, so held_by covers them (_reader_failure_error).
         self.index_read = False
         self.subjects_known = False
+        # The bytes this admission's reads took, failed reads included, held within
+        # _ADMISSION_READ_BUDGET (_read).
+        self.bytes_read = 0
+
+    def protect_subjects(self, values: Iterable[str]) -> None:
+        """Protect ``values``, subject values the run already holds in memory, before :meth:`run`
+        shows any text of the folder (AAP 0.4.2, 0.6.4).
+
+        :func:`run_qualification` passes the ``STUDYID`` and ``USUBJID`` values of the Python
+        outcome (:func:`_python_subjects`), so a subject value is protected even where no external
+        store is read; the store's values are added to them once it is (:meth:`_subject_values`).
+        Empty values are dropped.
+        """
+        self.seeded_subjects = frozenset(value for value in values if value)
+        self.subject_values = self.seeded_subjects
+        self.protected = ProtectedValues.of(_secret_values(), self.subject_values)
 
     def add(self, row: str, text: str, *, concerns: Iterable[tuple[str, str, str]] = ()) -> None:
         """Add the reason ``text`` of failure-table row ``row``; ``concerns`` holds the
@@ -5366,13 +6716,52 @@ class _Admitter:
         except ValueError:
             return None
 
-    def _read(self, root: Path, relative: str) -> tuple[bytes | None, str | None]:
+    def _read(
+        self, root: Path, relative: str, *, size: int | None = None, file_format: str = "json"
+    ) -> tuple[bytes | None, str | None]:
+        """The bytes of the contained file ``relative`` below ``root``, or ``None`` with the
+        problem that refused it, phrased to follow the file's name and naming no value.
+
+        ``file_format`` is the file's manifest or index format, whose cap (:data:`_READ_LIMITS`)
+        bounds the read; the default is the cap of a JSON document, the manifest's. ``size``, the
+        bytes the manifest or the index lists, refuses a file of any other size before any byte
+        is read. All reads of one admission together stay within
+        :data:`_ADMISSION_READ_BUDGET`: every byte read is charged to :attr:`bytes_read` as it is
+        read, so a read that fails after reading, such as a file that changed size while it was
+        read, counts as much as one that succeeds and is never refunded, and a file that would
+        pass what remains is refused before any byte of it is read.
+        """
+        cap = _READ_LIMITS.get(file_format, _JSON_READ_LIMIT)
+        remaining = max(0, _ADMISSION_READ_BUDGET - self.bytes_read)
+        # A read may take one byte past its bound to see that the file grew (read_contained_at),
+        # so the bound keeps that byte within what remains. With nothing left no file is opened.
+        limit = min(cap, remaining - 1)
+        budget_spent = (
+            f"would pass the {_ADMISSION_READ_BUDGET >> 20} MiB that one admission may read in all"
+        )
+        if limit < 0:
+            return None, budget_spent
+
+        def charge(length: int) -> None:
+            self.bytes_read += length
+
         try:
-            return read_contained(root, relative), None
+            data = read_contained(root, relative, limit=limit, size=size, charge=charge)
         except FileNotFoundError:
             return None, "is missing"
-        except (InputDataError, OSError):
-            return None, "is not a contained regular file with one hard link"
+        except ValueError:
+            # Without ``size`` it is the caller's own fault, such as a NUL in ``root``, never
+            # the file's, so it propagates.
+            if size is None:
+                raise
+            return None, "is not of its listed size"
+        except (InputDataError, OSError) as exc:
+            if _read_limit_of(exc) is None:
+                return None, "is not a contained regular file with one hard link"
+            if limit < cap:
+                return None, budget_spent
+            return None, f"is larger than the {cap >> 20} MiB limit of a {file_format} file"
+        return data, None
 
     # --- the stages ------------------------------------------------------------------------------
 
@@ -5418,6 +6807,7 @@ class _Admitter:
         self._subject_values()
         self.subjects_known = True
         self._subject_scan()
+        self._native_text_scan()
         if self.scope == "full":
             self._bindings()
             self._acceptance()
@@ -5443,6 +6833,8 @@ class _Admitter:
                 else f"manifest.json {problem}",
             )
             return False
+        if self.scope == "full" and not self._authorized(data):
+            return False
         try:
             manifest = _load_json(data)
         except (UnicodeDecodeError, ValueError, RecursionError):
@@ -5455,6 +6847,32 @@ class _Admitter:
         self.manifest = manifest
         self.manifest_sha = _sha256(data)
         self.manifest_bytes = data
+        return True
+
+    def _authorized(self, data: bytes) -> bool:
+        """Whether a trusted digest authorizes the manifest bytes ``data``, checked before they
+        are parsed (AAP 0.5.1, 0.8.1); when none does, a reason of row 3 is added and admission
+        stops, so no listed file is read and no native file is parsed.
+
+        The one trusted digest is the ``trusted_manifest_sha256`` the caller passed, as the
+        driver passes that of the stage manifest it wrote, whenever it is given; otherwise it is
+        the digest delivered in :data:`TRUSTED_MANIFEST_ENV` (:func:`delivered_manifest_sha256`):
+        the user's for a supplied folder, or the one the driver recorded and printed for the stage
+        promoted into the golden folder, as on the promotion check and every later replay (AAP
+        0.5.8). Neither the folder's own hashes nor its presence in git history authorize it, so a
+        folder committed at the golden path is no more trusted than a copy elsewhere, and no
+        reason shows a digest.
+        """
+        if self.trusted_manifest_sha256 is not None:
+            trusted = self.trusted_manifest_sha256
+        else:
+            trusted = delivered_manifest_sha256()
+        if trusted is None:
+            self.add("3", "authorization unconfirmed: no trusted manifest digest is supplied")
+            return False
+        if _sha256(data) != trusted:
+            self.add("3", "manifest.json does not match the trusted manifest digest")
+            return False
         return True
 
     def _committed_files(self) -> None:
@@ -5490,7 +6908,9 @@ class _Admitter:
                 )
                 continue
             seen[path] = number
-            data, problem = self._read(self.root, path)
+            data, problem = self._read(
+                self.root, path, size=entry["bytes"], file_format=entry["format"]
+            )
             if data is None:
                 if problem != "is missing":
                     self.refused.add(("golden", path))
@@ -5560,7 +6980,9 @@ class _Admitter:
         plain path (:data:`_SHOWN_PATH`) that holds no protected value of this run in any byte form
         (:meth:`ProtectedValues.held_by`); any other file is counted under the nearest folder that
         may be named, or at the top level. It runs once admission is over, so the subject values of
-        a store that was read are protected as well.
+        a store that was read are protected beside those the run seeded (:meth:`protect_subjects`).
+        While no subject value is known, neither seeded nor read from a store, no path can be shown
+        to hold none, so no file or folder is named and every file is counted at the top level.
         """
         if self.unlisted is None:
             return
@@ -5568,9 +6990,14 @@ class _Admitter:
         position = next((i for i, r in enumerate(self.reasons) if r is reason), None)
         if position is None:
             return
+        established = bool(self.subject_values)
 
         def shown(path: str) -> bool:
-            return _SHOWN_PATH.fullmatch(path) is not None and not self.protected.held_by(path)
+            return (
+                established
+                and _SHOWN_PATH.fullmatch(path) is not None
+                and not self.protected.held_by(path)
+            )
 
         named = [path for path in paths if shown(path)]
         hidden: Counter[str] = Counter()
@@ -5823,7 +7250,9 @@ class _Admitter:
             about = [_binding_evidence(row.identity)]
             data = self.committed_bytes.get(row.path)
             if data is None and row.path not in manifest_paths:
-                data, problem = self._read(self.root, row.path)
+                data, problem = self._read(
+                    self.root, row.path, size=row.bytes, file_format=row.format
+                )
                 if data is None:
                     if problem != "is missing":
                         self.refused.add(("golden", row.path))
@@ -5870,8 +7299,14 @@ class _Admitter:
             )
         try:
             present = set(list_contained(self.root))
-        except (FileNotFoundError, InputDataError, OSError):
-            self.add("5", "the golden folder holds a link or a special file")
+        except (FileNotFoundError, InputDataError, OSError) as exc:
+            self.add(
+                "5",
+                f"the golden folder holds more than {_INVENTORY_ENTRIES} entries or directories "
+                f"more than {_INVENTORY_DEPTH} levels deep, so it is not inventoried"
+                if isinstance(exc, OSError) and exc.errno == errno.EFBIG
+                else "the golden folder holds a link or a special file",
+            )
             return
         unlisted = present - indexed - {"manifest.json", self.index_path}
         if unlisted:
@@ -5978,7 +7413,9 @@ class _Admitter:
                 if row.format == "text":
                     self._raw_copy(row)
                 continue
-            data, problem = self._read(self.external, row.path)
+            data, problem = self._read(
+                self.external, row.path, size=row.bytes, file_format=row.format
+            )
             # The binding's label names its table and stratum, so each stratum's file has its own
             # reason.
             label = f"the external {_identity_label(row.identity)} file"
@@ -6031,7 +7468,7 @@ class _Admitter:
         if not _SHA256.fullmatch(row.raw_sha256):
             self.add("5", f"the {row.run} {row.role} index row has no raw_sha256")
             return
-        data, problem = self._read(self.external, raw_copy_path(row.path))
+        data, problem = self._read(self.external, raw_copy_path(row.path), file_format="text")
         if data is None:
             self.add("5", f"the raw copy of the {row.run} {row.role} {problem}")
             return
@@ -6191,6 +7628,7 @@ class _Admitter:
             self._concern(start, about)
             if built is not None:
                 self.tables[(run, table)] = built
+        self._loader_csv_check()
         if self.decoder is None:
             # The one reason the checks that read HEX16 values stand on while they are not run.
             self.add(
@@ -6247,6 +7685,18 @@ class _Admitter:
         except ValueError:
             return
         self._declared_columns(identity, header, native)
+
+    def _loader_csv_check(self) -> None:
+        """Cross-check each bound loader CSV with its admitted final table, once every table pair
+        is admitted (:func:`_loader_csv_problems`, row 5); each reason concerns the table, as the
+        reasons of its CSV check do."""
+        for table in _LOADER_TABLES:
+            data = self.bound.get(("final", table, table, "csv", ""))
+            if data is None:
+                continue
+            admitted = self.tables.get(("final", table))
+            for problem in _loader_csv_problems(data, table, admitted, self.decoder):
+                self.add("5", f"final {table} CSV: {problem}", concerns=[("final", table, "")])
 
     def _bound_native(self, run: str, role: str, table: str, stratum: str) -> NativeTable | None:
         """The bound native file of a table, or ``None``; :meth:`_native_of` reports its faults."""
@@ -6593,14 +8043,16 @@ class _Admitter:
         """A warning line of the final ``log`` as a reason or the report may show it.
 
         No text of a log that failed the subject scan is shown, and a line that holds a secret
-        value of this run or a subject value of the external store, in any byte form either takes
-        (:meth:`ProtectedValues.held_by` over the line's bytes), is replaced by a note saying so.
+        value of this run or a subject value of the Python outcome or the external store, in any
+        byte form either takes (:meth:`ProtectedValues.held_by` over the line's bytes), is
+        replaced by a note saying so. Any other line is shown redacted
+        (:func:`_environment_redact`), so a local or SAS OnDemand path it names takes its token.
         """
         if ("final", _WARNING_LOG_ROLES[log], "", "text", "") in self.scan_rejected:
             return _NOT_SHOWN_SCANNED
         if self.protected.held_by(text):
             return _NOT_SHOWN_PROTECTED
-        return text
+        return _environment_redact(text, self.paths)
 
     def _control_acceptance(self, program: str | None, listing: str | None) -> None:
         """Control acceptance and agreement; each check runs when the artefacts it reads are
@@ -6942,8 +8394,8 @@ class _Admitter:
         """The subject values no output may show: every ``STUDYID`` and ``USUBJID`` value of each
         ``css_anadata`` and ``glm_input`` native file read, a withdrawn table's included, taken
         only from a column the file stores as character, so no column is read by a type it does
-        not have."""
-        values: set[str] = set()
+        not have, beside the values the run seeded (:meth:`protect_subjects`)."""
+        values: set[str] = set(self.seeded_subjects)
         for (_run, name), native in self.native_tables.items():
             if name != "css_anadata" and not name.startswith("glm_input_"):
                 continue
@@ -6960,8 +8412,9 @@ class _Admitter:
         """Back each committed index row's ``subject_scan`` label with the scan it records.
 
         The index records ``pass`` for every row it admits (AAP 0.5.8); here a bound committed
-        file passes only when its bytes hold no subject value of the external store and no secret
-        value of this run (as a whole token), in any byte form either takes
+        file passes only when its bytes hold no subject value of the external store or of the
+        run's Python outcome (:meth:`protect_subjects`) and no secret value of this run (as a whole
+        token), in any byte form either takes
         (:meth:`ProtectedValues.held_by`), and a table file has no ``STUDYID`` or ``USUBJID``
         column. A failure is row 5 and names the binding, never the value, and no text quoted from
         the file is shown. In the committed scope no store is read, so only secrets and columns
@@ -6980,6 +8433,48 @@ class _Admitter:
                     "5",
                     f"{_identity_label(identity)}: the committed file fails the subject scan its "
                     "index row records as passed",
+                )
+
+    def _native_text_scan(self) -> None:
+        """Scan the character data of each bound committed native file as it is decoded, trailing
+        blanks removed (:func:`_trim`), as :meth:`_subject_scan` scans the file's bytes.
+
+        A compressed native file holds a character value only in its decoded form, and a non-key
+        character cell has no HEX16 counterpart, yet the coverage map shows an aggregate entry's
+        decoded character values (AAP 0.5.8, 0.7.3). A cell that holds a protected value of this
+        run, a secret value as a whole token or a subject value, in any byte form
+        (:meth:`ProtectedValues.held_by`), fails the scan: row 5 naming the binding, never the
+        value, and no text quoted from the file is shown. A binding whose bytes already failed the
+        scan is not scanned again. The external native files hold the subject values themselves,
+        and no output shows their text.
+        """
+        for identity in sorted(self.index_rows):
+            row = self.index_rows[identity]
+            data = self.bound.get(identity)
+            if (
+                not row.committed
+                or row.format != "sas7bdat"
+                or data is None
+                or identity in self.scan_rejected
+            ):
+                continue
+            native = self._native("golden", row.path, data)
+            if native is None:
+                continue
+            held = False
+            for column in native.columns:
+                found = _find_column(native.frame.columns, column.name)
+                if column.type != "char" or found is None:
+                    continue
+                if any(self.protected.held_by(_trim(value)) for value in native.frame[found]):
+                    held = True
+                    break
+            if held:
+                self.scan_rejected.add(identity)
+                self.add(
+                    "5",
+                    f"{_identity_label(identity)}: the committed file's decoded character data "
+                    "fails the subject scan its index row records as passed",
                 )
 
     def _folder_scan(self) -> None:
@@ -8002,8 +9497,10 @@ def control_agreement(
     """Compare the program records of the capture and control program logs (AAP 0.5.6).
 
     Each log must have its program region (:func:`program_region`: the capture's ends at
-    ``%wpct_finish``, the control's at the control epilogue), and every record in it must be
-    attributable to a step. The two sequences must have equal length and be equal element by
+    ``%wpct_finish``, the control's at the control epilogue), and every record it keeps must be
+    attributable as :func:`_attributed_records` reads the log: to a completed program step, or,
+    outside any open step, to the program's own code just before it, such as a global statement
+    or a macro's ``%put``. The two sequences must have equal length and be equal element by
     element, each run's attempt folder masked with the same token; a reduced intersection is never
     compared.
     """
@@ -9148,25 +10645,45 @@ def admit_references(
     evidence: str | os.PathLike[str] | None = None,
     run_record: RunRecord | None = None,
     paths: RepoPaths | None = None,
+    trusted_manifest_sha256: str | None = None,
     history: HistoricalReferences | None = None,
 ) -> Admission:
     """Admit a references folder and, in full scope, its external store (AAP 0.5.8, 0.6.4).
 
-    ``scope="committed"`` checks the manifest, the index, committed hashes and row counts, keys,
-    HEX16 coverage, the native cross-check of committed pairs and the decoder. ``scope="full"``
-    adds the external files and their raw copies, the git bindings, the acceptance recomputation,
-    the corroboration of the manifest's release, encodings, locale, settings and host with the
-    bound logs, the bound control's and baseline's environment against the final run's, the bridge
-    recomputation and the established aliasing. Every file is read through
-    :func:`read_contained` and nothing is written into either store. Native files and the bridge
-    texts are parsed from sealed memory files (:func:`sealed_memory_file`), so admission writes
-    nothing to any directory; where the platform has none, admission is refused.
+    ``scope`` is ``"committed"`` or ``"full"``. ``"committed"`` checks the manifest, the index,
+    committed hashes and row counts, keys, HEX16 coverage, the native cross-check of committed
+    pairs, the decoder, the digit and ASCII checks of each table CSV, and the cross-check of each
+    loader CSV with its admitted HEX16 and native table (:func:`_loader_csv_problems`, row 5).
+    ``"full"`` first binds the manifest to a trusted digest, then makes those checks, the
+    loader-CSV cross-check included, and adds the external files and their raw copies, the git
+    bindings, the acceptance recomputation, the corroboration of the manifest's release,
+    encodings, locale, settings and host with the bound logs, the bound control's and baseline's
+    environment against the final run's, the bridge recomputation and the established aliasing.
+
+    The trust anchor (AAP 0.5.1, 0.8.1): in full scope nothing the folder states is parsed until
+    the SHA-256 of its ``manifest.json`` bytes equals the trusted digest. That is
+    ``trusted_manifest_sha256`` when it is given, as the ODA driver gives the digest of the stage
+    manifest it just wrote; otherwise it is the digest delivered in :data:`TRUSTED_MANIFEST_ENV`
+    (:func:`delivered_manifest_sha256`): the user's for a supplied folder, or the one the driver
+    recorded and printed for the stage promoted into the golden folder. Without one, or when the
+    bytes do not match it, admission stops with one reason of row 3, "authorization unconfirmed"
+    or the mismatch, which shows no digest, and no listed file is read. Neither the folder's own
+    hashes nor its presence in git history authorize it: a folder committed at the golden path
+    needs the delivered digest as any other does. Committed scope takes no anchor.
+
+    Every file is read through :func:`read_contained` and nothing is written into either store.
+    Native files and the bridge texts are parsed from sealed memory files
+    (:func:`sealed_memory_file`), so admission writes nothing to any directory; where the platform
+    has none, admission is refused. The result holds every reason, warnings included
+    (:class:`Admission`).
 
     The pinned row counts, the control's scanner ordinals and the bridge read the shipped 2016 log
     and listing of ``paths`` (the checkout by default), or, when ``history`` is given, exactly its
     bytes, and neither file is then opened; ``paths`` still locates every other repository file.
 
     Raises:
+        ValueError: ``scope`` is neither ``"committed"`` nor ``"full"``, or
+            ``trusted_manifest_sha256`` is given and is not 64 lowercase hexadecimal digits.
         OSError: A memory file cannot be made, the platform having none included.
         RuntimeError: A native reader failed otherwise than by refusing the bytes, a tool failure
             named by the file's binding, never by unvalidated text.
@@ -9178,6 +10695,7 @@ def admit_references(
         evidence_path=evidence,
         run_record=run_record,
         paths=RepoPaths.checkout() if paths is None else paths,
+        trusted_manifest_sha256=trusted_manifest_sha256,
         history=history,
     ).run()
 
@@ -9189,10 +10707,22 @@ def validate_references(
     external_evidence: str | os.PathLike[str] | None = None,
     paths: RepoPaths | None = None,
 ) -> tuple[Reason, ...]:
-    """The admission reasons of a references folder, without a verdict (AAP 0.6.4).
+    """The admission reasons of a references folder that bear a failure-table row, without a
+    verdict (AAP 0.6.4): those of :func:`admit_references` in ``scope``, warnings left out.
 
-    The committed-reference test calls ``scope="committed"``; :func:`run_qualification` always
-    applies ``scope="full"``. An empty result means the folder passes the chosen scope.
+    ``scope`` is ``"committed"``, which the committed-reference test calls and which needs neither
+    the external store nor a trusted digest, or ``"full"``, which :func:`run_qualification` always
+    applies: it reads ``external_evidence`` and first binds ``manifest.json`` to the digest
+    delivered in :data:`TRUSTED_MANIFEST_ENV`, else stops at row 3; a commit of the folder never
+    stands in for that digest. Either scope holds each loader CSV to its admitted HEX16 and
+    native table (:func:`_loader_csv_problems`, row 5). An empty result means the folder passes
+    the chosen scope; a warning never fails it.
+
+    Raises:
+        ValueError: ``scope`` is neither ``"committed"`` nor ``"full"``.
+        OSError: A memory file cannot be made, the platform having none included.
+        RuntimeError: A native reader failed otherwise than by refusing the bytes, a tool failure
+            named by the file's binding, never by unvalidated text.
     """
     admission = admit_references(
         references_dir, external_evidence=external_evidence, scope=scope, paths=paths
@@ -10050,7 +11580,6 @@ _SUMMARY_SUMS = ("sum", "css", "uss")
 #: A 6a match of the mean (SUM / N) or the standard deviation (sqrt(CSS / (N - 1))) is read only
 #: after Python's own SUM or CSS is compared with SAS's (AAP 0.6.5, 6a).
 _SUMMARY_FOLLOW_UP: Mapping[str, str] = MappingProxyType({"mean": "SUM", "std": "CSS"})
-#: The coverage entry of the GLM values, whose Python fields pair with its SAS fields.
 _ESTIMATES_ENTRY = _ENTRY_BY_ID["parameter_estimates.values"]
 #: The stage-6 values each field is computed from beyond stage 5's inputs: the standard error
 #: and t through MSE on the error DF; a p-value, PROBT or the merged ``pval``, from its TRTPN
@@ -11531,7 +13060,7 @@ def _classify_cells(
     """
     cells = outcome.cells
     inputs = _StageInputs(evidence, frames)
-    revision = provenance.head_commit()
+    revision = _head_commit()
     verified, reasons = _verified_logic(evidence, cells, inputs, revision, outcome.logic_cells)
     accepted, failed, warnings = _evaluate_records(evidence, outcome, inputs)
     reasons.extend(warnings)
@@ -11625,6 +13154,25 @@ def _normalize_outcome(
     )
 
 
+def _python_subjects(frames: Mapping[str, pd.DataFrame] | None) -> frozenset[str]:
+    """The subject values of the in-memory Python outcome, which ``qualify`` holds before it opens
+    any reference file (AAP 0.4.2): every ``STUDYID`` and ``USUBJID`` text value, trailing blanks
+    removed (:func:`_trim`) and empty ones dropped, of its ``css_anadata`` frame and of any
+    ``glm_input`` frame it carries; none when the run produced no frames."""
+    values: set[str] = set()
+    for name, frame in (frames or {}).items():
+        if name != "css_anadata" and not str(name).startswith("glm_input"):
+            continue
+        if not isinstance(frame, pd.DataFrame):
+            continue
+        for position, column in enumerate(frame.columns):
+            if str(column).upper() not in ("STUDYID", "USUBJID"):
+                continue
+            texts = (_trim(cell) for cell in frame.iloc[:, position].tolist() if isinstance(cell, str))
+            values.update(text for text in texts if text)
+    return frozenset(values)
+
+
 def _not_evaluated(
     reason: str, cardinality: Cardinality | None, *, subject_reason: str | None = None
 ) -> tuple[QuantityResult, ...]:
@@ -11684,46 +13232,105 @@ def run_qualification(
 ) -> QualificationResult:
     """Qualify the Python WPCT-F.07.02 outcome against the references (AAP 0.6.4).
 
-    ``python_tables`` is the in-memory production outcome (:func:`run_python`). ``evidence`` is
-    the ``recomputation_evidence.json`` to read, or ``None`` for
-    ``DIR/recomputation_evidence.json``.
-    ``run_record`` is passed in report mode only: a gate or close-out decision ``blocked`` decides
-    row 0, and ``--references`` is then never opened.
+    ``python_tables`` is the in-memory production outcome (:func:`run_python`): a mapping of the
+    three frames, a ``PythonRunFailure``, or an ``AnalysisHalted``, which becomes a failure of
+    kind ``halted``. A failure is row 6, and with no frames no comparison runs, even on admitted
+    references. The outcome's ``STUDYID`` and ``USUBJID`` values (:func:`_python_subjects`) are
+    protected from the start, whether or not a store is read.
 
-    Admission rows 0-5 are evaluated first and every admission reason is reported; row 6 always;
-    when admission passes every comparison of rows 7-13 runs and every reason is reported, and
-    when it fails the comparisons are not run and each quantity says why. Unestablished aliasing,
-    or aliasing evidence that was not admitted, alone (:attr:`Admission.comparable`) withholds
-    only the affected strata's ``ALIASED`` comparison: the others run beside its reasons. The
-    first row a reason matches decides; additions to the request's rows can only lower a verdict.
+    ``evidence`` is an explicit ``recomputation_evidence.json``, which must hold the same bytes as
+    the file the evidence index binds and the manifest's ``evidence`` entry names, or row 3
+    stands. ``None`` uses that bound file. The default ``DIR/recomputation_evidence.json`` is
+    looked for only when the manifest has no ``evidence`` entry and no index row binds a file,
+    and then, as any evidence file without that entry, it is ignored with a warning because
+    nothing authenticates it.
+
+    ``run_record`` is passed in report mode only: a gate or close-out decision ``blocked`` decides
+    row 0, and ``--references`` is then never opened. On every path, row 0 included, the record
+    is checked against the secrets and the subject values of the Python outcome and of any store
+    read; ``run_record_problem`` then says why it is invalid, and :func:`main` writes nothing. The
+    reasons and the criteria take the record's text as :func:`validate_run_record` returns it,
+    every string redacted, whether the caller read it with :func:`read_run_record` or built it as
+    ``RunRecord(data)``; an invalid record is used as given.
+
+    Full admission (:func:`admit_references`, ``scope="full"``) first binds the manifest to the
+    digest delivered in :data:`TRUSTED_MANIFEST_ENV`, never to the folder's own hashes or its
+    commit; without that digest, or on a mismatch, row 3 stands and no listed file is read.
+    Admission rows 0-5 are evaluated first and every admission reason is
+    reported; row 6 always; when admission passes every comparison of rows 7-13 runs and every
+    reason is reported, and when it fails the comparisons are not run and each quantity says why.
+    Unestablished aliasing, or aliasing evidence that was not admitted, alone
+    (:attr:`Admission.comparable`) withholds only the affected strata's ``ALIASED`` comparison:
+    the others run beside its reasons. The first of rows 0 to 10, row 9a among them, that a reason
+    matches decides, and additions to the request's rows can only lower a verdict. Only with no
+    such reason do the success rows decide, with no reason of their own: row 11 when a numeric
+    cell differs and every differing cell is accepted residue, else row 12 when the admitted
+    bridge is a mismatch, else row 13.
+
+    Raises:
+        TypeError: ``python_tables`` is none of the three supported outcomes.
+        OSError: A sealed memory file for a native file or a bridge text cannot be made, the
+            platform having none included (:func:`sealed_memory_file`).
+        RuntimeError: A native reader failed otherwise than by refusing the bytes, a tool failure
+            named by the file's binding, never by unvalidated text.
     """
     paths = RepoPaths.checkout() if paths is None else paths
     frames, failure = _normalize_outcome(python_tables)
+    # The subject values the run holds in memory are protected from the start, on every path and
+    # whether or not a store is read: in admission's output and in the run record (AAP 0.8.3).
+    subjects = _python_subjects(frames)
     reasons: list[Reason] = []
     if failure is not None:
+        # A failure a caller built is redacted as run_python's own message is.
         reasons.append(
             row_reason(
                 "6",
                 f"the Python run {'halted' if failure.kind == 'halted' else 'raised an error'}: "
-                f"{failure.message}",
+                f"{_environment_redact(failure.message, paths)}",
             )
         )
+    # The record is checked as given, and its strings reach the reasons and the criteria as
+    # validation returns them, redacted, whether or not the caller read it with read_run_record
+    # (AAP 0.5.8, 0.8.3). An invalid record stays as given: run_record_problem names it, and
+    # neither main nor the report writer writes anything from it.
+    given = run_record
+    if given is not None:
+        with contextlib.suppress(ValueError):
+            run_record = _redacted_record(given)
     if run_record is not None:
         blocked = _blocked_by_record(run_record)
         if blocked is not None:
             reasons.insert(0, row_reason("0", blocked))
             quantities = _not_evaluated(
-                "the run record decided BLOCKED; no reference was opened", _pinned_or_none(paths)
+                "the run record decided BLOCKED; no capture evidence was opened",
+                _pinned_or_none(paths),
             )
-            return _result(reasons, quantities, None, "none admitted", 0, 0, run_record, failure)
-    admission = admit_references(
+            result = _result(
+                reasons,
+                quantities,
+                None,
+                "none admitted",
+                0,
+                0,
+                run_record,
+                failure,
+                subjects=subjects,
+            )
+            # Row 0 opens no reference, yet its record meets the same check as on every other
+            # path, against the secrets and the Python outcome's subject values.
+            return dataclasses.replace(
+                result, run_record_problem=_run_record_problem(given, result.protected)
+            )
+    admitter = _Admitter(
         references_dir,
-        external_evidence=external_evidence,
+        external_evidence,
         scope="full",
-        evidence=evidence,
+        evidence_path=evidence,
         run_record=run_record,
         paths=paths,
     )
+    admitter.protect_subjects(subjects)
+    admission = admitter.run()
     reasons[0:0] = admission.reasons
     cardinality = (
         admission.evidence.cardinality if admission.evidence is not None else _pinned_or_none(paths)
@@ -11732,11 +13339,29 @@ def run_qualification(
         quantities = _not_evaluated(
             "the references were not admitted", cardinality, subject_reason=admission.store_reason
         )
-        result = _result(reasons, quantities, admission, "none admitted", 0, 0, run_record, failure)
+        result = _result(
+            reasons,
+            quantities,
+            admission,
+            "none admitted",
+            0,
+            0,
+            run_record,
+            failure,
+            subjects=subjects,
+        )
     elif frames is None:
         quantities = _not_evaluated("the Python run produced no datasets", cardinality)
         result = _result(
-            reasons, quantities, admission, str(references_dir), 0, 0, run_record, failure
+            reasons,
+            quantities,
+            admission,
+            str(references_dir),
+            0,
+            0,
+            run_record,
+            failure,
+            subjects=subjects,
         )
     else:
         outcome = _Comparator(admission.evidence, frames).run()
@@ -11752,14 +13377,12 @@ def run_qualification(
             residue,
             run_record,
             failure,
+            subjects=subjects,
         )
     # The record is held to the protections the result carries, the check the report writer
-    # makes of the record it writes (_record_refusal); with no store read it has no subject value.
-    record_problem = (
-        _run_record_problem(run_record, result.protected)
-        if run_record is not None and admission.evidence is not None
-        else None
-    )
+    # makes of the record it writes (_record_refusal): the secrets, the Python outcome's subject
+    # values and those of a store that was read.
+    record_problem = None if given is None else _run_record_problem(given, result.protected)
     return dataclasses.replace(result, run_record_problem=record_problem)
 
 
@@ -11772,6 +13395,8 @@ def _result(
     residue: int,
     run_record: RunRecord | None,
     failure: PythonRunFailure | None,
+    *,
+    subjects: frozenset[str] = frozenset(),
 ) -> QualificationResult:
     # The bridge, the references path and the loader CSVs stand only for evidence the comparisons
     # ran on (AAP 0.6.4): a bridge recomputed from a log and listing of references that were not
@@ -11784,8 +13409,10 @@ def _result(
     row = _decide(reasons, differing_cells, residue, bridge)
     verdict, exit_code, _kind = _ROW_VERDICTS[row]
     evidence = admission.evidence if admission is not None else None
+    # ``subjects`` are the Python outcome's subject values, protected whether or not a store was
+    # read; the admitted evidence adds the store's.
     protected = ProtectedValues.of(
-        _secret_values(), evidence.subject_values if evidence is not None else ()
+        _secret_values(), {*subjects, *(evidence.subject_values if evidence is not None else ())}
     )
     result = QualificationResult(
         verdict=verdict,
@@ -12346,54 +13973,83 @@ def _criteria(
 
 def _verdict_criterion(result: QualificationResult, run_record: RunRecord | None) -> Criterion:
     """The verdict criterion (AAP 0.7.1), computed: met only when the tolerance result stands
-    beside the verdict and the run record's close-out verdict-only replay, a ``qualify`` run of
-    the program without ``--report``, exited with the computed exit code and printed the computed
-    verdict line. A missing observation is never taken as a match."""
+    beside the verdict and the run record's close-out ``report`` entry, the report command of AAP
+    0.7.3 run at the tested revision, is a ``qualify`` run of the program with ``--report`` and
+    ``--run-record`` in the form of the branch that ran, exited with the computed exit code,
+    printed exactly the computed verdict line and no ``python -m wpct qualify: error:`` line, and
+    records the report as written: its summary holds :data:`_REPORT_WRITTEN`, the artefact result
+    the run-record writer adds after the printed lines. The command prints its result lines before
+    it writes the report, and a write that then fails exits 2 (AAP 0.4.5), so a BLOCKED verdict's
+    exit and verdict line never show by themselves that the report was written; a report command
+    refused before its result lines prints no verdict line. Neither is met, even where its exit 2
+    equals a BLOCKED verdict's.
+
+    Without that entry the criterion is not recorded, or not met when another condition already
+    fails; the verdict-only replay never stands in for the report command, whose validation and
+    write it does not run. A missing observation is never taken as a match."""
     verdict_line = f"verdict: {result.verdict}{_release_label(result.release)}"
     problems = []
     if result.tolerance_result is None:
         problems.append("the tolerance result is unavailable")
-    replay = None if run_record is None else run_record.closeout_entry("verdict_replay")
-    if replay is None:
-        recorded = "no close-out verdict-only replay is recorded in the run record"
-        problems.append("the exit code of the close-out qualify command is not recorded")
+    command = None if run_record is None else run_record.closeout_entry("report")
+    if command is None:
+        recorded = "no close-out report command is recorded in the run record"
     else:
-        arguments = _module_args(replay["argv"], "wpct") or []
+        arguments = _module_args(command["argv"], "wpct") or []
         recorded = (
-            f"recorded close-out {' '.join(replay['argv'])}: exit {replay['exit_code']}; "
-            + ("; ".join(replay["summary"]) or "no summary line")
+            f"recorded close-out report command {' '.join(command['argv'])}: exit "
+            f"{command['exit_code']}; " + ("; ".join(command["summary"]) or "no summary line")
         )
+
+        def given(option: str) -> bool:
+            return any(
+                argument == option or argument.startswith(f"{option}=") for argument in arguments
+            )
+
         program = f"--program={PROGRAM}" in arguments or any(
             arguments[position : position + 2] == ["--program", PROGRAM]
             for position in range(len(arguments))
         )
-        if arguments[:1] != ["qualify"] or not program or "--report" in arguments:
-            problems.append(f"the recorded command is not a verdict-only qualify run of {PROGRAM}")
+        if (
+            arguments[:1] != ["qualify"]
+            or not program
+            or "--report" not in arguments
+            or not given("--run-record")
+        ):
+            problems.append(
+                f"the recorded command is not a qualify run of {PROGRAM} with --report and "
+                "--run-record"
+            )
         blocked_branch = run_record is not None and _blocked_by_record(run_record) is not None
-        full_form = any(
-            argument == "--external-evidence" or argument.startswith("--external-evidence=")
-            for argument in arguments
-        )
-        if full_form == blocked_branch:
+        if given("--external-evidence") == blocked_branch:
             problems.append(
                 "it is not the "
                 + ("BLOCKED" if blocked_branch else "full")
-                + "-form replay of the branch that ran"
+                + "-form report command of the branch that ran"
             )
-        if replay["exit_code"] != result.exit_code:
+        if command["exit_code"] != result.exit_code:
             problems.append(
-                f"its exit {replay['exit_code']} differs from the computed exit {result.exit_code}"
+                f"its exit {command['exit_code']} differs from the computed exit {result.exit_code}"
             )
-        if [line for line in replay["summary"] if line.startswith("verdict:")] != [verdict_line]:
+        if [line for line in command["summary"] if line.startswith("verdict:")] != [verdict_line]:
             problems.append(f"it does not record exactly the computed line {verdict_line}")
+        if any(line.startswith(f"{_PROG}: error:") for line in command["summary"]):
+            problems.append(f"it records a {_PROG} error line")
+        if _REPORT_WRITTEN not in command["summary"]:
+            problems.append("the recorded report command does not record the report as written")
+    if command is None:
+        status = _NOT_MET if problems else _NOT_RECORDED
+        problems.append("the exit code of the close-out report command is not recorded")
+    else:
+        status = _NOT_MET if problems else _MET
     detail = (
         f"{result.verdict}, exit {result.exit_code}; tolerance result "
         f"{_counts_text(result.tolerance_result)}; {recorded}"
-        + (f"; not met: {'; '.join(problems)}" if problems else "")
+        + (f"; {status}: {'; '.join(problems)}" if problems else "")
     )
     return Criterion(
         "One verdict, with the tolerance result beside it, and qualify exiting to match",
-        _NOT_MET if problems else _MET,
+        status,
         _COMPUTED,
         detail,
     )
@@ -12489,37 +14145,203 @@ def run_python(paths: RepoPaths | None = None) -> tuple[PythonOutcome, ProgramRe
     return MappingProxyType(frames), result
 
 
+#: The default export directory as messages name it, wherever the checkout lies.
+_DEFAULT_EXPORTS_SHOWN = "python/wpct/reference/sas_exports"
+
+
+def _subject_level_export(name: str) -> bool:
+    """Whether the SAS export ``name`` holds subject-level records: its spec keys them by, or
+    carries, a ``STUDYID`` or ``USUBJID`` column."""
+    spec = schemas.sas_export_spec(name)
+    return bool({"STUDYID", "USUBJID"} & set(schemas.upper_columns((*spec.key, *spec.columns))))
+
+
+#: The SAS exports qualify loads for its output, in ``schemas.SAS_EXPORT_FILES`` order. A
+#: subject-level export is left out, as an absent file is, even where ``reproduce`` compares it:
+#: its comparison names mismatched records by their keys and shows their ``STUDYID`` and
+#: ``USUBJID`` cells, and no output of qualify carries a record key or a subject value.
+_LOADED_EXPORTS: tuple[str, ...] = tuple(
+    name for name in schemas.SAS_EXPORT_FILES if not _subject_level_export(name)
+)
+
+
+def _store_identities(
+    stores: Iterable[str | os.PathLike[str] | None],
+) -> frozenset[tuple[int, int]] | None:
+    """The device and inode of each store, links in its path followed; a store that does not
+    exist has none. None when a store's path cannot be examined for any other reason (access
+    denied, a link loop), so that no directory can be shown to lie outside it."""
+    identities = set()
+    for store in stores:
+        if store is None:
+            continue
+        try:
+            info = os.stat(store)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return None
+        identities.add((info.st_dev, info.st_ino))
+    return frozenset(identities)
+
+
+def _open_default_exports(directory: Path, stores: frozenset[tuple[int, int]]) -> int | None:
+    """Open the default export ``directory``, or give None when none of its exports may be read.
+
+    ``/`` and then each component of ``directory`` (made absolute without resolving links) is
+    opened below the previous descriptor with ``O_DIRECTORY|O_NOFOLLOW``, as :func:`read_contained`
+    walks, but each is first examined without following a link: one whose device and inode are
+    those of a store in ``stores`` stops the walk before it is opened (``/``, once opened, before
+    anything below it), and the directory opened must be the one examined. The walk therefore
+    never enters a store, however the store is spelled or reached (a link in its path, a bind
+    mount), and no ancestor of the directory returned is one. A missing component gives None, as
+    the export loader treats a missing directory. The descriptor returned belongs to the caller.
+
+    Raises:
+        InputDataError: A component is a link or not a directory, or was replaced while it was
+            opened; the message names the directory by its repository-relative name only.
+        OSError: Any other failure to examine or open a component.
+    """
+    refused = f"{_DEFAULT_EXPORTS_SHOWN}: a component of the path is a link or not a directory"
+    descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        root = os.fstat(descriptor)
+        inside = (root.st_dev, root.st_ino) in stores
+        for part in () if inside else _absolute_parts(directory):
+            try:
+                examined = os.stat(part, dir_fd=descriptor, follow_symlinks=False)
+            except FileNotFoundError:
+                break
+            if not stat.S_ISDIR(examined.st_mode):
+                raise InputDataError(refused)
+            if (examined.st_dev, examined.st_ino) in stores:
+                break
+            try:
+                child = os.open(part, _DIRECTORY_FLAGS, dir_fd=descriptor)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise InputDataError(refused) from exc
+                raise
+            os.close(descriptor)
+            descriptor = child
+            opened = os.fstat(descriptor)
+            if (opened.st_dev, opened.st_ino) != (examined.st_dev, examined.st_ino):
+                raise InputDataError(
+                    f"{_DEFAULT_EXPORTS_SHOWN}: a directory on the path changed while it was opened"
+                )
+        else:
+            if not inside:
+                return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+    os.close(descriptor)
+    return None
+
+
+def _default_export_snapshots(
+    paths: RepoPaths, stores: Iterable[str | os.PathLike[str] | None]
+) -> dict[str, bytes]:
+    """The bytes of each export of :data:`_LOADED_EXPORTS` in the default export directory, by
+    name; an absent one is left out.
+
+    The directory is opened by :func:`_open_default_exports`, so nothing is read where it is or
+    lies inside one of ``stores``, and each export is read once below that descriptor by
+    :func:`read_contained_at`, never following a link. A subject-level export is never opened.
+
+    Raises:
+        InputDataError: The directory cannot be opened safely, or an export is a link, not a
+            regular file or a file with more than one hard link; the message names the export by
+            its repository-relative name only.
+        OSError: Any other failure to open or read.
+    """
+    identities = _store_identities(stores)
+    if identities is None:
+        return {}
+    directory = _open_default_exports(paths.sas_exports_dir, identities)
+    if directory is None:
+        return {}
+    snapshots = {}
+    try:
+        for name in _LOADED_EXPORTS:
+            try:
+                snapshots[name] = read_contained_at(
+                    directory, name, shown=f"{_DEFAULT_EXPORTS_SHOWN}/{name}"
+                )
+            except FileNotFoundError:
+                continue
+    finally:
+        os.close(directory)
+    return snapshots
+
+
+def _protected_export(name: str) -> InputDataError:
+    """The refusal of the default export ``name`` for holding a protected value; the message names
+    the export by its repository-relative name only, never the value."""
+    return InputDataError(f"{_DEFAULT_EXPORTS_SHOWN}/{name}: holds a protected value")
+
+
+def _decoded_texts(frame: pd.DataFrame) -> set[str]:
+    """Each distinct column name and text cell of a loaded export, as the loader decoded them."""
+    texts = {str(column) for column in frame.columns}
+    for position in range(frame.shape[1]):
+        texts.update(cell for cell in frame.iloc[:, position].tolist() if isinstance(cell, str))
+    return texts
+
+
 def _load_exports(
     loader_csvs: Mapping[str, bytes] | None,
     paths: RepoPaths,
     scratch_outside: Iterable[str | os.PathLike[str] | None] = (),
+    *,
+    protected: ProtectedValues = ProtectedValues(),
 ) -> dict[str, pd.DataFrame | None]:
-    """The SAS exports for the existing sections: private copies of verified loader CSVs, or the
-    default export directory when no reference was admitted.
+    """The SAS exports for the existing sections, keyed by every ``schemas.SAS_EXPORT_FILES``
+    name: the verified loader CSVs, or, when no reference was admitted, the exports of the default
+    export directory, read by :func:`_default_export_snapshots`.
 
-    The copies are made outside the checkout and every directory of ``scratch_outside`` (the
-    reference stores) by :class:`_PrivateCopies`, and removed before returning. The default
-    directory is never read where it, or one of its export names once links are resolved, is or
-    lies inside one of those stores: neither command reads the bytes of a store it did not admit
-    (AAP 0.6.7), so those exports are unavailable, every entry ``None``, as absent files are.
+    Only the exports of :data:`_LOADED_EXPORTS` are loaded; each subject-level export is ``None``,
+    as an absent file is. The bytes are loaded by ``sas_reference.load_sas_exports`` from private
+    copies, made outside the checkout and every directory of ``scratch_outside`` (the reference
+    stores) by :class:`_PrivateCopies` and removed before returning, so no file is read again by
+    name after it was read. The default directory is never read where it is or lies inside one
+    of those stores: neither command reads the bytes of a store it did not admit (AAP 0.6.7), so
+    those exports are unavailable, every entry ``None``, as absent files are.
+
+    No admission scanned the default exports, yet the existing sections show their key and
+    categorical cells, so each is held to ``protected`` (the result's secret values and subject
+    values, the Python outcome's included) in every byte form (:meth:`ProtectedValues.held_by`):
+    its bytes once read, before they are copied, and its column names and text cells as the loader
+    decodes them (unquoted, trailing blanks removed, ``EFFECT`` and ``LEVEL`` derived). A hit makes
+    it unusable, as an export that cannot be read safely is. The admitted loader CSVs passed
+    admission's scans.
 
     Raises:
+        InputDataError: A default export cannot be read safely (:func:`_default_export_snapshots`),
+            holds a protected value, the message naming it by its repository-relative name only,
+            or fails to load.
         OutputPathError: The temporary directory lies inside the checkout or a store.
-        OSError: The copies cannot be made or removed.
+        OSError: An export cannot be read, or the copies cannot be made or removed.
     """
     stores = tuple(scratch_outside)
-    if not loader_csvs:
-        default = paths.sas_exports_dir
-        entries = (default, *(default / name for name in schemas.SAS_EXPORT_FILES))
-        if any(
-            _inside(Path(os.path.realpath(entry)), store) for entry in entries for store in stores
-        ):
-            return dict.fromkeys(schemas.SAS_EXPORT_FILES)
-        return sas_reference.load_sas_exports(default)
+    snapshots = dict(loader_csvs) if loader_csvs else _default_export_snapshots(paths, stores)
+    loaded = {name: data for name, data in snapshots.items() if name in _LOADED_EXPORTS}
+    if not loaded:
+        return dict.fromkeys(schemas.SAS_EXPORT_FILES)
+    defaults = not loader_csvs
+    if defaults:
+        for name, data in loaded.items():
+            if protected.held_by(data):
+                raise _protected_export(name)
     with _private_copies((paths.repo_root, *stores)) as copies:
-        for name, data in loader_csvs.items():
+        for name, data in loaded.items():
             copies.write("loader", name, data)
-        return sas_reference.load_sas_exports(copies.root / "loader")
+        exports = sas_reference.load_sas_exports(copies.root / "loader")
+    if defaults:
+        for name, frame in exports.items():
+            if frame is not None and any(map(protected.held_by, _decoded_texts(frame))):
+                raise _protected_export(name)
+    return exports
 
 
 def tolerance_result(
@@ -12527,13 +14349,18 @@ def tolerance_result(
     loader_csvs: Mapping[str, bytes] | None,
     paths: RepoPaths | None = None,
     scratch_outside: Iterable[str | os.PathLike[str] | None] = (),
+    *,
+    protected: ProtectedValues = ProtectedValues(),
 ) -> Mapping[str, int] | None:
     """The 07.02 PASS, FAIL and NOT COMPARED counts under ``tolerances.json`` (AAP 0.4.5).
 
-    It is computed by ``compare.compare_program`` exactly as ``reproduce`` computes it, with the
-    admitted loader CSVs as the SAS exports; ``None`` when the run produced no result, an input
-    cannot be read or the comparison raises on what it reads. It never changes the verdict. The
-    private copies of the loader CSVs lie outside the checkout and ``scratch_outside``.
+    It is computed by ``compare.compare_program`` as ``reproduce`` computes it, with the SAS
+    exports of :func:`_load_exports`: the admitted loader CSVs, or the default directory's exports
+    when none was admitted, a subject-level export counted as absent; ``None`` when the run
+    produced no result, an input cannot be read safely, a default export holds a value of
+    ``protected`` (the result's :attr:`QualificationResult.protected`, so the counts agree with
+    the report's), or the comparison raises on what it reads. It never changes the verdict. The
+    private copies of the exports lie outside the checkout and ``scratch_outside``.
     """
     paths = RepoPaths.checkout() if paths is None else paths
     if program_result is None:
@@ -12544,7 +14371,7 @@ def tolerance_result(
             paths.listing_file(PROGRAM), sas_reference.GLM_TABLE_MAP[PROGRAM]
         )
         log = sas_reference.parse_log_checkpoints(paths.log_file(PROGRAM), _LOG_MAP)
-        exports = _load_exports(loader_csvs, paths, scratch_outside)
+        exports = _load_exports(loader_csvs, paths, scratch_outside, protected=protected)
         groups = compare.compare_program(program_result, listing, log, exports, tolerances)
     except (InputDataError, OSError, ValueError):
         return None
@@ -12734,10 +14561,14 @@ def _locate_6a(inputs: _StageInputs, cell: _Cell) -> tuple[int, str, str] | None
 
     6a locates it when the recomputation from SAS's own values reproduces SAS bit for bit and the
     admitted intermediates show the inputs of the producing stage in agreement; inputs that differ
-    or cannot be established leave the cell to the 6b walk. A matched
-    mean or standard deviation is read only after Python's own SUM or CSS is compared with SAS's:
-    the match places the difference in that sum only when the two differ, so equal sums leave the
-    cell to the 6b walk. SAS's accumulation order is never inferred.
+    or cannot be established leave the cell to the 6b walk. A merged ``pval`` is the exception,
+    since the merge is checked by its relation rather than by its input bits: once the
+    recomputation shows SAS's merge relation holding, a relation that fails on Python locates
+    stage-7 merge logic with no input check, and one that holds on Python, or that Python's side
+    cannot establish, leaves the cell to the 6b walk. A matched mean or standard deviation is
+    read only after Python's own SUM or CSS is compared with SAS's: the match places the
+    difference in that sum only when the two differ, so equal sums leave the cell to the 6b walk.
+    SAS's accumulation order is never inferred.
     """
     if cell.entry.subject or cell.key_values is None:
         return None
@@ -12755,8 +14586,10 @@ def _locate_6a(inputs: _StageInputs, cell: _Cell) -> tuple[int, str, str] | None
     follow_up = _summary_follow_up(inputs, cell)
     if follow_up is not None and follow_up[1] is not True:
         return None
-    # The input check comes first: differing inputs leave the result unread, and the 6b walk
-    # names the first stage whose inputs differ, which may come before the producing stage.
+    # The recomputation has run and matched above, but its match is not used as causal evidence
+    # unless the producing stage's inputs are bit-identical. Inputs that differ or cannot be
+    # established leave the cell to the 6b walk, which names the first stage whose inputs differ
+    # or cannot be established, possibly one before the producing stage.
     if inputs.identical(stage, cell) is not True:
         return None
     matched = "" if follow_up is None else f", and Python's {follow_up[0]} differs from SAS's"
@@ -12840,7 +14673,7 @@ def _summary_text(outputs: tuple[str, ...]) -> str:
 def recompute_6a(
     admitted: AdmittedEvidence, python: PythonOutcome | Mapping[str, pd.DataFrame]
 ) -> tuple[list[dict[str, Any]], tuple[TriageFinding, ...]]:
-    """The step-6 evidence records of every differing aggregate numeric cell, and 6a's findings.
+    """The candidate evidence records of differing aggregate numeric cells, and 6a's findings.
 
     Nothing is written. Each value is first recomputed in float64 from SAS's own numbers (mean as
     SUM / N, standard deviation as sqrt(CSS / (N - 1)), quantiles by
@@ -12850,13 +14683,25 @@ def recompute_6a(
     p-value is then held to Python's merge relation too: when Python's merged ``pval`` is not its
     own PROBT, the merge differs (stage-7 logic, never residue). Where 6a locates the cause
     the record's method is ``recompute_6a`` and the finding is 6a's; elsewhere the record carries
-    the stage the 6b walk names (method ``walk_6b``) and :func:`walk_6b` gives the finding. A cell
-    whose stage is a gap gets no record, and neither does a subject-level cell: its key may not be
-    committed, so no valid record can exist for it.
+    the stage the 6b walk names (method ``walk_6b``) and :func:`walk_6b` gives the finding.
+
+    ``python`` must be the successful run's in-memory frames. The cells are the comparison's
+    differing finite numeric cells (:func:`differing_cells`), so a count, code, flag, missingness,
+    finiteness or key difference gets no record. Two kinds of those cells get none either: a
+    subject-level cell (entry #2), whose key may not be committed, so no valid record can exist for
+    it; and a cell whose 6b walk ends at a gap, which counts as a gap and never as residue. Each
+    record is a candidate stating the stage, ULP distance and stage-input claim triage found
+    (``stage_inputs_bit_identical`` false for a logic cause), and ``qualify`` re-derives each claim
+    from the admitted evidence before a record makes its cell residue. The records are sorted by
+    their JSON text.
+
+    Raises:
+        TypeError: ``python`` is a failed run (:class:`PythonRunFailure`) or not a mapping of
+            frames.
     """
     frames = _python_frames(python)
     inputs = _StageInputs(admitted, frames)
-    revision = provenance.head_commit()
+    revision = _head_commit()
     records: list[dict[str, Any]] = []
     groups: dict[tuple[str, str, int, str], list[tuple[str, int | None]]] = {}
     for cell in _comparison(admitted, frames).cells:
@@ -12971,9 +14816,13 @@ def walk_6b(
     discrete difference and every missing, extra or duplicated key of a pinned stratum (row 7),
     attributed to the quantity that compares its table's key set. An absent Python table is walked
     as a table without rows (:func:`_walked_frames`), so each of its pinned keys is such a missing
-    key. ``differing`` restricts the walk to those numeric cells, each selected by its quantity,
-    field, stratum, aggregate key and bit pair (:func:`_cell_selector`), so another key that
-    shares the bit pair is never walked with it.
+    key. ``differing`` instead walks only the comparison's differing numeric cells it selects
+    (:func:`_cell_selector`), whether or not 6a locates them, and no discrete or key difference.
+    An aggregate cell is selected by its quantity, field, stratum, aggregate key and bit pair, so
+    another key that shares the bit pair is never walked with it. A subject-level cell exposes no
+    key, so its selector is its quantity, field, stratum and bit pair alone: every subject-level
+    cell of that quantity, field and stratum sharing the bit pair is walked with it, and no
+    aggregate cell is selected without its key.
 
     Raises:
         TypeError: ``python`` is a failed run, or a ``differing`` key value is not text or a
@@ -12982,7 +14831,7 @@ def walk_6b(
     """
     frames = _walked_frames(_python_frames(python))
     inputs = _StageInputs(admitted, frames)
-    revision = provenance.head_commit()
+    revision = _head_commit()
     outcome_of_comparison = _comparison(admitted, frames)
     cells: list[_Cell | _LogicCell]
     if differing is None:
@@ -13017,46 +14866,60 @@ def write_triage_outputs(
     *,
     subject_values: Iterable[str] = (),
 ) -> tuple[Path, Path]:
-    """Create ``recomputation_evidence.json`` and ``triage_findings.csv`` in ``directory``.
+    """Create ``recomputation_evidence.json`` and ``triage_findings.csv`` in ``directory``; return
+    their paths in that order, the evidence file first, below the absolute form of ``directory``.
 
-    Both are created exclusively, under the walk of :func:`create_exclusive`, so an existing file is
-    refused. They form one pair, which ``--stage-only`` restages together: both names are vetted
-    before either file is created, and when a create or a write still fails, the file this call
-    created is removed again, so the directory is left with both outputs or with neither
-    (:func:`_create_exclusive_together`). A directory inside the checkout is refused: triage writes
-    into ``<attempt>/triage/``. The JSON is a deterministic list with sorted keys, ASCII, and a
-    trailing newline; the CSV is ASCII.
+    Both are created exclusively, so an existing file is refused, never replaced. ``directory`` is
+    walked as given under the walk of :func:`create_exclusive`, never normalised first, so a
+    ``..`` component, after a link or not, is refused like a link. It must be private to this
+    user: owned by the effective user and writable by no one else (``<attempt>/triage/`` is made
+    with mode 0700). A directory inside the checkout is refused, judged on the path the kernel
+    resolves and again on the directories walked. The two outputs form one pair, which
+    ``--stage-only`` restages together: both names are vetted before either file is created, and
+    when a create or a write still fails, the file this call created is removed again, by name,
+    only while that name still holds it (:func:`_create_exclusive_together`). The rollback is best
+    effort, never all-or-none: a file that cannot be removed, or whose name another writer took,
+    survives, and the error names it. The JSON is a deterministic list with sorted keys, ASCII,
+    and a trailing newline; the CSV is ASCII.
 
-    Before anything is written, every record must pass the evidence-record schema with a key
-    that names a pinned stratum, and the protected values, the secret values of the environment
-    and ``subject_values``, the ``STUDYID`` and ``USUBJID`` values of the admitted external store
+    Write time checks the form of what is written. Before anything is created, every record must
+    pass the evidence-record schema (:func:`_record_problem`) with a key that names a pinned
+    stratum, every finding the row schema of the findings (:func:`_parse_findings`), and the
+    protected values, the secret values of the environment and ``subject_values``, the
+    ``STUDYID`` and ``USUBJID`` values of the admitted external store
     (``AdmittedEvidence.subject_values``), are sought in both outputs: in the JSON bytes about to
     be written, in any byte form, as admission's subject scan reads the committed evidence file
-    (:meth:`ProtectedValues.held_by`), and in the CSV bytes under the admission rules of the
-    findings (:func:`_parse_findings`). So the writer emits only records and rows admission
-    accepts and no protected text, whichever record key or finding field would carry it.
+    (:meth:`ProtectedValues.held_by`), and in the CSV's cause and detail. So no protected text is
+    written, whichever record key or finding field would carry it. Whether a record is valid
+    evidence is decided at qualification time, not here: that it is the only record of its cell,
+    names a cell that differs, and states the stage, ULP distance and bit-identity evidence the
+    admitted references bear out (AAP 0.6.4) is checked when ``qualify`` admits the restaged
+    outputs, as are the findings a verdict row relies on.
 
     Raises:
-        OutputPathError: The directory lies inside the checkout, or a file already exists or
-            cannot be created safely, and then the message names both outputs.
+        OutputPathError: The directory lies inside the checkout or is not private, its path steps
+            through ``..`` or a link, or a file already exists or cannot be created safely, and
+            then the message names both outputs.
         OSError: Any other failure to create or write either file; the message names both outputs.
         TypeError: A finding is not a :class:`TriageFinding`.
         ValueError: An evidence record or a finding breaks its schema, a record's key names no
             pinned stratum, the evidence JSON holds a protected value, or a finding's cause or
             detail holds one; the message names the rule, never the text.
     """
-    target = Path(os.path.abspath(directory))
+    # The path as given is what the walk opens; its resolved form serves the checkout refusal
+    # alone, so a '..' after a link is resolved as the kernel would and then refused by the walk.
+    target = Path(directory)
     checkout = RepoPaths.checkout().repo_root.resolve()
     try:
         resolved = target.resolve()
     except (OSError, RuntimeError) as exc:
         raise OutputPathError(
-            target, target, f"the triage directory cannot be resolved: {exc}"
+            target, os.path.abspath(target), f"the triage directory cannot be resolved: {exc}"
         ) from exc
+    inside = "triage outputs are never written inside the checkout"
     if resolved == checkout or resolved.is_relative_to(checkout):
-        raise OutputPathError(
-            target, resolved, "triage outputs are never written inside the checkout"
-        )
+        raise OutputPathError(target, resolved, inside)
+    placement = _protected_directory(checkout, inside)
     protected = ProtectedValues.of(_secret_values(), subject_values)
     for record in records:
         problem = _record_problem(dict(record))
@@ -13094,7 +14957,10 @@ def write_triage_outputs(
     if problems:
         raise ValueError(f"the triage findings are invalid: {'; '.join(problems)}")
     evidence_path, findings_path = _create_exclusive_together(
-        target, (("recomputation_evidence.json", evidence), ("triage_findings.csv", table))
+        directory,
+        (("recomputation_evidence.json", evidence), ("triage_findings.csv", table)),
+        placement,
+        private=True,
     )
     return evidence_path, findings_path
 
@@ -13134,14 +15000,29 @@ _DRIVER_EXIT_MAX = 2
 _PROCESS_EXIT_MAX = 255
 #: The close-out commands recorded apart from ``closeout.commands``, each optional, absent when it
 #: did not run, and each mapped to whether it carries per-node outcomes: the aggregate and the
-#: subject export passes and the worktree cleanup (AAP 0.4.4), and the verdict-only replay of the
-#: branch that ran, recorded before the report is generated (AAP 0.7.1, 0.7.3).
+#: subject export passes and the worktree cleanup (AAP 0.4.4); the verdict-only replay of the
+#: branch that ran, recorded before the report is generated; the report command (``report``), run
+#: at the tested revision and recorded before the report is committed, whose exit, printed lines
+#: and artefact result the verdict criterion reads; and the report replay (``report_replay``), the
+#: byte-for-byte comparison at the tested revision with the report commit, recorded after that
+#: commit (AAP 0.7.1, 0.7.3). The ``report`` entry's summary holds the lines the command printed,
+#: followed by :data:`_REPORT_WRITTEN` only where the run-record writer observed the command write
+#: the report; a write that fails after the result lines leaves the same exit and verdict line,
+#: with a ``python -m wpct qualify: error:`` line in place of it (AAP 0.4.5).
+#: ``report_replay`` is validated as every entry is, but nothing renders it, neither the report nor
+#: stdout nor ``--json``, so a replay from the record that holds it reproduces the committed bytes.
 _CLOSEOUT_ENTRIES = {
     "aggregate_pass": True,
     "subject_pass": True,
     "cleanup": False,
     "verdict_replay": False,
+    "report": False,
+    "report_replay": False,
 }
+#: The summary line of the close-out ``report`` entry that records the command's artefact result:
+#: the report written at its checkout path. ``qualify`` never prints it, since its stdout lines are
+#: fixed (AAP 0.6.4); the run-record writer adds it after the printed lines.
+_REPORT_WRITTEN = f"report written: {_REPORT_RELATIVE}"
 _MAX_RECORD_STRING = 4096
 
 
@@ -13151,6 +15032,12 @@ class RunRecord:
 
     It may force BLOCKED (failure-table row 0), supply the recorded criteria and the tested
     revision; it never establishes acceptance, raises a verdict or replaces a computed status.
+
+    The accessors read ``data`` as validation left it. A record whose ``closeout`` is null has no
+    close-out, and the close-out accessors then give their empty value rather than raising:
+    ``None`` for the close-out itself, its decision, reason and tested revision and any named
+    entry, ``()`` for its commands. The decision, reason and tested revision are also ``None``
+    where a recorded close-out holds null for them.
     """
 
     data: Mapping[str, Any] = field(hash=False)
@@ -13165,27 +15052,46 @@ class RunRecord:
 
     @property
     def closeout(self) -> Mapping[str, Any] | None:
+        """``data["closeout"]`` as validation left it (:func:`validate_run_record`); ``None`` when
+        the record has no close-out."""
         return self.data["closeout"]
 
     @property
     def closeout_decision(self) -> str | None:
+        """The close-out's ``decision``, ``blocked`` or ``None``, the only values validation admits;
+        ``blocked`` forces BLOCKED (failure-table row 0). ``None`` also when the record has no
+        close-out."""
         return None if self.closeout is None else self.closeout["decision"]
 
     @property
     def closeout_reason(self) -> str | None:
+        """The close-out's ``reason`` string, or ``None`` where the close-out holds null for it or
+        the record has no close-out."""
         return None if self.closeout is None else self.closeout["reason"]
 
     @property
     def tested_sha(self) -> str | None:
+        """The close-out's ``tested_sha``, the tested revision as a 40- or 64-digit lowercase hex
+        object ID (:data:`_OBJECT_ID`), or ``None`` where the close-out holds null for it or the
+        record has no close-out."""
         return None if self.closeout is None else self.closeout["tested_sha"]
 
     @property
     def closeout_commands(self) -> tuple[Mapping[str, Any], ...]:
+        """The close-out's ``commands`` in recorded order, each with its ``argv``, ``exit_code``,
+        ``summary`` and ``nodes``, its per-node outcomes; ``()`` when the record has no close-out.
+        The named entries of :data:`_CLOSEOUT_ENTRIES` are not among them
+        (:meth:`closeout_entry`)."""
         return () if self.closeout is None else tuple(self.closeout["commands"])
 
     def closeout_entry(self, name: str) -> Mapping[str, Any] | None:
-        """The close-out's ``name`` command (``aggregate_pass``, ``subject_pass``, ``cleanup`` or
-        ``verdict_replay``), or None when it is not recorded."""
+        """The close-out's ``name`` command, one of :data:`_CLOSEOUT_ENTRIES`: ``aggregate_pass``,
+        ``subject_pass``, ``cleanup``, ``verdict_replay``, ``report`` or ``report_replay``; None
+        when it is not recorded or the record has no close-out. Each holds its ``argv``,
+        ``exit_code`` and ``summary``, the two passes also their ``nodes``. The ``report`` entry's
+        ``summary`` is the lines the command printed, followed by :data:`_REPORT_WRITTEN` where
+        the report was observed written; a write failure records the command's
+        ``python -m wpct qualify: error:`` line instead."""
         return None if self.closeout is None else self.closeout.get(name)
 
     @property
@@ -13242,6 +15148,18 @@ def _strings_in(value: object) -> Iterator[str]:
             yield from _strings_in(item)
 
 
+def _redacted_values(value: Any) -> Any:
+    """``value``, a parsed JSON value of a run record, with each string value redacted for the
+    outputs (:func:`_environment_redact`); object keys are the schema's own and are kept."""
+    if isinstance(value, str):
+        return _environment_redact(value)
+    if isinstance(value, dict):
+        return {key: _redacted_values(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redacted_values(item) for item in value]
+    return value
+
+
 def _holds_token(text: str, value: str) -> bool:
     """Whether ``value`` stands in ``text`` as a whole token, whatever its length.
 
@@ -13270,9 +15188,16 @@ def validate_run_record(
     the integer 1, an attempt's role is a driver role and its exit code a driver exit code (0 to
     2), and a recorded command's exit code is a process exit status (0 to 255). Every string is at
     most 4,096 characters, and no string may hold a secret value (``secrets``, the ``SODA_USER``
-    and ``SODA_PASSWORD`` values) or a ``STUDYID`` or ``USUBJID`` value of the admitted external
-    store (``subject_values``). Such a value is refused at any length wherever it stands as a whole
-    token (:func:`_holds_token`).
+    and ``SODA_PASSWORD`` values) or a ``STUDYID`` or ``USUBJID`` value (``subject_values``: the
+    Python outcome's and the external store's). A secret is refused at any length wherever it
+    stands as a whole token (:func:`_holds_token`); a subject value wherever any of its byte forms
+    stands in a string, inside a longer word included (:meth:`ProtectedValues.held_by`).
+
+    The record returned holds every string value redacted for the outputs
+    (:func:`_environment_redact`): a path of the checkout relative to it, and the password, the
+    ``SODA_USER`` value, a SAS OnDemand home, the work root and the local home by their tokens.
+    A string that redaction lengthens past 4,096 characters is refused as well, so the returned
+    record validates again unchanged.
 
     Raises:
         ValueError: The record is invalid; the message names the field, never a value.
@@ -13368,16 +15293,27 @@ def validate_run_record(
         raise ValueError(
             f"invalid run record: a string is longer than {_MAX_RECORD_STRING} characters"
         )
-    # Every protected value is checked, however short; the joined text only skips the per-string
-    # search for a value that occurs nowhere.
-    protected = {value for value in (*secrets, *subject_values) if value}
+    # Every protected value is checked, however short. A secret counts where it stands as a whole
+    # token, and the joined text only skips the per-string search for a secret that occurs
+    # nowhere; a subject value counts wherever any of its byte forms stands in a string.
+    held_secrets = {value for value in secrets if value}
+    subjects = ProtectedValues.of(subjects=subject_values)
     joined = "\n".join(strings)
     if any(
         value in joined and any(_holds_token(text, value) for text in strings)
-        for value in protected
-    ):
+        for value in held_secrets
+    ) or any(subjects.held_by(text) for text in strings):
         raise ValueError("invalid run record: a string holds a secret or a subject value")
-    return RunRecord(MappingProxyType(json.loads(json.dumps(obj))))
+    # Every string value is then redacted as every message of the run is (_environment_redact),
+    # so the outputs show a recorded path by its role token whatever the writer left; the redacted
+    # strings keep within the limit too, so the record validates again unchanged.
+    redacted = _redacted_values(json.loads(json.dumps(obj)))
+    if any(len(text) > _MAX_RECORD_STRING for text in _strings_in(redacted)):
+        raise ValueError(
+            f"invalid run record: a string is longer than {_MAX_RECORD_STRING} characters once "
+            "redacted"
+        )
+    return RunRecord(MappingProxyType(redacted))
 
 
 def _secret_values() -> tuple[str, ...]:
@@ -13389,8 +15325,9 @@ def _secret_values() -> tuple[str, ...]:
 def read_run_record(path: str | os.PathLike[str], *, paths: RepoPaths | None = None) -> RunRecord:
     """Read and validate the run record at ``path``, which must lie outside the checkout.
 
-    It is read through :func:`read_contained` and checked for the ``SODA_USER`` and
-    ``SODA_PASSWORD`` values the environment holds.
+    It is read through :func:`read_contained`, within the cap of a JSON document
+    (:data:`_JSON_READ_LIMIT`), and checked for the ``SODA_USER`` and ``SODA_PASSWORD`` values the
+    environment holds.
 
     Raises:
         ValueError: The path lies inside the checkout, the file cannot be read, or the record is
@@ -13401,8 +15338,13 @@ def read_run_record(path: str | os.PathLike[str], *, paths: RepoPaths | None = N
     try:
         if absolute.resolve().is_relative_to(paths.repo_root.resolve()):
             raise ValueError("the run record must lie outside the checkout")
-        data = read_contained(absolute.parent, absolute.name)
+        data = read_contained(absolute.parent, absolute.name, limit=_JSON_READ_LIMIT)
     except (FileNotFoundError, InputDataError, OSError, RuntimeError) as exc:
+        if _read_limit_of(exc) is not None:
+            raise ValueError(
+                "the run record cannot be read: it is larger than the "
+                f"{_JSON_READ_LIMIT >> 20} MiB limit of a json file"
+            ) from exc
         # Path.resolve raises RuntimeError for a symlink loop in the path.
         raise ValueError(f"the run record cannot be read: {type(exc).__name__}") from exc
     # Each parse failure names the run record; a decoder message names a position, never content.
@@ -13419,7 +15361,8 @@ def read_run_record(path: str | os.PathLike[str], *, paths: RepoPaths | None = N
     except RecursionError as exc:
         raise ValueError("the run record is not valid JSON: it nests too deeply") from exc
     except ValueError as exc:
-        # The refusals of _load_json itself: a repeated key or a non-finite number.
+        # The refusals of _load_json itself: a repeated key, a non-finite number or an over-long
+        # integer.
         raise ValueError(f"the run record is not valid JSON: it {exc}") from exc
     return validate_run_record(obj, secrets=_secret_values())
 
@@ -13545,6 +15488,10 @@ def _sas_value_cell(
         )
     if quantity.first_key_value is None:
         return _md(quantity.not_evaluated_reason or "no SAS value")
+    # A key or a decoded value that holds a secret or a subject value in any byte form stands as a
+    # note, never the value: admission scans the decoded native text, and the sample is checked
+    # again where it is shown (ProtectedValues.held_by).
+    protected = result.protected or ProtectedValues.of(_secret_values())
     parts = []
     for label, value in (
         ("first key", quantity.first_key_value),
@@ -13553,6 +15500,10 @@ def _sas_value_cell(
         if value is None:
             continue
         key, text, hex_digits = value
+        if protected.held_by(key):
+            key = _NOT_SHOWN_PROTECTED
+        if protected.held_by(text):
+            text = _NOT_SHOWN_PROTECTED
         parts.append(f"{label} {key}: {text}" + (f" (HEX16 {hex_digits})" if hex_digits else ""))
     return _md("; ".join(parts))
 
@@ -13678,9 +15629,18 @@ def _introduction(result: QualificationResult) -> str:
         else ""
     )
     if result.row == "0":
+        # Row 0 opens neither store, yet reads the shipped historical inputs; carried sections,
+        # which leave the tolerance result unavailable, were not rendered from them.
+        historical = (
+            "the shipped 2016 log for the expected cell counts, and the shipped listings and logs "
+            "with the default export directory for the tolerance result and the sections above"
+            if result.tolerance_result is not None
+            else "the shipped 2016 log, for the expected cell counts"
+        )
         done = (
-            "In this run the run record decided BLOCKED, so no reference file was opened, no SAS "
-            "evidence was admitted and no quantity was compared."
+            "In this run the run record decided BLOCKED, so no capture evidence was opened or "
+            "admitted (neither `--references` nor `--external-evidence` was opened) and no "
+            f"quantity was compared. The historical SAS inputs were still read: {historical}."
         )
     elif not result.references_admitted:
         done = (
@@ -13961,10 +15921,12 @@ def _replay_lines(result: QualificationResult, run_record: RunRecord | None) -> 
 
     A run record whose gate or close-out decided blocked gives the BLOCKED form, any other the full
     form; without a run record the admission decides. The full form names the committed golden
-    folder, wherever this run admitted it from, because the replay is of the committed references.
-    The verdict-only replay's close-out outcome is quoted from the run record where it is recorded.
-    The report replay is the reader's check: its outcome comes after the report, which therefore
-    cannot record it.
+    folder, wherever this run admitted it from, because the replay is of the committed references,
+    and :data:`TRUSTED_MANIFEST_ENV`, the digest that folder is admitted under.
+    The close-out outcomes of the verdict-only replay and of the report command are quoted from the
+    run record where they are recorded. The report replay is the reader's check; the close-out's
+    own replay records its byte comparison after the report commit, in the ``report_replay`` entry,
+    which is never read here, so a replay from the record that holds it gives the same lines.
     """
     base = f"python -m wpct qualify --program {PROGRAM}"
     if run_record is None:
@@ -13979,7 +15941,13 @@ def _replay_lines(result: QualificationResult, run_record: RunRecord | None) -> 
         command = (
             f'{base} --references {_GOLDEN_RELATIVE} --external-evidence "$WPCT_EXTERNAL_EVIDENCE"'
         )
-        variables = "`WPCT_EXTERNAL_EVIDENCE` set to the external evidence store"
+        # The committed folder is admitted only under the digest delivered from outside it.
+        variables = (
+            "`WPCT_EXTERNAL_EVIDENCE` set to the external evidence store, "
+            f"`{TRUSTED_MANIFEST_ENV}` set to the SHA-256 of the committed `manifest.json` that "
+            "the ODA driver recorded for the promoted stage, or that the user delivered for a "
+            "supplied folder"
+        )
         verdict_line = f"verdict: {result.verdict}{_release_label(result.release)}"
         expected = f"is expected to print {_code(verdict_line)} and exit {result.exit_code}"
     lines = [
@@ -14019,7 +15987,36 @@ def _replay_lines(result: QualificationResult, run_record: RunRecord | None) -> 
         "`closeout.tested_sha` is that revision, run "
         f'`{command} --run-record "$WPCT_RUN_RECORD" --report`, then compare the rewritten report '
         "byte for byte with the committed one. Unlike the verdict-only replay it needs that run "
-        "record, and its outcome comes after this report, which therefore does not record it."
+        "record."
+    )
+    report_run = None if run_record is None else run_record.closeout_entry("report")
+    if report_run is None:
+        lines.append(
+            "- The report command's close-out run is not recorded in the run record, so its exit "
+            "is not observed here."
+        )
+    else:
+        # The written line is the run-record writer's artefact result, never a line the command
+        # printed, so it is quoted apart from the printed lines.
+        summary = report_run["summary"]
+        printed = (
+            "; ".join(_code(line) for line in summary if line != _REPORT_WRITTEN)
+            or "no summary line"
+        )
+        written = (
+            f"the report is recorded as written to {_code(_REPORT_RELATIVE)}"
+            if _REPORT_WRITTEN in summary
+            else "the report is not recorded as written"
+        )
+        lines.append(
+            "- The report command's close-out run at the tested revision, recorded before this "
+            f"report was generated: {_code(' '.join(report_run['argv']))} exited "
+            f"{report_run['exit_code']} and printed {printed}; {written} (recorded)."
+        )
+    lines.append(
+        "- The close-out's report replay records its byte comparison after the report commit, in "
+        "the run record's close-out (`report_replay`). This report never renders that entry, so "
+        "adding it leaves the bytes a replay from the run record renders unchanged."
     )
     return lines
 
@@ -14058,9 +16055,15 @@ def _existing_sections(
     loader_csvs: Mapping[str, bytes] | None,
     paths: RepoPaths,
     scratch_outside: Iterable[str | os.PathLike[str] | None] = (),
+    *,
+    protected: ProtectedValues = ProtectedValues(),
 ) -> tuple[str | None, Mapping[str, Sequence[compare.ComparisonGroup]] | None, str | None]:
-    """Render the existing sections as ``reproduce`` renders them, or say why they cannot be;
-    the private copies of the loader CSVs lie outside the checkout and ``scratch_outside``."""
+    """Render the existing sections as ``reproduce`` renders them, with the SAS exports of
+    :func:`_load_exports`, or say why they cannot be: the run failed, or an input, a default
+    export that cannot be read safely or holds a value of ``protected`` included, raised. A
+    subject-level export is never loaded, so its sections say it was not supplied and no record
+    key reaches them. The private copies of the exports lie outside the checkout and
+    ``scratch_outside``."""
     failure, program_result = outcome
     if program_result is None:
         message = (
@@ -14068,7 +16071,7 @@ def _existing_sections(
             if isinstance(failure, PythonRunFailure)
             else "the run produced no result"
         )
-        return None, None, f"the {PROGRAM} run failed: {message}"
+        return None, None, _environment_redact(f"the {PROGRAM} run failed: {message}", paths)
     try:
         tolerances = compare.load_tolerances(paths.tolerances_file)
         results: dict[str, ProgramResult] = {PROGRAM: program_result}
@@ -14077,7 +16080,7 @@ def _existing_sections(
                 results[schemas.PROGRAM_07_07] = wpct_f_07_07.run(wpct_f_07_07.Config(), paths)
         except AnalysisHalted as halt:
             results[schemas.PROGRAM_07_07] = ProgramResult.from_halt(halt)
-        exports = _load_exports(loader_csvs, paths, scratch_outside)
+        exports = _load_exports(loader_csvs, paths, scratch_outside, protected=protected)
         comparisons = {}
         for program in schemas.PROGRAMS:
             listing = sas_reference.parse_glm_listing(
@@ -14089,7 +16092,7 @@ def _existing_sections(
             comparisons[program] = compare.compare_program(
                 results[program], listing, log, exports, tolerances
             )
-        text = report.render_report(results, comparisons, provenance.collect(paths), tolerances)
+        text = report.render_report(results, comparisons, _provenance_collect(paths), tolerances)
     except (InputDataError, OSError, ValueError) as exc:
         return None, None, _environment_redact(f"{type(exc).__name__}: {exc}", paths)
     return text, comparisons, None
@@ -14109,26 +16112,45 @@ def write_qualification_report(
 
     ``outcome`` is :func:`run_python`'s pair. The existing sections are ``report.render_report``
     of both default runs, the 07.02 run reused, with the admitted loader CSVs (private copies of
-    verified bytes) or the default export directory. When they cannot be rendered fresh, because
-    the 07.02 run raised or an input of 07.07 cannot be read, they are carried byte for byte from
-    ``git show HEAD:python/wpct/reports/equivalence_report.md`` and the section says so, and that
-    the current tolerance result is unavailable and why, whatever tolerance result ``result``
-    carries. The text is deterministic: no wall-clock time and no absolute path. ``references``
-    is the ``--references`` path as given; the private copies of the loader CSVs lie outside it,
-    the ``external_evidence`` store and the checkout.
+    verified bytes) or the default export directory; a halted run renders as ``reproduce``
+    renders it. They are carried byte for byte from
+    ``git show HEAD:python/wpct/reports/equivalence_report.md``, minus any earlier qualification
+    section, when ``outcome`` holds no ``ProgramResult``, as :func:`run_python` gives for a
+    failure of kind ``error``, or when any ``InputDataError``, ``OSError`` or ``ValueError`` is
+    raised while they are rendered fresh: loading the tolerances, running 07.07, loading the
+    exports (a default export holding a value of ``result.protected`` included), parsing the
+    shipped listings and logs, comparing, collecting the provenance or rendering. The section then
+    says so, and that the current tolerance result is unavailable and why: the failure's class and
+    its message, redacted (:func:`_environment_redact`), whatever tolerance result ``result``
+    carries. ``references`` is the ``--references`` path as given; the private copies of the
+    loader CSVs lie outside it, the ``external_evidence`` store and the checkout.
+
+    The writer adds no wall-clock time, and the labels it makes itself are normalised: the
+    ``references`` label is ``none admitted`` unless the comparisons ran on admitted references,
+    else the path relative to the checkout or the role ``the --references directory (outside the
+    checkout)``, and a note in place of a path holding a protected value; committed files are
+    named by their index paths and external files by role and digest. Recorded text, the run
+    record's reasons, commands and summary lines, is rendered Markdown escaped from the record as
+    :func:`validate_run_record` returns it, every string redacted (:func:`_environment_redact`):
+    a path of the checkout relative to it, and the ``SODA_USER`` value, a SAS OnDemand home, the
+    work root and the local home by their tokens. That holds whoever built the record, so one
+    made as ``RunRecord(data)`` is rendered as the same data read by :func:`read_run_record`
+    would be. Identical inputs give identical bytes.
 
     The preconditions of ``--report`` hold for every caller and are checked first, before anything
     is rendered, copied or opened (AAP 0.4.5, 0.6.4): the report file is neither inside
-    ``references`` nor inside ``external_evidence``; ``run_record`` is present, valid and holds
-    no subject value of the store ``result`` admitted, whatever record the run was given; and
-    its tested revision is ``HEAD``.
+    ``references`` nor inside ``external_evidence``; ``run_record`` is present, valid and holds no
+    secret value and no subject value of ``result.protected`` (the Python outcome's and any
+    store's), whatever record the run was given; and its tested revision is ``HEAD``.
 
     Raises:
         OutputPathError: The report path is or lies inside ``references`` or
-            ``external_evidence``; ``run_record`` is missing, fails validation or holds a subject
-            value of the admitted store; it names no tested revision, git cannot give ``HEAD`` or
-            ``HEAD`` differs from it; the write guard refuses the report path; or the temporary
-            directory for the private copies lies inside the checkout or a store.
+            ``external_evidence``; ``run_record`` is missing, fails validation or holds a secret
+            or subject value; it names no tested revision, git cannot give ``HEAD`` or
+            ``HEAD`` differs from it; the write guard (``vet_fixed_destination``) or the report's
+            opener (:func:`_open_report`) refuses the report path, before an existing file is
+            truncated; or the temporary directory for the private copies lies inside the
+            checkout or a store.
         OSError: The report cannot be written, or the carried report cannot be read from git.
     """
     paths = RepoPaths.checkout() if paths is None else paths
@@ -14136,11 +16158,21 @@ def write_qualification_report(
     if refusal is None:
         refusal = _record_refusal(run_record, result)
     if refusal is None and run_record is not None:
+        # The record is rendered as validation returns it, redacted, whoever built it (AAP 0.5.8).
+        # _record_refusal has just validated it under the same secrets, so this cannot fail.
+        run_record = _redacted_record(run_record)
         refusal = _revision_refusal(run_record, paths)
     if refusal is not None:
         raise OutputPathError(paths.report_file, os.path.realpath(paths.report_file), refusal)
+    # The stores as the preconditions saw them: one moved into the report's place while the report
+    # is rendered is still known by its device and inode when the report is written.
+    stores = _report_protected(references, external_evidence)
     existing, comparisons, carried = _existing_sections(
-        outcome, result.loader_csvs, paths, (references, external_evidence)
+        outcome,
+        result.loader_csvs,
+        paths,
+        (references, external_evidence),
+        protected=result.protected or ProtectedValues.of(_secret_values()),
     )
     if existing is None:
         blob = show_head_report(paths.repo_root)
@@ -14169,8 +16201,8 @@ def write_qualification_report(
     payload = (existing.rstrip("\n") + "\n\n" + section + "\n").encode("utf-8")
     target = paths.report_file
     resolved = vet_fixed_destination(target, paths)
-    with open_fixed_destination(target, paths) as handle:
-        handle.write(payload)
+    stores = (*stores, *_report_protected(references, external_evidence))
+    _write_new_file(_open_report(paths, stores, (references, external_evidence)), payload)
     return resolved
 
 
@@ -14292,7 +16324,15 @@ def _build_parser() -> _Parser:
     )
     parser.add_argument("--program", required=True, metavar="PROGRAM", help=f"only {PROGRAM}")
     parser.add_argument(
-        "--references", required=True, metavar="DIR", help="the golden references folder"
+        "--references",
+        required=True,
+        metavar="DIR",
+        help=(
+            "the golden references folder. Its manifest.json is admitted only when its SHA-256 "
+            f"equals ${TRUSTED_MANIFEST_ENV}: the digest the ODA driver printed for the stage "
+            "promoted into DIR, or the one the user delivered for a supplied folder. Without it, "
+            f"or on a mismatch, the verdict is {BLOCKED}, however DIR is committed"
+        ),
     )
     parser.add_argument(
         "--evidence",
@@ -14404,10 +16444,11 @@ def _record_refusal(run_record: RunRecord | None, result: QualificationResult) -
     """Why ``run_record`` cannot stand behind a report, or None (AAP 0.4.5, 0.8.3).
 
     A report needs a run record that passes :func:`_run_record_problem` against the protections of
-    ``result`` (``result.protected``): the check :func:`run_qualification` makes of the record it
-    ran with, made here of the record the report is written from, which the run may never have
-    seen. A record built without validation is validated here. A run whose own record was refused
-    (``result.run_record_problem``) gives no report either.
+    ``result`` (``result.protected``, the secrets and the subject values of the Python outcome and
+    of any store read): the check :func:`run_qualification` makes of the record it ran with, on
+    every path row 0 included, made here of the record the report is written from, which the run
+    may never have seen. A record built without validation is validated here. A run whose own
+    record was refused (``result.run_record_problem``) gives no report either.
     """
     if not isinstance(run_record, RunRecord):
         return "the report needs a validated run record (--run-record), and none was given"
@@ -14416,13 +16457,15 @@ def _record_refusal(run_record: RunRecord | None, result: QualificationResult) -
 
 def _run_record_problem(run_record: RunRecord, protected: ProtectedValues | None) -> str | None:
     """Why ``run_record`` is invalid, or None (AAP 0.8.3): it fails :func:`validate_run_record`
-    with the secret values the environment holds and the subject values of ``protected``, the
-    admitted store's ``STUDYID`` and ``USUBJID`` values (:attr:`QualificationResult.protected`).
+    with the secret values the environment holds and the subject values of ``protected``: the
+    ``STUDYID`` and ``USUBJID`` values of the Python outcome and of an external store that was
+    read (:attr:`QualificationResult.protected`).
 
     Each byte form ``protected`` keeps of a subject value (:func:`protected_value_forms`) is
     sought as the text it reads as in UTF-8, ``surrogateescape`` kept: the value itself, or its
-    JSON-escaped or Latin-1 form, each under the whole-token rule of :func:`validate_run_record`.
-    With ``protected`` None, or no store read, the subject part is vacuous.
+    JSON-escaped or Latin-1 form, each wherever it stands in a string, as
+    :func:`validate_run_record` seeks a subject value. With ``protected`` None, or with neither a
+    Python outcome nor a store read, the subject part is vacuous.
     """
     subjects = (
         ()
@@ -14439,6 +16482,23 @@ def _run_record_problem(run_record: RunRecord, protected: ProtectedValues | None
     except ValueError as exc:
         return str(exc)
     return None
+
+
+def _redacted_record(run_record: RunRecord) -> RunRecord:
+    """``run_record`` as :func:`validate_run_record` returns it, with the secret values the
+    environment holds: every string redacted for the outputs (:func:`_environment_redact`), so a
+    record built as ``RunRecord(data)`` shows a path of the checkout relative to it and the
+    password, the ``SODA_USER`` value, a SAS OnDemand home, the work root and the local home by
+    their tokens, as one from :func:`read_run_record` does. Redaction leaves a redacted record as
+    it is, so a record :func:`read_run_record` returned comes back with equal data.
+
+    Raises:
+        ValueError: The record is invalid (:func:`validate_run_record`).
+    """
+    data = run_record.data
+    return validate_run_record(
+        dict(data) if isinstance(data, Mapping) else data, secrets=_secret_values()
+    )
 
 
 def _revision_refusal(run_record: RunRecord, paths: RepoPaths) -> str | None:
@@ -14462,12 +16522,35 @@ def _revision_refusal(run_record: RunRecord, paths: RepoPaths) -> str | None:
     return None
 
 
-def _json_refusal(target: str, args: argparse.Namespace, paths: RepoPaths) -> str | None:
+def _json_protected(args: argparse.Namespace, paths: RepoPaths) -> tuple[_Protected, ...]:
+    """The directories a ``--json`` destination may not lie in, as they are now (AAP 0.4.3): both
+    reference stores, and the checkout everywhere but below ``python/wpct/outputs/``. The report
+    file and the run record are existing files the exclusive create never replaces."""
+    stores = "the --json destination lies inside --references or --external-evidence"
+    return (
+        *_protected_directory(args.references, stores),
+        *_protected_directory(args.external_evidence, stores),
+        *_protected_directory(
+            paths.repo_root,
+            "the --json destination lies inside the checkout outside python/wpct/outputs/",
+            paths.outputs_dir,
+        ),
+    )
+
+
+def _json_refusal(
+    target: str,
+    args: argparse.Namespace,
+    paths: RepoPaths,
+    protected: Sequence[_Protected] = (),
+) -> str | None:
     """Why the ``--json`` destination is refused, or None (AAP 0.4.3).
 
     Every refusal detectable before the run is made here, so none follows a printed verdict: the
-    placement rules, then the descriptor walk to the parent and the absence of the name
-    (:func:`_vet_exclusive`). The exclusive create still decides at write time.
+    placement rules on the resolved path, then the descriptor walk to the parent under the
+    ``protected`` directories (:func:`_json_protected`) and the absence of the name
+    (:func:`_vet_exclusive`). The exclusive create still decides at write time, under these
+    directories and those the stores and the checkout name then (:func:`_create_placed`).
     """
     absolute = Path(os.path.abspath(target))
     try:
@@ -14486,7 +16569,7 @@ def _json_refusal(target: str, args: argparse.Namespace, paths: RepoPaths) -> st
         except OutputPathError:
             return "the --json destination lies inside the checkout outside python/wpct/outputs/"
     try:
-        _vet_exclusive(target)
+        _vet_exclusive(target, protected)
     except (OutputPathError, OSError) as exc:
         return f"cannot write --json: {exc}"
     return None
@@ -14567,25 +16650,34 @@ def _print_result(result: QualificationResult) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run ``python -m wpct qualify`` on ``argv`` (``sys.argv[1:]`` when None), without the word
-    ``qualify``; return 0 (a PASS), 1 (a FAIL) or 2 (BLOCKED, a usage error or an I/O error).
+    ``qualify``, and return its exit code.
 
-    The order is fixed: parse; in report mode refuse a report destination inside either reference
-    store, then read and validate the run record and refuse it when it names no tested revision,
-    git cannot give ``HEAD`` or ``HEAD`` differs; refuse a ``--json`` destination; run the
-    production driver; admit and compare; refuse a run record holding a subject value of the
-    admitted store; print the result; write ``--json``; write the report.
+    ``--help`` prints the usage and returns 0 before any run, so 0 alone is no PASS. After a run,
+    0 is EXACT PASS or RESIDUE PASS, 1 is FAIL (logic) or FAIL (numeric) and 2 is BLOCKED; a
+    usage error, a refused check and an I/O error also return 2.
 
-    Evidence faults are reasons of the failure table. An I/O, path or parser error that no step
-    turns into a reason or its own message, such as qualify's private copies that cannot be
-    placed, made or removed, ends the run with one redacted stderr line and exit 2, never a
-    traceback (AAP 0.6.4).
+    Callers may rely on this order:
+
+    - No result line reaches stdout, and neither ``--json`` nor the report is written, until the
+      arguments, the report destination, the run record (its schema, its tested revision against
+      ``HEAD`` and its subject values) and the ``--json`` destination have passed their checks.
+    - The result lines are printed before ``--json`` is created, and ``--json`` before the report
+      is written; a destination that cannot then be written leaves the printed lines standing.
+    - Evidence faults are reasons of the failure table, never errors. A refusal, and an I/O, path,
+      parser or memory error that no step turns into a reason, ends the run with one redacted
+      stderr line and exit 2, never a traceback (AAP 0.6.4).
     """
     try:
         return _main(argv)
+    except MemoryError as exc:
+        # Only the message is kept: the traceback holds the frames, and so the buffers, that
+        # exhausted memory, and they are released before the line is written.
+        exhausted = str(exc) or "out of memory"
     except (
         OSError, ValueError, OverflowError, RuntimeError, InputDataError, OutputPathError
     ) as exc:
         return _fail(f"qualification stopped: {type(exc).__name__}: {exc}")
+    return _fail(f"qualification stopped: MemoryError: {exhausted}")
 
 
 def _main(argv: Sequence[str] | None) -> int:
@@ -14628,8 +16720,10 @@ def _main(argv: Sequence[str] | None) -> int:
         refusal = _revision_refusal(run_record, paths)
         if refusal is not None:
             return _fail(refusal)
+    json_protected: tuple[_Protected, ...] = ()
     if args.json_path is not None:
-        refusal = _json_refusal(args.json_path, args, paths)
+        json_protected = _json_protected(args, paths)
+        refusal = _json_refusal(args.json_path, args, paths, json_protected)
         if refusal is not None:
             return _fail(refusal)
     outcome = run_python(paths)
@@ -14642,18 +16736,30 @@ def _main(argv: Sequence[str] | None) -> int:
         paths=paths,
     )
     if result.run_record_problem is not None:
-        # The run record holds a subject value of the admitted store, so it is invalid: neither the
-        # stdout lines, nor --json with its recorded criteria, nor the report is written (AAP 0.8.3).
+        # The run record holds a subject value of the Python outcome or of a store that was read,
+        # on any path row 0 included, so it is invalid: neither the stdout lines, nor --json with
+        # its recorded criteria, nor the report is written (AAP 0.8.3).
         return _fail(result.run_record_problem)
     if args.json_path is not None:
         stores = (args.references, args.external_evidence)
         result = _with_tolerance(
-            result, tolerance_result(outcome[1], result.loader_csvs, paths, stores), run_record
+            result,
+            tolerance_result(
+                outcome[1],
+                result.loader_csvs,
+                paths,
+                stores,
+                protected=result.protected or ProtectedValues.of(_secret_values()),
+            ),
+            run_record,
         )
     _print_result(result)
     if args.json_path is not None:
+        # The stores and the checkout as they were before the run and as they are now: a directory
+        # moved into the destination's place meanwhile is still known by what it is.
+        placement = (*json_protected, *_json_protected(args, paths))
         try:
-            create_exclusive(args.json_path, _json_payload(result))
+            _create_placed(args.json_path, _json_payload(result), placement)
         except (OutputPathError, OSError) as exc:
             return _fail(f"cannot write --json: {exc}")
     if args.report:

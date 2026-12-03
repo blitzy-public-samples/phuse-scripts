@@ -84,14 +84,19 @@ import statsmodels.api as sm
 from scipy import stats as distributions
 
 import wpct.__main__ as cli
-from wpct import compare, provenance, qualify, sas_reference, schemas
+from wpct import compare, provenance, qualify, sas_reference, schemas, xpt_reader
 from wpct.errors import AnalysisHalted
 from wpct.paths import REPORT_RELATIVE, RepoPaths
 from wpct.programs import ProgramResult, wpct_f_07_02
 from wpct.schemas import PROGRAM_07_02
 
-#: Variables the tests never read: the SAS OnDemand login and host, and the evidence locations
-#: whose values would otherwise become ``--external-evidence`` and run-record defaults.
+#: The variable through which the user delivers the SHA-256 of a supplied folder's
+#: ``manifest.json`` (AAP 0.5.1), written as a literal so the tests hold qualify to its name.
+_TRUSTED_MANIFEST_ENV = "WPCT_TRUSTED_MANIFEST_SHA256"
+#: Variables the tests never read: the SAS OnDemand login and host, the evidence locations whose
+#: values would otherwise become ``--external-evidence`` and run-record defaults, and the
+#: user-delivered manifest digest, which a run of a synthetic folder sets for itself
+#: (:func:`_authorized`).
 _HERMETIC_ENV = (
     "SODA_USER",
     "SODA_PASSWORD",
@@ -100,6 +105,7 @@ _HERMETIC_ENV = (
     "WPCT_RUN_RECORD",
     "WPCT_ODA_WORK",
     "WPCT_EMPTY_REFERENCES",
+    _TRUSTED_MANIFEST_ENV,
 )
 _SUBPROCESS_TIMEOUT = 900
 
@@ -852,9 +858,16 @@ class FixtureRepository:
     baseline: str | None
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Make every git started until ``monkeypatch`` is undone run in this repository."""
-        monkeypatch.setenv("GIT_DIR", str(self.git_dir))
-        monkeypatch.setenv("GIT_WORK_TREE", str(self.work_tree))
+        """Make every git started until ``monkeypatch`` is undone run in this repository: the
+        test's own through the repository variables it inherits, and qualify's, which drops every
+        inherited git variable, through the git environment qualify builds for it."""
+        location = {"GIT_DIR": str(self.git_dir), "GIT_WORK_TREE": str(self.work_tree)}
+        for name, value in location.items():
+            monkeypatch.setenv(name, value)
+        pinned = qualify._git_environment
+        monkeypatch.setattr(
+            qualify, "_git_environment", lambda *environ: {**pinned(*environ), **location}
+        )
 
     def launcher_diff(self, old: str, new: str) -> bytes:
         """The launcher diff from ``old`` to ``new`` as git writes it in this repository."""
@@ -1486,7 +1499,11 @@ class ReferenceFixture:
         records: Sequence[Mapping[str, Any]] | None = None,
         findings: Sequence[Mapping[str, str]] | None = None,
     ) -> None:
-        """The two triage outputs are bound together; the one not given is written empty."""
+        """Commit the two triage outputs together, each with its index row, and reseal.
+
+        Each output given is written. One not given is written empty only when it does not exist
+        yet; an existing one, such as an earlier call wrote, is kept as it is.
+        """
         evidence = self.references / _EVIDENCE_NAME
         if records is not None or not evidence.exists():
             text = json.dumps([dict(record) for record in records or ()], indent=2, sort_keys=True)
@@ -1584,9 +1601,10 @@ class ReferenceFixture:
         return path
 
     def install_seam(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Replace ``qualify._read_native``, the only seam tests replace, by a lookup of the file's
-        bytes in ``native_registry``; bytes it does not hold raise ``InputDataError``, the real
-        reader's failure for bytes that do not parse, so no native read goes unnoticed."""
+        """Replace ``qualify._read_native``, the native seam through which the fixture supplies
+        frames, markers and column metadata, by a lookup of the file's bytes in
+        ``native_registry``; bytes it does not hold raise ``InputDataError``, the real reader's
+        failure for bytes that do not parse, so no native read goes unnoticed."""
         registry = self.native_registry
 
         def read_native(path: str | os.PathLike[str]) -> qualify.NativeTable:
@@ -1988,6 +2006,47 @@ def reference(
 
 # --- Running the checker -------------------------------------------------------------------------
 
+#: ``os.open`` as bound when this module is imported. :func:`_manifest_digest` reads through it, so
+#: a test that replaces ``os.open`` to prove a store is never opened sees qualify's opens only: the
+#: digest stands for one the user computed before the run (AAP 0.5.1).
+_OPEN_BEFORE_THE_RUN = os.open
+
+
+def _manifest_digest(references: str | os.PathLike[str]) -> str | None:
+    """The SHA-256 of ``references/manifest.json`` as it is now; None when it is not a file that
+    reads without following a link, which qualify refuses before any digest is compared."""
+    try:
+        descriptor = _OPEN_BEFORE_THE_RUN(
+            os.path.join(references, "manifest.json"),
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+        )
+    except OSError:
+        return None
+    chunks = []
+    try:
+        while chunk := os.read(descriptor, 1 << 20):
+            chunks.append(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+    return _sha256(b"".join(chunks))
+
+
+@contextlib.contextmanager
+def _authorized(references: str | os.PathLike[str] | None) -> Iterator[None]:
+    """Authorize the synthetic folder ``references`` for one run, as the user authorizes a
+    supplied folder (AAP 0.5.1): ``WPCT_TRUSTED_MANIFEST_SHA256`` holds the digest of its
+    ``manifest.json`` as it stands when the run starts, so each case still reaches the row it
+    tests. The authorization is fixture-local and undone when the run returns. A test that sets
+    the variable itself keeps its value, and a folder with no readable manifest stays unauthorized.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        digest = None if references is None else _manifest_digest(references)
+        if digest is not None and _TRUSTED_MANIFEST_ENV not in os.environ:
+            patch.setenv(_TRUSTED_MANIFEST_ENV, digest)
+        yield
+
 
 def _run(
     fixture: ReferenceFixture,
@@ -1998,22 +2057,45 @@ def _run(
     run_record: Path | None = None,
     references: Path | None = None,
 ) -> qualify.QualificationResult:
-    """``qualify.run_qualification`` of the fixture, its Python outcome unless one is given."""
+    """``qualify.run_qualification`` of the fixture, its Python outcome unless one is given, with
+    the folder it is given authorized (:func:`_authorized`)."""
     record = None if run_record is None else qualify.read_run_record(run_record)
-    return qualify.run_qualification(
-        fixture.references if references is None else references,
-        fixture.python_tables if python_tables is None else python_tables,
-        evidence,
-        external_evidence=fixture.external if external else None,
-        run_record=record,
-    )
+    folder = fixture.references if references is None else references
+    with _authorized(folder):
+        return qualify.run_qualification(
+            folder,
+            fixture.python_tables if python_tables is None else python_tables,
+            evidence,
+            external_evidence=fixture.external if external else None,
+            run_record=record,
+        )
+
+
+def _admit(fixture: ReferenceFixture) -> qualify.Admission:
+    """``qualify.admit_references`` of the fixture's folder and store in full scope, with the
+    folder authorized (:func:`_authorized`)."""
+    with _authorized(fixture.references):
+        return qualify.admit_references(fixture.references, external_evidence=fixture.external)
+
+
+def _references_of(argv: Sequence[str]) -> str | None:
+    """The ``--references`` value ``argv`` gives, the last one as argparse takes it; else None."""
+    given = None
+    for position, argument in enumerate(argv):
+        if argument == "--references" and position + 1 < len(argv):
+            given = argv[position + 1]
+        elif argument.startswith("--references="):
+            given = argument.removeprefix("--references=")
+    return given
 
 
 def _cli(
     argv: Sequence[str], capsys: pytest.CaptureFixture[str]
 ) -> tuple[int, list[str], list[str]]:
-    """``python -m wpct qualify <argv>`` in process: the exit code, stdout and stderr lines."""
-    code = cli.main(["qualify", *argv])
+    """``python -m wpct qualify <argv>`` in process: the exit code, stdout and stderr lines. The
+    ``--references`` folder is authorized for the run (:func:`_authorized`)."""
+    with _authorized(_references_of(argv)):
+        code = cli.main(["qualify", *argv])
     captured = capsys.readouterr()
     return code, captured.out.splitlines(), captured.err.splitlines()
 
@@ -2077,9 +2159,10 @@ def test_nominal_folder_is_exact_pass(
 ) -> None:
     """The nominal fixture is admitted and bit-identical on every cell: EXACT PASS, exit 0.
 
-    Every later case mutates a copy of this fixture, so each starts from a passing inventory. The
-    per-quantity rows are the 14 coverage-map entries in report order, whose texts are the
-    WPCT-F.07.02 NOT COMPARED quantities of a comparison without SAS exports.
+    Every case that mutates the fixture changes a private copy of it, or of its manifest, so each
+    starts from this passing inventory; the public-API, ULP and import-boundary tests do not use
+    the fixture. The per-quantity rows are the 14 coverage-map entries in report order, whose texts
+    are the WPCT-F.07.02 NOT COMPARED quantities of a comparison without SAS exports.
     """
     reference.install_seam(monkeypatch)
     result = _run(reference)
@@ -2411,6 +2494,33 @@ def _no_manifest(fixture: ReferenceFixture, _context: _Context) -> None:
 
 def _invalid_json(fixture: ReferenceFixture, _context: _Context) -> None:
     (fixture.references / "manifest.json").write_bytes(b"{ this is not JSON\n")
+
+
+#: A JSON string that holds the place of a number ``json.dumps`` cannot spell, such as ``1e999``.
+_NUMBER_SLOT = "<number>"
+
+#: A JSON integer of more digits than ``int()`` converts under the interpreter's default limit of
+#: 4,300 digits.
+_OVERLONG_INTEGER = "9" * 5000
+
+
+def _spell_number(data: bytes, literal: str) -> bytes:
+    """``data`` with its one JSON string :data:`_NUMBER_SLOT` spelled as the number ``literal``."""
+    slot = json.dumps(_NUMBER_SLOT).encode("ascii")
+    assert data.count(slot) == 1, data.count(slot)
+    return data.replace(slot, literal.encode("ascii"))
+
+
+def _manifest_number(literal: str) -> Callable[..., None]:
+    """Write the manifest with its ``log.syscc`` spelled as the JSON number ``literal``."""
+
+    def mutate(fixture: ReferenceFixture, _context: _Context) -> None:
+        fixture.manifest["log"]["syscc"] = _NUMBER_SLOT
+        fixture.write_manifest()
+        path = fixture.references / "manifest.json"
+        path.write_bytes(_spell_number(path.read_bytes(), literal))
+
+    return mutate
 
 
 def _manifest_edit(edit: Callable[[dict[str, Any]], None]) -> Callable[..., None]:
@@ -3505,6 +3615,46 @@ _CASES = [
     pytest.param(
         _Case(_invalid_json, _BLOCKED, _STOP, "2", "not valid JSON"),
         id="malformed_manifest_json",
+    ),
+    # A number that overflows a float is non-finite, as NaN is, so the manifest is not valid JSON
+    # and its digits are not repeated; the largest finite exponent parses, and the schema judges it.
+    *(
+        pytest.param(
+            _Case(
+                _manifest_number(literal),
+                _BLOCKED,
+                _STOP,
+                "2",
+                "manifest.json is not valid JSON",
+                _check_no_reason_holds("1e999"),
+            ),
+            id=f"malformed_manifest_{name}",
+        )
+        for name, literal in (("overflowing_number", "1e999"), ("negative_overflow", "-1e999"))
+    ),
+    # An integer too long for int() is refused as an overflowing number is, repeating neither its
+    # digits nor the interpreter's message.
+    pytest.param(
+        _Case(
+            _manifest_number(_OVERLONG_INTEGER),
+            _BLOCKED,
+            _STOP,
+            "2",
+            "manifest.json is not valid JSON",
+            _checks(_check_no_reason_holds("9" * 20), _check_no_reason_holds("limit")),
+        ),
+        id="malformed_manifest_overlong_integer",
+    ),
+    pytest.param(
+        _Case(
+            _manifest_number("1e308"),
+            _BLOCKED,
+            _STOP,
+            "2",
+            "manifest.json: log.syscc is not an integer",
+            _check_no_reason_holds("not valid JSON"),
+        ),
+        id="malformed_manifest_large_finite_number",
     ),
     pytest.param(
         _Case(
@@ -4982,7 +5132,7 @@ _PYTHON_ERROR = qualify.PythonRunFailure("error", "RuntimeError: synthetic failu
 _ROW_6_ERROR = "the Python run raised an error: RuntimeError: synthetic failure"
 _ROW_6_HALTED = "the Python run halted: "
 _NOT_ADMITTED = "the references were not admitted"
-_NOTHING_OPENED = "the run record decided BLOCKED; no reference was opened"
+_NOTHING_OPENED = "the run record decided BLOCKED; no capture evidence was opened"
 _GATE_BLOCKED = (
     "the run record's gate decided blocked: synthetic run record: the gate decided blocked"
 )
@@ -5620,9 +5770,10 @@ def test_admission_parses_only_the_given_shipped_bytes(
     reference.install_seam(monkeypatch)
 
     def admitted(history: qualify.HistoricalReferences | None) -> qualify.Admission:
-        return qualify.admit_references(
-            reference.references, external_evidence=reference.external, history=history
-        )
+        with _authorized(reference.references):
+            return qualify.admit_references(
+                reference.references, external_evidence=reference.external, history=history
+            )
 
     nominal = admitted(None)
     assert nominal.admitted, nominal.reasons
@@ -6409,7 +6560,7 @@ def test_key_coverage_differences_are_walked(
     the stratum, the first stage whose inputs differ and the cell count, and never a key."""
     reference.install_seam(monkeypatch)
     mutate(reference, _Context(tolerances, listing_tables))
-    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    admission = _admit(reference)
     assert admission.admitted and admission.evidence is not None, admission.reasons
 
     findings = qualify.walk_6b(admission.evidence, reference.python_tables)
@@ -6473,7 +6624,7 @@ def test_python_tables_without_rows_are_walked(
     raises."""
     reference.install_seam(monkeypatch)
     emptied(table)(reference, _Context(tolerances, listing_tables))
-    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    admission = _admit(reference)
     assert admission.admitted and admission.evidence is not None, admission.reasons
 
     findings = qualify.walk_6b(admission.evidence, reference.python_tables)
@@ -6516,7 +6667,7 @@ def test_triage_holds_merged_pvalues_to_both_relations(
     carries from PROBT, with both relations holding, is placed at stage 6 and not in the merge."""
     reference.install_seam(monkeypatch)
     mutate(reference, _Context(tolerances, listing_tables))
-    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    admission = _admit(reference)
     assert admission.admitted and admission.evidence is not None, admission.reasons
 
     records, located = qualify.recompute_6a(admission.evidence, reference.python_tables)
@@ -6614,7 +6765,7 @@ def test_triage_findings_are_admitted_and_written_under_one_schema(
     target = tmp_path / "triage"
     target.mkdir()
 
-    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    admission = _admit(reference)
     assert admission.evidence is not None, admission.reasons
     triage = [
         (reason.row, reason.text)
@@ -7453,7 +7604,7 @@ def test_triage_names_the_stage_a_seeded_difference_reaches(
     """
     reference.install_seam(monkeypatch)
     mutate(reference, _Context(tolerances, listing_tables))
-    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    admission = _admit(reference)
     assert admission.admitted and admission.evidence is not None, admission.reasons
 
     records, located = qualify.recompute_6a(admission.evidence, reference.python_tables)
@@ -7501,7 +7652,7 @@ def test_walk_6b_selects_a_differing_cell_at_its_own_key(
     shared = next(value for value in medians[movable] if (medians[movable] == value).sum() > 1)
     for position in np.flatnonzero(movable & (medians == shared))[:2]:
         stats.loc[position, "median"] = _moved(float(shared), 1)
-    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    admission = _admit(reference)
     assert admission.admitted and admission.evidence is not None, admission.reasons
     cells = [
         cell
@@ -7562,7 +7713,7 @@ def test_generated_residue_record_is_the_one_qualify_accepts(
     0.6.5)."""
     reference.install_seam(monkeypatch)
     mutate(reference, _Context(tolerances, listing_tables))
-    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    admission = _admit(reference)
     assert admission.admitted and admission.evidence is not None, admission.reasons
 
     records, _located = qualify.recompute_6a(admission.evidence, reference.python_tables)
@@ -7591,7 +7742,7 @@ def test_a_glm_residue_record_needs_the_sas_error_ss_reproduced(
     reference.install_seam(monkeypatch)
     context = _Context(tolerances, listing_tables)
     _all_of(_python_least_squares_ss, _ESTIMATE_TWO_ULPS)(reference, context)
-    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    admission = _admit(reference)
     assert admission.admitted and admission.evidence is not None, admission.reasons
     records, _located = qualify.recompute_6a(admission.evidence, reference.python_tables)
     assert [(record["field"], record["method"]) for record in records] == [
@@ -7632,7 +7783,7 @@ def test_triage_takes_a_negative_sas_css_without_raising(
     assert css > 0
     _set_sas_values(reference, "summary_sums", {(sums_row, "css"): -css})
     stats.loc[position, "std"] = _moved(float(stats["std"].iat[position]), 3)
-    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    admission = _admit(reference)
     assert admission.admitted and admission.evidence is not None, admission.reasons
 
     records, located = qualify.recompute_6a(admission.evidence, reference.python_tables)
@@ -7686,7 +7837,7 @@ def test_a_walk_6b_record_needs_a_sas_css_in_its_domain(
     position = _first_stats_row(reference, "std")
     key = {name: stats[name].iat[position] for name in ("PARAMCD", "ATPTN", "AVISITN", "TRTPN")}
     stats.loc[position, "std"] = _moved(float(stats["std"].iat[position]), 3)
-    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    admission = _admit(reference)
     assert admission.admitted and admission.evidence is not None, admission.reasons
     records, _located = qualify.recompute_6a(admission.evidence, reference.python_tables)
     walked = qualify.walk_6b(admission.evidence, reference.python_tables)
@@ -7704,7 +7855,7 @@ def test_a_walk_6b_record_needs_a_sas_css_in_its_domain(
     _set_sas_values(
         reference, "summary_sums", {(sums_row, "css"): -before if css == "negative" else css}
     )
-    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    admission = _admit(reference)
     assert admission.admitted and admission.evidence is not None, admission.reasons
     again, _located = qualify.recompute_6a(admission.evidence, reference.python_tables)
     walked = qualify.walk_6b(admission.evidence, reference.python_tables)
@@ -7903,7 +8054,7 @@ def test_generated_triage_is_written_restaged_and_readmitted(
     reference.install_seam(monkeypatch)
     checkout_report = file_state(repo_paths.report_file)
     mutate(reference, _Context(tolerances, listing_tables))
-    admission = qualify.admit_references(reference.references, external_evidence=reference.external)
+    admission = _admit(reference)
     assert admission.evidence is not None, admission.reasons
     stores = _store_bytes(reference.references, reference.external)
 
@@ -8006,6 +8157,67 @@ def test_triage_outputs_are_never_written_inside_the_checkout(
 
     assert refused.value.resolved == inside / "triage"
     assert not inside.exists()
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        pytest.param("real/../dd", id="dot_dot"),
+        pytest.param("y/linkx/../zz", id="dot_dot_after_a_link"),
+    ],
+)
+def test_triage_outputs_refuse_a_dot_dot_component(spelling: str, tmp_path: Path) -> None:
+    """``write_triage_outputs`` walks its directory as given (AAP 0.4.3): a ``..`` component is
+    refused, also after a link, where the kernel resolves ``y/linkx/..`` to the link target's
+    parent and a lexical normalisation would give ``y``, so neither the directory the path spells
+    nor the one the kernel reaches receives a file."""
+    for directory in ("real", "dd", "x/other/real", "x/other/zz", "y/zz"):
+        (tmp_path / directory).mkdir(parents=True)
+    (tmp_path / "y" / "linkx").symlink_to(tmp_path / "x/other/real", target_is_directory=True)
+    before = _entries(tmp_path)
+    refusal = f"the path steps through '..'; {_PAIR_TEXT}, and none was written"
+
+    with pytest.raises(qualify.OutputPathError, match=f"{re.escape(refusal)}$"):
+        qualify.write_triage_outputs(f"{tmp_path}/{spelling}", [], [])
+
+    assert _entries(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    "sharing",
+    [
+        pytest.param(0o775, id="group_writable"),
+        pytest.param(0o757, id="other_writable"),
+        pytest.param(0o1777, id="sticky_and_world_writable"),
+        pytest.param(None, id="owned_by_another_user"),
+    ],
+)
+def test_triage_outputs_are_written_only_into_a_private_directory(
+    sharing: int | None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The triage pair is rolled back by name, and a check of a name and its removal are two
+    operations, so the pair is created only in a directory no other user can change (CWE-367):
+    one another user owns, or that its group or anyone may write to, sticky or not, is refused on
+    the descriptor walked, before either output is created. The same directory made private to
+    this user is written."""
+    target = tmp_path / "attempt" / "triage"
+    target.mkdir(parents=True)
+    refusal = f"{qualify._NOT_PRIVATE}; {_PAIR_TEXT}, and none was written"
+
+    with monkeypatch.context() as patch:
+        if sharing is None:
+            other = os.geteuid() + 1
+            patch.setattr(qualify.os, "geteuid", lambda: other)
+        else:
+            target.chmod(sharing)
+        with pytest.raises(qualify.OutputPathError, match=f"{re.escape(refusal)}$"):
+            qualify.write_triage_outputs(target, [], [])
+    assert _entries(target) == []
+
+    target.chmod(0o700)
+    written = qualify.write_triage_outputs(target, [], [])
+    assert written == (target / _EVIDENCE_NAME, target / _FINDINGS_NAME)
+    assert _entries(target) == sorted((_EVIDENCE_NAME, _FINDINGS_NAME))
 
 
 def _program_step(observations: int = 3, *notes: str) -> tuple[str, ...]:
@@ -10130,6 +10342,21 @@ def test_gate_blocked_report_never_opens_a_present_folder(
     _assert_outcome(result, _BLOCKED, _STOP, row="0", phrase=phrase)
 
 
+#: A subject-level and an aggregate default SAS export of WPCT-F.07.02, and synthetic values for
+#: them that no pinned input holds.
+_SUBJECT_EXPORT = f"{PROGRAM_07_02}_css_anadata.csv"
+_AGGREGATE_EXPORT = f"{PROGRAM_07_02}_css_stats.csv"
+_SYNTHETIC_STUDY, _SYNTHETIC_SUBJECT = "SYNTHETIC-STUDY-D", "SYNTHETIC-SUBJECT-D-0001"
+_SYNTHETIC_PARAMCD = "SYNTHPRM"
+
+
+def _export_csv(name: str, values: Mapping[str, str]) -> bytes:
+    """A one-record SAS export ``name`` with every column of its spec: ``values``, else empty."""
+    columns = schemas.sas_export_spec(name).columns
+    record = [values.get(column, "") for column in columns]
+    return f"{','.join(columns)}\n{','.join(record)}\n".encode("ascii")
+
+
 @pytest.mark.parametrize("option", ["--references", "--external-evidence"])
 @pytest.mark.parametrize("placement", ["is_exports", "holds_exports"])
 def test_gate_blocked_fallback_never_reads_default_exports_inside_a_store(
@@ -10155,8 +10382,9 @@ def test_gate_blocked_fallback_never_reads_default_exports_inside_a_store(
     holder = tmp_path / "store"
     exports = holder / "sas_exports"
     exports.mkdir(parents=True)
-    # Read, this headerless export raises InputDataError, which no fresh result survives.
-    (exports / schemas.SAS_EXPORT_FILES[0]).write_bytes(b"")
+    # Read, this headerless aggregate export, which qualify would load, raises InputDataError,
+    # which no fresh result survives.
+    (exports / _AGGREGATE_EXPORT).write_bytes(b"")
     monkeypatch.setattr(RepoPaths, "sas_exports_dir", property(lambda _paths: exports))
     argv = _reference_argv(reference)
     argv[argv.index(option) + 1] = str(exports if placement == "is_exports" else holder)
@@ -10218,6 +10446,261 @@ def test_gate_blocked_fallback_never_reads_default_exports_inside_a_store(
     assert not any(line.startswith("The sections above are carried") for line in lines)
     tolerance = next(line for line in lines if line.startswith("- Tolerance result ("))
     assert "unavailable" not in tolerance, tolerance
+    assert file_state(repo_paths.report_file) == checkout_report
+
+
+def test_default_exports_load_aggregates_and_never_a_subject_level_export(
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    write_paths: RepoPaths,
+    repo_paths: RepoPaths,
+    result_07_02: ProgramResult,
+    file_state: Callable[[str | Path], Any],
+) -> None:
+    """With no reference admitted (row 0), the existing sections load the default export
+    directory, a stand-in under ``tmp_path``: an aggregate export there is still loaded and
+    compared, while a subject-level one, whose record mismatches every Python record, is never
+    opened. Its sections say it was not supplied, so the report holds no record key of either
+    side's ``css_anadata``: neither the synthetic subject nor any Python ``USUBJID`` (AAP 0.4.5,
+    0.6.4)."""
+    reference.install_seam(monkeypatch)
+    checkout_report = file_state(repo_paths.report_file)
+    exports = tmp_path / "sas_exports"
+    exports.mkdir()
+    subject = {"STUDYID": _SYNTHETIC_STUDY, "USUBJID": _SYNTHETIC_SUBJECT, "PARAMCD": "SYSBP"}
+    (exports / _SUBJECT_EXPORT).write_bytes(
+        _export_csv(_SUBJECT_EXPORT, {**subject, "ATPTN": "816", "AVISITN": "2", "CHG": "1"})
+    )
+    stratum = {"PARAMCD": _SYNTHETIC_PARAMCD, "ATPTN": "1", "AVISITN": "1", "TRTPN": "1"}
+    (exports / _AGGREGATE_EXPORT).write_bytes(_export_csv(_AGGREGATE_EXPORT, {**stratum, "n": "1"}))
+    monkeypatch.setattr(RepoPaths, "sas_exports_dir", property(lambda _paths: exports))
+    subject_export = os.path.realpath(exports / _SUBJECT_EXPORT)
+    opened: list[str] = []
+    real_open, real_builtin_open, real_path_open = os.open, builtins.open, Path.open
+
+    def note(path: str | None) -> None:
+        if path == subject_export:
+            opened.append(path)
+
+    def spy_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        note(_opened_path(path, dir_fd))
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    def spy_builtin_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        note(_opened_path(file))
+        return real_builtin_open(file, *args, **kwargs)
+
+    def spy_path_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+        note(_opened_path(path))
+        return real_path_open(path, *args, **kwargs)
+
+    path = reference.run_record("blocked")
+    result = _run(reference, run_record=path)
+    _assert_outcome(result, _BLOCKED, _STOP, row="0")
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "open", spy_open)
+        patched.setattr(builtins, "open", spy_builtin_open)
+        patched.setattr(io, "open", spy_builtin_open)
+        patched.setattr(Path, "open", spy_path_open)
+        qualify.write_qualification_report(
+            result,
+            qualify.read_run_record(path),
+            (reference.python_tables, result_07_02),
+            paths=write_paths,
+            references=str(reference.references),
+        )
+
+    assert opened == []
+    # Counted, never shown: a failure must not print the report a subject value may have reached.
+    text = write_paths.report_file.read_text(encoding="utf-8")
+    existing = text.split(f"\n{_QUALIFICATION_TITLE}\n", 1)[0]
+    absent = f"no full-precision SAS export {_SUBJECT_EXPORT} supplied"
+    found = {phrase: existing.count(phrase) for phrase in (absent, _SYNTHETIC_PARAMCD)}
+    assert all(found.values()), found
+    hits = {value: text.count(value) for value in (_SYNTHETIC_STUDY, _SYNTHETIC_SUBJECT)}
+    assert hits == dict.fromkeys(hits, 0), hits
+    subjects = set(result_07_02.datasets["css_anadata"]["USUBJID"])
+    leaked = sum(value in text for value in subjects)
+    assert subjects and leaked == 0, f"{leaked} Python USUBJID values reach the report"
+    lines = _section(write_paths.report_file).splitlines()
+    assert not any(line.startswith("The sections above are carried") for line in lines)
+    assert file_state(repo_paths.report_file) == checkout_report
+
+
+@pytest.mark.parametrize(
+    ("kind", "column"),
+    [
+        pytest.param("python_subject", "AVISIT", id="subject_avisit"),
+        pytest.param("python_subject", "trtp_short", id="subject_trtp_short"),
+        pytest.param("python_subject", "PARAMCD", id="subject_key"),
+        pytest.param("secret", "AVISIT", id="secret_avisit"),
+        pytest.param("secret", "trtp_short", id="secret_trtp_short"),
+        pytest.param("quoted_secret", "trtp_short", id="quoted_secret_trtp_short"),
+        pytest.param("synthetic", "AVISIT", id="synthetic_avisit_is_loaded"),
+    ],
+)
+def test_a_default_export_holding_a_protected_value_carries_the_sections(
+    kind: str,
+    column: str,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    write_paths: RepoPaths,
+    repo_paths: RepoPaths,
+    file_state: Callable[[str | Path], Any],
+) -> None:
+    """With no reference admitted (row 0), a stand-in default ``css_stats`` export, written in
+    Latin-1 as the loader reads it, whose record matches a Python statistics row by key and whose
+    ``AVISIT``, ``trtp_short`` or ``PARAMCD`` cell holds a protected value is unusable: a Python
+    subject value, or a synthetic non-ASCII ``SODA_USER`` value, standing in the file's bytes or,
+    its quote doubled by the CSV, only in the cell the loader decodes. The report carries the
+    existing sections, its tolerance line and the ``--json`` tolerance result are unavailable, the
+    reason names the export by its repository-relative name only, and no output holds the value,
+    counted and never shown. A synthetic value nothing protects is still loaded and compared (AAP
+    0.4.5, 0.5.8, 0.6.4)."""
+    reference.install_seam(monkeypatch)
+    checkout_report = file_state(repo_paths.report_file)
+    if kind == "python_subject":
+        value = min(_subject_values(reference))
+    elif kind == "synthetic":
+        value = "SYNTHETIC-VISIT-V6"
+    else:
+        value = "synthetic-login-\u00e9-v6" if kind == "secret" else 'synthetic"login-v6'
+        monkeypatch.setenv("SODA_USER", value)
+    columns = schemas.sas_export_spec(_AGGREGATE_EXPORT).columns
+    cells = {**_stats_key(reference), "n": "1", column: value}
+    buffer = io.StringIO()
+    csv.writer(buffer, lineterminator="\n").writerows(
+        (columns, [cells.get(name, "") for name in columns])
+    )
+    exports = tmp_path / "sas_exports"
+    exports.mkdir()
+    (exports / _AGGREGATE_EXPORT).write_bytes(buffer.getvalue().encode("latin-1"))
+    monkeypatch.setattr(RepoPaths, "sas_exports_dir", property(lambda _paths: exports))
+    record = reference.run_record("blocked")
+    target = tmp_path / "q.json"
+    argv = [*_reference_argv(reference), "--json", str(target)]
+
+    with monkeypatch.context() as patched:
+        patched.setattr(qualify, "RepoPaths", SimpleNamespace(checkout=lambda: write_paths))
+        code, out, err = _cli([*argv, "--report", "--run-record", str(record)], capsys)
+
+    # The value is counted, never shown: a failure message holds stderr with it masked.
+    masked = [line.replace(value, "<value>") for line in _errors(err)]
+    assert code == _STOP and masked == [], f"exit {code}; " + "\n".join(masked)
+    assert f"verdict: {_BLOCKED}" in out[1]
+    report_bytes = write_paths.report_file.read_bytes()
+    text = report_bytes.decode("utf-8")
+    payload = json.loads(target.read_text(encoding="ascii"))
+    lines = _section(write_paths.report_file).splitlines()
+    carried = any(line.startswith("The sections above are carried byte for byte") for line in lines)
+    tolerance = [line for line in lines if line.startswith("- Tolerance result (")]
+    assert file_state(repo_paths.report_file) == checkout_report
+    if kind == "synthetic":
+        existing = text.split(f"\n{_QUALIFICATION_TITLE}\n", 1)[0]
+        assert existing.count(value) > 0 and not carried
+        counts = payload["tolerance_result"]
+        assert counts is not None and counts[compare.FAIL] > 0, counts
+        assert len(tolerance) == 1 and "unavailable" not in tolerance[0], tolerance
+        return
+    forms = qualify.protected_value_forms(value)
+    outputs = {
+        "report": report_bytes,
+        "json": target.read_bytes(),
+        "stdout": "\n".join(out).encode("utf-8"),
+        "stderr": "\n".join(err).encode("utf-8"),
+    }
+    hits = {name: sum(data.count(form) for form in forms) for name, data in outputs.items()}
+    hits["report: the stand-in directory"] = text.count(str(exports))
+    assert hits == dict.fromkeys(hits, 0), hits
+    assert carried
+    reason = qualify._md(
+        f"InputDataError: python/wpct/reference/sas_exports/{_AGGREGATE_EXPORT}: holds a "
+        "protected value"
+    )
+    expected = (
+        f"- Tolerance result ({PROGRAM_07_02}, `python/wpct/tolerances.json`): unavailable: "
+        f"{reason}; it never changes the verdict"
+    )
+    assert tolerance == [expected], len(tolerance)
+    assert payload["tolerance_result"] is None
+
+
+@pytest.mark.parametrize(
+    ("entry", "problem"),
+    [
+        pytest.param("link", f"/{_AGGREGATE_EXPORT}: is a link or not a regular file", id="link"),
+        pytest.param(
+            "hard_link", f"/{_AGGREGATE_EXPORT}: is a file with 2 hard links", id="hard_link"
+        ),
+        pytest.param("fifo", f"/{_AGGREGATE_EXPORT}: is not a regular file", id="fifo"),
+        pytest.param(
+            "directory_link",
+            ": a component of the path is a link or not a directory",
+            id="directory_link",
+        ),
+    ],
+)
+def test_a_default_export_that_is_no_contained_regular_file_carries_the_sections(
+    entry: str,
+    problem: str,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    write_paths: RepoPaths,
+    repo_paths: RepoPaths,
+    result_07_02: ProgramResult,
+    file_state: Callable[[str | Path], Any],
+) -> None:
+    """A default export, of a stand-in directory under ``tmp_path``, that is a link to a valid
+    aggregate export, a hard link to one or a FIFO, or a default directory that is itself a link
+    to a directory holding one, is never followed or read: the tolerance result is unavailable and
+    the report carries the existing sections, naming the export or the directory by its fixed
+    repository-relative name only, and the linked export's content reaches no output (AAP 0.4.5,
+    0.6.4)."""
+    reference.install_seam(monkeypatch)
+    checkout_report = file_state(repo_paths.report_file)
+    stratum = {"PARAMCD": _SYNTHETIC_PARAMCD, "ATPTN": "1", "AVISITN": "1", "TRTPN": "1"}
+    valid = tmp_path / "outside" / _AGGREGATE_EXPORT
+    valid.parent.mkdir()
+    valid.write_bytes(_export_csv(_AGGREGATE_EXPORT, {**stratum, "n": "1"}))
+    exports = tmp_path / "sas_exports"
+    if entry == "directory_link":
+        exports.symlink_to(valid.parent, target_is_directory=True)
+    else:
+        exports.mkdir()
+        {
+            "link": lambda name: name.symlink_to(valid),
+            "hard_link": lambda name: os.link(valid, name),
+            "fifo": os.mkfifo,
+        }[entry](exports / _AGGREGATE_EXPORT)
+    monkeypatch.setattr(RepoPaths, "sas_exports_dir", property(lambda _paths: exports))
+    path = reference.run_record("blocked")
+    result = _run(reference, run_record=path)
+    _assert_outcome(result, _BLOCKED, _STOP, row="0")
+
+    counts = qualify.tolerance_result(result_07_02, result.loader_csvs, write_paths)
+    assert counts is None, counts
+    qualify.write_qualification_report(
+        result,
+        qualify.read_run_record(path),
+        (reference.python_tables, result_07_02),
+        paths=write_paths,
+        references=str(reference.references),
+    )
+
+    text = write_paths.report_file.read_text(encoding="utf-8")
+    hits = {value: text.count(value) for value in (_SYNTHETIC_PARAMCD, str(tmp_path))}
+    assert hits == dict.fromkeys(hits, 0), hits
+    lines = _section(write_paths.report_file).splitlines()
+    assert any(line.startswith("The sections above are carried byte for byte") for line in lines)
+    reason = qualify._md(f"InputDataError: python/wpct/reference/sas_exports{problem}")
+    assert (
+        f"- Tolerance result ({PROGRAM_07_02}, `python/wpct/tolerances.json`): unavailable: "
+        f"{reason}; it never changes the verdict"
+    ) in lines, [line for line in lines if line.startswith("- Tolerance result (")]
     assert file_state(repo_paths.report_file) == checkout_report
 
 
@@ -11049,9 +11532,7 @@ def test_failed_decoder_check_is_reported_without_a_cascade(
     reference.reseal()
 
     committed = qualify.validate_references(reference.references, scope="committed")
-    admission = qualify.admit_references(
-        reference.references, external_evidence=reference.external
-    )
+    admission = _admit(reference)
     assert admission.evidence is not None and not admission.evidence.aliasing
     result = _run(reference)
     _assert_outcome(result, "BLOCKED", 2, row="5", phrase=phrase)
@@ -11406,6 +11887,102 @@ def test_table_csv_check_is_the_one_rule_of_driver_and_checker(
     )
 
     assert found == problems
+
+
+def _beyond_printed_precision(value: float) -> str:
+    """A ``mean`` cell within the CSV digit rule that ``value`` does not round to: the 15
+    significant digits of a value one part in 10**12 away."""
+    return _number_text(value * (1 + 1e-12), None)
+
+
+#: One cell of the first record of the final ``css_stats`` loader CSV, set to text the admitted
+#: HEX16 and native table does not hold (QA's cases), and the reason that refuses it.
+_LOADER_CSV_CELL_CASES = [
+    pytest.param(None, None, None, id="nominal"),
+    *(
+        pytest.param(
+            column,
+            cell,
+            f"column {column}: 1 cell begins with a spreadsheet formula character",
+            id=name,
+        )
+        for name, column, cell in (
+            ("paramcd_key_formula", "PARAMCD", "=cmd|' /C calc'!A0"),
+            ("avisit_formula", "AVISIT", "=cmd|' /C calc'!A0"),
+            ("trtp_short_hyperlink", "trtp_short", '=HYPERLINK("http://example.invalid","x")'),
+        )
+    ),
+    pytest.param(
+        "AVISIT", "Week 3", "column AVISIT: 1 cell differs from its native text", id="avisit_text"
+    ),
+    pytest.param(
+        "mean", " -1.18", "column mean: 1 cell is not canonical numeric text", id="mean_blank_led"
+    ),
+    pytest.param(
+        "mean", "-0", "column mean: 1 cell is not canonical numeric text", id="mean_negative_zero"
+    ),
+    pytest.param(
+        "mean",
+        _beyond_printed_precision,
+        "column mean: 1 cell is not its HEX16 value at the cell's printed precision",
+        id="mean_beyond_printed_precision",
+    ),
+]
+
+
+@pytest.mark.parametrize(("column", "cell", "phrase"), _LOADER_CSV_CELL_CASES)
+def test_a_loader_csv_cell_the_admitted_table_does_not_hold_is_blocked(
+    column: str | None,
+    cell: str | Callable[[float], str] | None,
+    phrase: str | None,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Admission cross-checks each loader CSV, which feeds the tolerance result alone, with its
+    admitted HEX16 and native table row by row by key: a key or character cell must be the native
+    text without trailing blanks, and never begin with a spreadsheet formula character
+    (CWE-1236), and a numeric cell must be canonical text the HEX16 value rounds to at the
+    cell's printed precision. One such cell in a resealed folder gives BLOCKED with exit 2 under
+    row 5, through ``run_qualification`` and the CLI's ``--json`` alike, with a reason naming the
+    binding and the column and counting the cells, never showing the cell; the nominal folder
+    stays EXACT PASS with exit 0 (AAP 0.4.4, 0.6.3, 0.6.4)."""
+    reference.install_seam(monkeypatch)
+    value = None
+    if column is not None:
+        path = reference.path(reference.row("final", "css_stats", "csv"))
+        header, records = _read_csv(path)
+        position = header.index(column)
+        before = records[0][position]
+        records[0][position] = cell(float(before)) if callable(cell) else str(cell)
+        assert records[0][position] != before
+        value = records[0][position].strip()
+        _write_csv(path, header, records)
+        reference.reseal()
+    target = tmp_path / "result.json"
+
+    result = _run(reference)
+    code, out, err = _cli([*_reference_argv(reference), "--json", str(target)], capsys)
+    payload = json.loads(target.read_text(encoding="ascii"))
+
+    if phrase is None:
+        _assert_outcome(result, _EXACT, _PASS, row="13")
+        assert code == _PASS, "\n".join(out + err)
+        assert (payload["verdict"], payload["exit_code"]) == (_EXACT, _PASS)
+        assert payload["tolerance_result"][compare.FAIL] == 0
+        return
+    _assert_outcome(result, _BLOCKED, _STOP, row="5", phrase=f"final css_stats CSV: {phrase}")
+    assert code == _STOP, "\n".join(out + err)
+    assert (payload["verdict"], payload["row"], payload["exit_code"]) == (_BLOCKED, "5", _STOP)
+    assert f"reason: blocked: final css_stats CSV: {phrase}" in out, "\n".join(out)
+    shown = [
+        *(reason.text for reason in result.reasons),
+        *(reason["text"] for reason in payload["reasons"]),
+        *(line for line in out if line.startswith("reason: ")),
+        *err,
+    ]
+    assert not [text for text in shown if value in text]
 
 
 def test_table_constants_derived_from_the_schemas_keep_their_values() -> None:
@@ -11907,6 +12484,532 @@ def test_manifest_run_instants_in_order_are_valid(
     assert qualify.validate_manifest(manifest) == ()
 
 
+# --- The manifest's trust anchor (AAP 0.5.1, 0.8.1; failure-table row 3) --------------------------
+
+_UNCONFIRMED = "authorization unconfirmed: no trusted manifest digest is supplied"
+_UNTRUSTED = "manifest.json does not match the trusted manifest digest"
+
+
+def _reverse_final_stats(fixture: ReferenceFixture) -> None:
+    """Fabricate a self-consistent folder: the final ``css_stats`` HEX16 records reversed, which
+    pairing by key does not notice, and every digest of the folder resealed to match."""
+    fixture.edit_hex16(
+        "final", "css_stats", lambda _header, records: records.reverse(), baseline=False
+    )
+    fixture.reseal()
+
+
+@pytest.mark.parametrize(
+    ("delivered", "fabricate", "phrase"),
+    [
+        pytest.param(None, False, _UNCONFIRMED, id="unset"),
+        pytest.param(str.upper, False, _UNCONFIRMED, id="upper_case"),
+        pytest.param(lambda digest: digest[:-1], False, _UNCONFIRMED, id="short"),
+        pytest.param(lambda digest: f"{digest}\n", False, _UNCONFIRMED, id="trailing_newline"),
+        pytest.param(lambda digest: f"sha256:{digest}", False, _UNCONFIRMED, id="prefixed"),
+        pytest.param(lambda _digest: "", False, _UNCONFIRMED, id="empty"),
+        pytest.param(
+            lambda digest: _sha256(digest.encode("ascii")), False, _UNTRUSTED, id="other_digest"
+        ),
+        pytest.param(lambda digest: digest, True, _UNTRUSTED, id="fabricated_after_delivery"),
+    ],
+)
+def test_full_admission_stops_at_row_3_without_the_trusted_manifest_digest(
+    delivered: Callable[[str], str] | None,
+    fabricate: bool,
+    phrase: str,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Full admission reads nothing the folder states before a digest from outside it authorizes
+    ``manifest.json`` (AAP 0.5.1, 0.8.1). With the user's variable unset or not 64 lowercase
+    hexadecimal digits, with another digest, or with the delivered digest of a folder since
+    fabricated and resealed, the nominal folder is BLOCKED at row 3 by that one reason, from
+    ``run_qualification`` and the command alike: no listed file is opened, no native file is
+    parsed and no output shows a digest. Committed-scope validation takes no anchor."""
+    digest = _manifest_digest(reference.references)
+    assert digest is not None and qualify.TRUSTED_MANIFEST_ENV == _TRUSTED_MANIFEST_ENV
+    if delivered is not None:
+        monkeypatch.setenv(_TRUSTED_MANIFEST_ENV, delivered(digest))
+    if fabricate:
+        _reverse_final_stats(reference)
+    reference.install_seam(monkeypatch)
+    seam, parsed = qualify._read_native, []
+
+    def counted(path: str | os.PathLike[str]) -> qualify.NativeTable:
+        parsed.append(os.fspath(path))
+        return seam(path)
+
+    monkeypatch.setattr(qualify, "_read_native", counted)
+    folder = os.path.realpath(reference.references)
+    opened: list[str] = []
+    real_open, real_scandir = os.open, os.scandir
+
+    def spy_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        target = _opened_path(path, dir_fd)
+        if _under(target, folder) and target != folder:
+            opened.append(str(target))
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    def spy_scandir(path: Any = ".") -> Iterator[os.DirEntry[str]]:
+        if _under(_opened_path(path), folder):
+            opened.append(f"listed {_opened_path(path)}")
+        return real_scandir(path)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "open", spy_open)
+        patched.setattr(os, "scandir", spy_scandir)
+        result = qualify.run_qualification(
+            reference.references,
+            reference.python_tables,
+            None,
+            external_evidence=reference.external,
+        )
+        code = cli.main(["qualify", *_reference_argv(reference)])
+    captured = capsys.readouterr()
+
+    _assert_outcome(result, _BLOCKED, _STOP, row="3", phrase=phrase)
+    assert [(reason.row, reason.text) for reason in result.reasons if reason.row] == [("3", phrase)]
+    assert not any(quantity.evaluated for quantity in result.quantities)
+    out = captured.out.splitlines()
+    assert code == _STOP, captured.out + captured.err
+    assert f"verdict: {_BLOCKED}" in out and "references: none admitted" in out
+    assert f"reason: blocked: {phrase}" in out
+    assert parsed == [] and opened == [os.path.join(folder, "manifest.json")] * 2
+    shown = "\n".join([captured.out, captured.err, *(reason.text for reason in result.reasons)])
+    assert re.search(r"[0-9a-fA-F]{64}", shown) is None, shown
+    assert qualify.validate_references(reference.references, scope="committed") == ()
+    assert parsed
+
+
+@pytest.mark.parametrize(
+    ("keyword", "delivered", "phrase"),
+    [
+        pytest.param("current", None, None, id="keyword_alone"),
+        pytest.param("current", "other", None, id="keyword_over_the_variable"),
+        pytest.param("other", "current", _UNTRUSTED, id="keyword_mismatch_over_the_variable"),
+        pytest.param(None, "current", None, id="variable_alone"),
+    ],
+)
+def test_the_callers_trusted_digest_decides_before_the_users(
+    keyword: str | None,
+    delivered: str | None,
+    phrase: str | None,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``trusted_manifest_sha256``, as the driver passes it for the stage it wrote, is the anchor
+    whenever it is given, whatever the user's variable holds; only without it does the variable
+    decide (AAP 0.5.1). An anchor that matches lets admission read and validate the manifest; one
+    that does not stops it at row 3."""
+    reference.install_seam(monkeypatch)
+    digests = {
+        "current": _manifest_digest(reference.references),
+        "other": _sha256(b"another manifest"),
+    }
+    if delivered is not None:
+        monkeypatch.setenv(_TRUSTED_MANIFEST_ENV, digests[delivered])
+
+    admission = qualify.admit_references(
+        reference.references,
+        external_evidence=reference.external,
+        trusted_manifest_sha256=None if keyword is None else digests[keyword],
+    )
+
+    anchored = [
+        (reason.row, reason.text)
+        for reason in admission.reasons
+        if reason.text in (_UNCONFIRMED, _UNTRUSTED)
+    ]
+    if phrase is None:
+        assert anchored == [] and admission.manifest_valid, admission.reasons
+        assert admission.manifest_sha256 == digests["current"]
+    else:
+        assert anchored == [("3", phrase)] and not admission.manifest_valid
+        assert [reason.row for reason in admission.reasons if reason.row] == ["3"]
+
+
+@pytest.mark.parametrize(
+    "keyword",
+    [
+        pytest.param("A" * 64, id="upper_case"),
+        pytest.param("a" * 63, id="short"),
+        pytest.param("", id="empty"),
+        pytest.param(7, id="not_text"),
+    ],
+)
+def test_a_trusted_digest_argument_that_is_no_sha256_is_refused(
+    keyword: object, tmp_path: Path
+) -> None:
+    """A ``trusted_manifest_sha256`` that is not 64 lowercase hexadecimal digits is the caller's
+    error, refused before anything is read (AAP 0.6.4)."""
+    refused = "^trusted_manifest_sha256 must be 64 lowercase hexadecimal digits$"
+    with pytest.raises(ValueError, match=refused):
+        qualify.admit_references(
+            tmp_path / "unread",
+            trusted_manifest_sha256=keyword,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize("spelling", ["absolute", "relative", "through_dotdot"])
+def test_a_golden_folder_committed_at_head_is_trusted_only_through_the_delivered_digest(
+    spelling: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A folder committed at the golden path of the repository's ``HEAD`` gains no trust from
+    that commit (AAP 0.5.1: neither the folder's own hashes nor its presence in history authorize
+    it; AAP 0.8.1). In a throwaway repository whose ``HEAD`` holds the folder's manifest, full
+    admission of the folder, however it is spelled, stops at row 3 "authorization unconfirmed"
+    without ``WPCT_TRUSTED_MANIFEST_SHA256`` and runs no git command on the way. With the variable
+    holding the digest of the manifest bytes the folder holds, as the driver prints it for a
+    promoted stage, admission is authorized and reaches the next check; another digest is a
+    mismatch. The bytes held to the digest are the folder's own: edited since ``HEAD``, they are
+    refused under the committed bytes' digest and authorized under theirs."""
+    for name in _GIT_LOCATION_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv(_TRUSTED_MANIFEST_ENV, raising=False)
+    repo = tmp_path / "repository"
+    relative = f"python/wpct/reference/sas_exports/golden/{PROGRAM_07_02}/manifest.json"
+    golden = repo / Path(relative).parent
+    golden.mkdir(parents=True)
+    # Not JSON, so a manifest the anchor authorizes stops at row 2, the next check, and nothing
+    # else.
+    committed = b"{ synthetic committed manifest, not JSON\n"
+    edited = b"{ synthetic manifest edited since HEAD\n"
+    (golden / "manifest.json").write_bytes(committed)
+    options = ("-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null")
+    _fixture_git(None, repo, "init", "-q")
+    _fixture_git(None, repo, "add", "--", relative)
+    _fixture_git(None, repo, *options, "commit", "-q", "-m", "synthetic golden manifest")
+    assert _fixture_git(None, repo, "cat-file", "blob", f"HEAD:{relative}") == committed
+    paths = RepoPaths(repo_root=repo, write_root=repo)
+    assert paths.sas_exports_dir / "golden" / PROGRAM_07_02 == golden
+    monkeypatch.chdir(golden.parent)
+    folder = {
+        "absolute": golden,
+        "relative": Path(PROGRAM_07_02),
+        "through_dotdot": golden.parent / ".." / golden.parent.name / PROGRAM_07_02,
+    }[spelling]
+    spawned: list[object] = []
+    real_popen = subprocess.Popen
+
+    def spy_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+        spawned.append(args[0] if args else kwargs.get("args"))
+        return real_popen(*args, **kwargs)
+
+    def anchored() -> list[tuple[str | None, str]]:
+        with monkeypatch.context() as patched:
+            patched.setattr(subprocess, "Popen", spy_popen)
+            admission = qualify.admit_references(folder, paths=paths)
+        return [(reason.row, reason.text) for reason in admission.reasons if reason.row]
+
+    parsed = [("2", "manifest.json is not valid JSON")]
+    assert anchored() == [("3", _UNCONFIRMED)]
+    monkeypatch.setenv(_TRUSTED_MANIFEST_ENV, _sha256(b"another manifest"))
+    assert anchored() == [("3", _UNTRUSTED)]
+    monkeypatch.setenv(_TRUSTED_MANIFEST_ENV, _sha256(committed))
+    assert anchored() == parsed
+
+    (golden / "manifest.json").write_bytes(edited)
+    assert anchored() == [("3", _UNTRUSTED)]
+    monkeypatch.setenv(_TRUSTED_MANIFEST_ENV, _sha256(edited))
+    assert anchored() == parsed
+    monkeypatch.delenv(_TRUSTED_MANIFEST_ENV)
+    assert anchored() == [("3", _UNCONFIRMED)]
+    assert spawned == []
+
+
+#: Runs the ODA driver's ``_build_stage`` (the driver's path is argv[1]) in a fresh interpreter, so
+#: the test process never imports the driver, for a stage with no entries below the attempt
+#: directory argv[2]. The attempt's subject values and entries, its check of the shipped log and
+#: listing, its performed commands, the manifest's content and qualify's admission are stand-ins;
+#: the script prints the options admission was given (``history`` by its class) and the digest
+#: ``_build_stage`` returned beside the digest of the manifest the stage holds, read back from
+#: disk.
+_BUILD_STAGE_SCRIPT = r"""
+import hashlib, importlib.util, json, sys
+from types import SimpleNamespace
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+
+admitted = []
+
+
+def admit(references, **options):
+    options.pop("paths")
+    history = options.pop("history")
+    admitted.append({"references": references, **options, "history": type(history).__name__})
+    return SimpleNamespace(reasons=())
+
+
+driver._read_history = lambda read, revision: (
+    driver.qualify.HistoricalReferences(log=b"", listing=b""), []
+)
+driver._subject_values = lambda final: frozenset()
+driver._stage_entries = lambda final, control, baseline, triage: []
+driver._performed_commands = lambda root, final, control, baseline, current: []
+driver._manifest = lambda final, control, entries, index, performed: ({"synthetic": "stage"}, [])
+driver.qualify.admit_references = admit
+final = SimpleNamespace(
+    attempt_id="capture-01",
+    record={"git_sha_tested": None},
+    role="final",
+    redactor=driver._Redactor("synthetic-user", "synthetic-password", "/home/synthetic"),
+)
+with driver._Dir.open(sys.argv[2]) as attempt:
+    name, reasons, returned = driver._build_stage(attempt, attempt, final, None, None, None)
+stage = f"{sys.argv[2]}/{name}"
+with open(f"{stage}/golden/manifest.json", "rb") as handle:
+    staged = hashlib.sha256(handle.read()).hexdigest()
+print(
+    json.dumps(
+        {
+            "admitted": admitted,
+            "stage": stage,
+            "staged": staged,
+            "returned": returned,
+            "reasons": reasons,
+        }
+    )
+)
+"""
+
+
+def test_oda_driver_stage_is_admitted_under_the_digest_of_the_manifest_it_wrote(
+    repo_paths: RepoPaths, tmp_path: Path
+) -> None:
+    """The driver admits the stage it just wrote in full scope with ``trusted_manifest_sha256``
+    the digest of the manifest it staged, as read back from disk, and returns that digest for its
+    callers to record and print: the capture's own provenance authorizes the stage, never a
+    manifest merely found in it (AAP 0.5.1, 0.5.8)."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+    completed = subprocess.run(
+        [sys.executable, "-c", _BUILD_STAGE_SCRIPT, str(driver), str(attempt)],
+        cwd=repo_paths.project_dir,
+        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    staged = json.loads(completed.stdout)
+    assert staged["admitted"] == [
+        {
+            "references": f"{staged['stage']}/golden",
+            "external_evidence": f"{staged['stage']}/external",
+            "scope": "full",
+            "trusted_manifest_sha256": staged["staged"],
+            "history": "HistoricalReferences",
+        }
+    ]
+    assert staged["returned"] == staged["staged"]
+    assert staged["reasons"] == []
+
+
+#: Runs the ODA driver (the driver's path is argv[1]) in a fresh interpreter, so the test process
+#: never imports the driver, below the new work root argv[2]: the final capture capture-01, whose
+#: stage qualify admits; capture-02, whose stage it rejects; and a ``--stage-only`` rebuild of
+#: capture-01. The session, the bindings, the staged entries, the manifest's content and qualify's
+#: admission are stand-ins; the stage, its attempt record, the stage swap and the printed lines are
+#: the driver's own. Per run it prints the exit code, the stdout lines, the digests admission was
+#: given, the digest the attempt record holds and that of the stage manifest read back from disk.
+_STAGE_DIGEST_SCRIPT = r"""
+import contextlib, hashlib, importlib.util, io, json, os, sys
+from types import SimpleNamespace
+
+spec = importlib.util.spec_from_file_location("oda_driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+sys.modules["oda_driver"] = driver
+spec.loader.exec_module(driver)
+qualify = driver.qualify
+work = sys.argv[2]
+os.mkdir(work, 0o700)
+redactor = driver._Redactor("synthetic-user", "synthetic-password", "/home/synthetic")
+admission = {"reasons": (), "trusted": []}
+
+
+def admit(references, **options):
+    admission["trusted"].append(options["trusted_manifest_sha256"])
+    return SimpleNamespace(reasons=admission["reasons"])
+
+
+def bound(*_):
+    return SimpleNamespace(close=lambda: None)
+
+
+def digest_of(path):
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
+
+
+def record_of(attempt_id):
+    with open(f"{work}/{attempt_id}/capture_result.json", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+driver._read_history = lambda read, revision: (
+    qualify.HistoricalReferences(log=b"", listing=b""), []
+)
+driver._subject_values = lambda final: frozenset()
+driver._stage_entries = lambda final, control, baseline, triage: []
+# The manifest names the commands of its staging, so a rebuilt stage's manifest differs.
+driver._performed_commands = lambda root, final, control, baseline, current: list(current)
+driver._manifest = lambda final, control, entries, index, performed: (
+    {"synthetic": "stage", "commands": list(performed)},
+    [],
+)
+driver._create_layout = lambda attempt: None
+driver._prepare_inputs = lambda run: None
+qualify.admit_references = admit
+
+
+def final_run(attempt_id, reasons):
+    admission.update(reasons=reasons, trusted=[])
+
+    def start(args, argv, repo):
+        root = driver._Dir.open(work)
+        record = {
+            "role": "final", "attempt_id": attempt_id, "status": "starting",
+            "exit_code": None, "finished_utc": None, "conditions": [], "reasons": [],
+            "control_attempt_id": "control-01", "baseline_attempt_id": "baseline-01",
+            "inputs": {}, "git_sha_tested": "0" * 40,
+        }
+        return driver._Run(args, repo, root, root.mkdir(attempt_id), record, redactor)
+
+    def bind(run):
+        run.control, run.baseline = bound(), bound()
+
+    driver._start = start
+    driver._bind = bind
+    final = SimpleNamespace(
+        redactor=redactor, record={"git_sha_tested": None}, attempt_id=attempt_id, role="final"
+    )
+    driver._execute = lambda run: driver._stage_final(run, final)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = driver._run_attempt(SimpleNamespace(mode="instrumented"), [], None)
+    stage = record_of(attempt_id)["stage"]
+    return {
+        "code": code,
+        "stdout": out.getvalue().splitlines(),
+        "trusted": admission["trusted"],
+        "recorded": stage["manifest_sha256"],
+        "staged": digest_of(f"{work}/{attempt_id}/{stage['kept_as']}/golden/manifest.json"),
+    }
+
+
+def restage(attempt_id):
+    admission.update(reasons=(), trusted=[])
+    with driver._Dir.open(f"{work}/{attempt_id}") as attempt, attempt.mkdir("triage") as triage:
+        for name in (driver._EVIDENCE_JSON, driver._FINDINGS_CSV):
+            triage.create(name, b"synthetic triage output\n")
+
+    def capture(root, name):
+        directory = root.child(name)
+        return SimpleNamespace(
+            record=record_of(name), role="final", directory=directory, redactor=redactor,
+            attempt_id=name, close=directory.close,
+        )
+
+    driver._Attempt = capture
+    driver._bind_control = bound
+    driver._bind_baseline = lambda *_: (bound(), b"")
+    driver._instrumented_conditions = lambda final, control, baseline: []
+    argv = ["--mode", "instrumented", "--stage-only", "--work-dir", work, "--attempt-id", attempt_id]
+    args = SimpleNamespace(
+        work_dir=work, attempt_id=attempt_id, control_attempt_id=None, baseline_attempt_id=None
+    )
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = driver._stage_only(args, argv, driver.RepoPaths.checkout())
+    record = record_of(attempt_id)
+    return {
+        "code": code,
+        "stdout": out.getvalue().splitlines(),
+        "trusted": admission["trusted"],
+        "recorded": record["restages"][-1]["manifest_sha256"],
+        "staged": digest_of(f"{work}/{attempt_id}/stage/golden/manifest.json"),
+        "capture_recorded": record["stage"]["manifest_sha256"],
+    }
+
+
+runs = {"admitted": final_run("capture-01", ())}
+runs["rejected"] = final_run(
+    "capture-02", (qualify.row_reason("3", "synthetic refusal of the stage"),)
+)
+runs["restaged"] = restage("capture-01")
+print(json.dumps(runs))
+"""
+
+
+@pytest.fixture(scope="module")
+def staged_digests(repo_paths: RepoPaths, tmp_path_factory: pytest.TempPathFactory) -> Any:
+    """Every run of ``_STAGE_DIGEST_SCRIPT``, made once in one fresh interpreter."""
+    driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
+    work_root = tmp_path_factory.mktemp("stage-digest") / "work"
+    completed = subprocess.run(
+        [sys.executable, "-c", _STAGE_DIGEST_SCRIPT, str(driver), str(work_root)],
+        cwd=repo_paths.project_dir,
+        env={
+            **_subprocess_env(),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "SODA_USER": "synthetic-user",
+            "SODA_PASSWORD": "synthetic-password",
+        },
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_SUBPROCESS_TIMEOUT,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+@pytest.mark.parametrize(
+    ("run", "code", "printed"),
+    [
+        pytest.param("admitted", 0, True, id="final_stage_admitted"),
+        pytest.param("rejected", 1, False, id="final_stage_rejected"),
+        pytest.param("restaged", 0, True, id="stage_only_rebuilt"),
+    ],
+)
+def test_oda_driver_records_and_prints_the_digest_its_stage_was_admitted_under(
+    run: str, code: int, printed: bool, staged_digests: Any
+) -> None:
+    """The driver hands the digest a stage was admitted under to the promotion gate, which takes
+    it in ``WPCT_TRUSTED_MANIFEST_SHA256`` (AAP 0.5.1, 0.5.8): for a final capture's stage that
+    stands, and again for a ``--stage-only`` rebuild, the attempt record keeps the SHA-256 of the
+    stage manifest as read back from disk, which is the one admission was given, and stdout ends
+    with the line ``WPCT_TRUSTED_MANIFEST_SHA256=<that digest>``. A rebuild records and prints its
+    own manifest's digest, leaving the capture's entry as it was; a rejected staging records no
+    digest and prints none."""
+    outcome = staged_digests[run]
+    line = f"{_TRUSTED_MANIFEST_ENV}={outcome['staged']}"
+
+    assert outcome["code"] == code, outcome["stdout"]
+    assert outcome["trusted"] == [outcome["staged"]]
+    assert re.fullmatch(r"[0-9a-f]{64}", outcome["staged"])
+    if printed:
+        assert outcome["recorded"] == outcome["staged"]
+        assert outcome["stdout"][-1] == line, outcome["stdout"]
+        assert outcome["stdout"].count(line) == 1
+    else:
+        assert outcome["recorded"] is None
+        assert not any(_TRUSTED_MANIFEST_ENV in text for text in outcome["stdout"])
+    if run == "restaged":
+        first = staged_digests["admitted"]["staged"]
+        assert outcome["staged"] != first and outcome["capture_recorded"] == first
+
+
 # --- Validation subset, reachability and the unchanged reproduce command --------------------------
 
 
@@ -12213,6 +13316,49 @@ def test_unlisted_golden_files_are_named_only_by_a_plain_path(
     assert not [reason.text for reason in result.reasons if subject in reason.text]
 
 
+@pytest.mark.parametrize(
+    ("python_failed", "named"),
+    [
+        pytest.param(
+            False,
+            "3 files in the golden folder are not listed in the index: notes/extra_evidence.txt, "
+            "2 files whose names are not shown at the top level",
+            id="python_subjects_known",
+        ),
+        pytest.param(
+            True,
+            "3 files in the golden folder are not listed in the index: 3 files whose names are "
+            "not shown at the top level",
+            id="no_subject_known",
+        ),
+    ],
+)
+def test_unlisted_golden_files_without_a_store_are_named_only_once_subjects_are_known(
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    python_failed: bool,
+    named: str,
+) -> None:
+    """With no external store read, the in-memory Python outcome's subject values still keep an
+    unlisted file or folder named by one from being shown (AAP 0.4.2, 0.6.4). While no subject
+    value is known at all, the Python run having failed, no unlisted file or folder is named, so
+    each is counted at the top level. Nothing asserted here can show the value."""
+    reference.install_seam(monkeypatch)
+    subject = min(_subject_values(reference))
+    for relative in ("notes/extra_evidence.txt", f"{subject}.csv", f"{subject}/inner.txt"):
+        path = reference.references / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"an evidence file the index does not list\n")
+    failure = qualify.PythonRunFailure("error", "RuntimeError: synthetic failure")
+
+    result = _run(reference, python_tables=failure if python_failed else None, external=False)
+
+    texts = [reason.text for reason in result.reasons]
+    matches = [text for text in texts if "not listed in the index" in text] == [named]
+    held = any(subject in text for text in texts)
+    assert (result.verdict, result.exit_code, matches, held) == (_BLOCKED, _STOP, True, False)
+
+
 def test_a_missing_final_listing_leaves_the_independent_checks_running(
     reference: ReferenceFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -12485,6 +13631,24 @@ def _python_n_plus_one(fixture: ReferenceFixture, _context: _Context) -> None:
     frame.loc[0, "n"] = frame["n"].iat[0] + 1
 
 
+def _beside_a_spelled_key(literal: str) -> Callable[[ReferenceFixture, _Context], None]:
+    """Move the first mean 3 ULPs with its valid record, as :func:`_with_mean_record` does, and
+    add a second record, otherwise its twin, whose ``AVISITN`` key is the JSON number
+    ``literal``."""
+
+    def mutate(fixture: ReferenceFixture, context: _Context) -> None:
+        _with_mean_record(3)(fixture, context)
+        path = fixture.references / _EVIDENCE_NAME
+        records = json.loads(path.read_bytes())
+        other = copy.deepcopy(records[0])
+        other["key"]["AVISITN"] = _NUMBER_SLOT
+        text = json.dumps([*records, other], indent=2, sort_keys=True)
+        path.write_bytes(_spell_number(f"{text}\n".encode("ascii"), literal))
+        fixture.reseal()
+
+    return mutate
+
+
 _WALK_RECORD = {"method": "walk_6b", "recomputed": False}
 _RECOMPUTE_FLAG = "a recompute_6a record must state recomputed_from_sas_values_bit_identical true"
 
@@ -12587,6 +13751,46 @@ _RECORD_CASES = [
             3,
         ),
         id="recompute_6a_true_flag_recomputation_fails",
+    ),
+    # A key number that overflows a float is non-finite, as NaN is, so the evidence file is not
+    # valid JSON and no record in it is used; the largest finite exponent parses and names no cell.
+    *(
+        pytest.param(
+            _RecordCase(
+                _beside_a_spelled_key(literal),
+                _NUMERIC,
+                _FAIL,
+                "10",
+                (
+                    (
+                        "reason: warning: recomputation_evidence.json is not a JSON list, so no "
+                        "record is used"
+                    ),
+                    _numeric_reason(_MEAN_ID, "mean", _NO_VALID_RECORD),
+                ),
+                3,
+                3,
+            ),
+            id=f"evidence_{name}",
+        )
+        for name, literal in (("overflowing_number", "1e999"), ("negative_overflow", "-1e999"))
+    ),
+    pytest.param(
+        _RecordCase(
+            _beside_a_spelled_key("1e308"),
+            _RESIDUE,
+            _PASS,
+            "11",
+            (
+                (
+                    "reason: warning: 1 evidence record names a cell that does not differ and is "
+                    "ignored"
+                ),
+            ),
+            3,
+            3,
+        ),
+        id="evidence_large_finite_number",
     ),
     *(
         pytest.param(
@@ -13147,7 +14351,7 @@ def test_external_store_lies_outside_the_checkout_and_apart_from_references(
             opened.append(target)
         return real_open(path, flags, mode, dir_fd=dir_fd)
 
-    with monkeypatch.context() as patched:
+    with monkeypatch.context() as patched, _authorized(reference.references):
         patched.setattr(os, "open", spy_open)
         result = qualify.run_qualification(
             reference.references, reference.python_tables, None, external_evidence=external
@@ -13827,7 +15031,11 @@ def test_python_m_wpct_qualify_runs_in_a_subprocess(tmp_path: Path, repo_paths: 
             str(folder),
         ],
         cwd=repo_paths.project_dir,
-        env={**_subprocess_env(), "PYTHONDONTWRITEBYTECODE": "1"},
+        env={
+            **_subprocess_env(),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            _TRUSTED_MANIFEST_ENV: _sha256((folder / "manifest.json").read_bytes()),
+        },
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -13997,6 +15205,236 @@ def test_ancestry_reason_follows_the_merge_base_exit_status(
 
     _assert_outcome(result, "BLOCKED", 2, row="5", phrase=expected)
     assert [reason.text for reason in result.reasons if reason.row is not None] == [expected]
+
+
+#: The git variables of every git qualify starts, its own and those of the ``wpct.provenance``
+#: calls it delegates, and no other: no lazy fetch, no transport, no replace ref, only the
+#: repository's own configuration with the file-system monitor off, no optional lock and no prompt
+#: (AAP 0.4.3, 0.6.4). Written out, so qualify is held to them rather than to its own constant.
+_OFFLINE_GIT_ENV = MappingProxyType(
+    {
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ALLOW_PROTOCOL": "",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.fsmonitor",
+        "GIT_CONFIG_VALUE_0": "false",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+)
+
+
+def _off_offline_git(environment: Mapping[str, str]) -> list[str]:
+    """The names, never the values, of the git variables in which ``environment`` differs from
+    :data:`_OFFLINE_GIT_ENV`: one it lacks, holds with another value, or holds besides."""
+    names = {name for name in environment if name.startswith("GIT_")} | set(_OFFLINE_GIT_ENV)
+    return sorted(name for name in names if environment.get(name) != _OFFLINE_GIT_ENV.get(name))
+
+
+def _without_git_variables(environment: Mapping[str, str]) -> dict[str, str]:
+    """``environment`` without its ``GIT_*`` variables."""
+    return {name: value for name, value in environment.items() if not name.startswith("GIT_")}
+
+
+def _changed_names(before: Mapping[str, str], after: Mapping[str, str]) -> list[str]:
+    """The names, never the values, of the variables ``after`` holds otherwise than ``before``."""
+    return sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
+
+
+def _other_repository(directory: Path) -> Path:
+    """A throwaway git repository at ``directory``, under pytest's temporary storage, whose one
+    commit tracks one file the checkout does not have, ``other.txt``; its work tree."""
+    _fixture_git(None, directory.parent, "init", "--quiet", str(directory))
+    (directory / "other.txt").write_bytes(b"another repository\n")
+    _fixture_git(None, directory, "add", "--", "other.txt")
+    tree = _fixture_object(None, directory, "write-tree")
+    commit = _fixture_object(
+        None, directory, "commit-tree", "--no-gpg-sign", "-m", "another repository", tree
+    )
+    _fixture_git(None, directory, "update-ref", "HEAD", commit)
+    return directory
+
+
+@pytest.mark.parametrize(
+    "variables",
+    [
+        pytest.param(("GIT_DIR", "GIT_WORK_TREE"), id="git_dir_and_work_tree"),
+        pytest.param(("GIT_DIR",), id="git_dir"),
+        pytest.param(("GIT_INDEX_FILE",), id="index_file"),
+        pytest.param(("GIT_OBJECT_DIRECTORY",), id="object_directory"),
+    ],
+)
+def test_inherited_git_variables_redirect_neither_qualify_git_nor_its_provenance_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    repo_paths: RepoPaths,
+    variables: tuple[str, ...],
+) -> None:
+    """Variables pointing git at another repository, its index or its object store bind neither
+    qualify's own git checks nor the git of the ``wpct.provenance`` calls it delegates: each still
+    answers for this checkout, never for the throwaway repository the variables name (AAP 0.4.3)."""
+    root = repo_paths.repo_root
+    head = _fixture_object(None, root, "rev-parse", "--verify", "HEAD^{commit}")
+    program = hashlib.sha256(_git_blob(root, _PROGRAM_RELATIVE)).hexdigest()
+    other = _other_repository(tmp_path / "other")
+    places = {
+        "GIT_DIR": other / ".git",
+        "GIT_WORK_TREE": other,
+        "GIT_INDEX_FILE": other / ".git" / "index",
+        "GIT_OBJECT_DIRECTORY": other / ".git" / "objects",
+    }
+    for name in variables:
+        monkeypatch.setenv(name, str(places[name]))
+
+    assert qualify.resolve_head(root) == (head, "")
+    assert qualify.is_tracked(_PROGRAM_RELATIVE, root)
+    assert not qualify.is_tracked("other.txt", root)
+    assert qualify.blob_sha256(head, _PROGRAM_RELATIVE, root) == program
+    assert qualify.is_ancestor(head, "HEAD", root)
+    assert qualify._head_commit() == head
+    collected = qualify._provenance_collect(repo_paths)
+    assert (collected.head_commit, collected.git_available) == (head, True)
+
+
+def test_every_git_qualify_starts_gets_only_the_offline_git_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repo_paths: RepoPaths
+) -> None:
+    """Every git qualify starts, its own and those of the ``wpct.provenance`` calls it delegates,
+    gets exactly the offline git variables in place of every inherited one, whichever redirect,
+    configuration or relaxed restriction the caller's environment holds, and every other variable
+    as inherited (AAP 0.4.3, 0.6.4)."""
+    root = repo_paths.repo_root
+    inherited = {
+        "GIT_DIR": str(tmp_path / "elsewhere"),
+        "GIT_CONFIG_PARAMETERS": "'core.fsmonitor'='true'",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "protocol.allow",
+        "GIT_CONFIG_VALUE_0": "always",
+        "GIT_NO_LAZY_FETCH": "0",
+        "GIT_ALLOW_PROTOCOL": "file:https",
+        "WPCT_SYNTHETIC_KEPT": "kept",
+    }
+    for name, value in inherited.items():
+        monkeypatch.setenv(name, value)
+    real = subprocess.run
+    seen: list[tuple[str, dict[str, str]]] = []
+
+    def recording(argv: Sequence[str], *args: Any, **kwargs: Any) -> Any:
+        caller = str(sys._getframe(1).f_globals.get("__name__"))
+        environment = kwargs.get("env")
+        seen.append((caller, dict(os.environ if environment is None else environment)))
+        return real(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", recording)
+    try:
+        head, problem = qualify.resolve_head(root)
+        tracked = qualify.is_tracked(_PROGRAM_RELATIVE, root)
+        collected = qualify._provenance_collect(repo_paths)
+    finally:
+        monkeypatch.setattr(subprocess, "run", real)
+
+    assert (problem, tracked, collected.head_commit) == ("", True, head)
+    assert {caller for caller, _ in seen} == {"wpct.qualify", "wpct.provenance"}
+    others = _without_git_variables(os.environ)
+    assert others["WPCT_SYNTHETIC_KEPT"] == "kept"
+    for caller, environment in seen:
+        assert _off_offline_git(environment) == [], caller
+        assert _changed_names(others, _without_git_variables(environment)) == [], caller
+    assert {name: os.environ.get(name) for name in inherited} == inherited
+
+
+@pytest.mark.parametrize("raises", [False, True], ids=["returns", "raises"])
+@pytest.mark.parametrize(
+    ("delegate", "call"),
+    [
+        pytest.param(
+            "head_commit", lambda paths: qualify.resolve_head(paths.repo_root), id="resolve_head"
+        ),
+        pytest.param("head_commit", lambda _paths: qualify._head_commit(), id="head_commit"),
+        pytest.param("collect", qualify._provenance_collect, id="collect"),
+    ],
+)
+def test_a_delegated_provenance_git_call_restores_the_environment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    repo_paths: RepoPaths,
+    delegate: str,
+    call: Callable[[RepoPaths], object],
+    raises: bool,
+) -> None:
+    """While a ``wpct.provenance`` function qualify delegates to runs, ``os.environ`` holds the
+    offline git variables in place of the inherited ones; afterwards, whether the function
+    returned or raised, ``os.environ`` is exactly what it was (AAP 0.4.3)."""
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "elsewhere"))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.delenv("GIT_TERMINAL_PROMPT", raising=False)
+    before = dict(os.environ)
+    during: list[list[str]] = []
+
+    def delegated(*_args: object) -> str:
+        during.append(_off_offline_git(os.environ))
+        if raises:
+            raise RuntimeError("synthetic provenance failure")
+        return "0" * 40
+
+    monkeypatch.setattr(provenance, delegate, delegated)
+    if raises:
+        with pytest.raises(RuntimeError, match="synthetic provenance failure"):
+            call(repo_paths)
+    else:
+        call(repo_paths)
+
+    assert _changed_names(before, os.environ) == []
+    assert during == [[]]
+
+
+def test_qualify_git_neither_fetches_a_missing_blob_nor_follows_a_replace_ref(
+    tmp_path: Path,
+) -> None:
+    """In a partial clone, qualify's git reads only the objects that are present: a blob left on
+    the promisor remote has no digest and is still missing afterwards, never fetched over a
+    transport. A replace ref never stands in for the blob a commit records (AAP 0.4.3, 0.6.4)."""
+    git = shutil.which("git")
+    assert git is not None, _GIT_REQUIRED
+    source = _other_repository(tmp_path / "source")
+    _fixture_git(None, source, "config", "uploadpack.allowFilter", "true")
+    clone = tmp_path / "clone"
+    _fixture_git(
+        None,
+        tmp_path,
+        "clone",
+        "--quiet",
+        "--no-checkout",
+        "--filter=blob:none",
+        source.as_uri(),
+        str(clone),
+    )
+    blob = _fixture_object(None, source, "rev-parse", "HEAD:other.txt")
+
+    assert qualify.blob_sha256("HEAD", "other.txt", clone) is None
+    environment = _subprocess_env()
+    present = subprocess.run(
+        [git, "-C", str(clone), "--no-lazy-fetch", "cat-file", "-e", blob],
+        cwd=clone,
+        env={name: environment[name] for name in environment if name not in _GIT_LOCATION_ENV},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+    assert present.returncode == 1, present.stderr
+
+    stand_in = _fixture_object(
+        None, source, "hash-object", "-w", "--stdin", stdin=b"a replacement\n"
+    )
+    _fixture_git(None, source, "replace", blob, stand_in)
+    assert _fixture_git(None, source, "cat-file", "blob", "HEAD:other.txt") == b"a replacement\n"
+    assert qualify.blob_sha256("HEAD", "other.txt", source) == hashlib.sha256(
+        b"another repository\n"
+    ).hexdigest()
 
 
 @pytest.mark.parametrize(
@@ -14436,8 +15874,11 @@ def _pinned_quantities(report_text: str, program: str) -> list[str]:
         ),
         pytest.param(
             "gate_blocked",
-            "In this run the run record decided BLOCKED, so no reference file was opened, no SAS "
-            "evidence was admitted and no quantity was compared.",
+            "In this run the run record decided BLOCKED, so no capture evidence was opened or "
+            "admitted (neither `--references` nor `--external-evidence` was opened) and no "
+            "quantity was compared. The historical SAS inputs were still read: the shipped 2016 "
+            "log for the expected cell counts, and the shipped listings and logs with the default "
+            "export directory for the tolerance result and the sections above.",
             "the run record decided BLOCKED, so no capture log was opened",
             id="gate_blocked",
         ),
@@ -14514,6 +15955,22 @@ def test_qualification_section_states_what_the_run_did(
         reasons = [quantity.not_evaluated_reason or "" for quantity in result.quantities]
         assert [reason.startswith(store) for reason in reasons] == [True, True] + [False] * 12
         assert set(reasons[2:]) == {"the references were not admitted"}
+
+
+def test_row_0_introduction_with_carried_sections_names_only_the_log_read() -> None:
+    """On row 0 with carried sections, which leave the tolerance result unavailable, the opening
+    says no capture evidence was opened or admitted and no quantity was compared, and names the
+    one historical input still read, the shipped log for the expected cell counts, never the
+    listings and exports the carried sections were not rendered from (AAP 0.4.5, 0.6.7)."""
+    opening = qualify._introduction(_bare_result("BLOCKED", 2, "0"))
+
+    assert opening.endswith(
+        "In this run the run record decided BLOCKED, so no capture evidence was opened or "
+        "admitted (neither `--references` nor `--external-evidence` was opened) and no quantity "
+        "was compared. The historical SAS inputs were still read: the shipped 2016 log, for the "
+        "expected cell counts."
+    ), opening
+    assert "tolerance result" not in opening, opening
 
 
 def _strict_json(data: bytes) -> Any:
@@ -14606,7 +16063,7 @@ def test_differences_of_finite_operands_never_overflow(
 
 
 @pytest.mark.parametrize(
-    ("value", "text", "refused"),
+    ("value", "text", "secret_refused"),
     [
         pytest.param("q7", "login refused for q7", True, id="word"),
         pytest.param("q7", "user=q7;", True, id="punctuated"),
@@ -14614,17 +16071,21 @@ def test_differences_of_finite_operands_never_overflow(
         pytest.param("q7", "q7-01", True, id="hyphen"),
         pytest.param("q7", "the q7x file and the xq7 table", False, id="inside_words"),
         pytest.param("XS-01-001", "subject XS-01-001 was read", True, id="subject"),
-        pytest.param("XS-01-001", "XS-01-0010 is another subject", False, id="longer_subject"),
+        pytest.param("XS-01-001", "XS-01-0010 holds the value", False, id="longer_subject"),
     ],
 )
-def test_protected_values_are_matched_as_whole_tokens(
-    reference: ReferenceFixture, value: str, text: str, refused: bool
+def test_secrets_match_as_whole_tokens_and_subject_values_anywhere(
+    reference: ReferenceFixture, value: str, text: str, secret_refused: bool
 ) -> None:
-    """A secret or subject value of any length is refused wherever it stands as a token, and the
-    refusal never shows it; the same characters inside a longer word are another value."""
+    """A secret value of any length is refused wherever it stands as a token; the same characters
+    inside a longer word are another value. A subject value is refused wherever it stands, inside
+    a longer word included (AAP 0.8.3). Neither refusal shows the value."""
     record = json.loads(reference.run_record("capture").read_text(encoding="utf-8"))
     record["gate"]["reason"] = text
-    for protected in ({"secrets": (value,)}, {"subject_values": (value,)}):
+    for protected, refused in (
+        ({"secrets": (value,)}, secret_refused),
+        ({"subject_values": (value,)}, True),
+    ):
         if refused:
             with pytest.raises(ValueError, match="holds a secret or a subject value") as raised:
                 qualify.validate_run_record(record, **protected)
@@ -14642,6 +16103,11 @@ def _record_with(record: Mapping[str, Any], path: Sequence[str | int], value: ob
     target[path[-1]] = value
     return json.dumps(mutated).encode("utf-8")
 
+
+#: The refusal of a run record holding a number that overflows a float, such as ``1e999``.
+_OVERFLOW_REFUSAL = (
+    "the run record is not valid JSON: it holds a number beyond the finite float range"
+)
 
 #: A close-out command whose exit code no process exit status can have.
 _SIGNALLED_COMMAND = {
@@ -14745,6 +16211,33 @@ _SIGNALLED_COMMAND = {
             {},
             "the run record is not valid JSON: it holds the non-finite number NaN",
             id="non_finite_number",
+        ),
+        # A number that overflows a float is refused as NaN is, and an integer too long for int()
+        # likewise, without repeating its digits or the interpreter's message; the largest finite
+        # exponent parses, and the schema judges it.
+        *(
+            pytest.param(
+                lambda record, literal=literal: _spell_number(
+                    _record_with(record, ("schema_version",), _NUMBER_SLOT), literal
+                ),
+                {},
+                phrase,
+                id=name,
+            )
+            for name, literal, phrase in (
+                ("overflowing_number", "1e999", _OVERFLOW_REFUSAL),
+                ("negative_overflow", "-1e999", _OVERFLOW_REFUSAL),
+                (
+                    "overlong_integer",
+                    _OVERLONG_INTEGER,
+                    "the run record is not valid JSON: it holds an integer too long to read",
+                ),
+                (
+                    "large_finite_number",
+                    "1e308",
+                    "invalid run record: schema_version is not the integer 1",
+                ),
+            )
         ),
         pytest.param(
             lambda record: b'{"gate": "\xff"}',
@@ -15028,94 +16521,248 @@ def test_no_drift_needs_both_pinned_results(
         assert phrase in criterion.detail, criterion.detail
 
 
-_FULL_REPLAY = {
+#: The close-out's artefact result for a report command that wrote the report, which the
+#: run-record writer adds after the lines the command printed.
+_REPORT_WRITTEN = "report written: python/wpct/reports/equivalence_report.md"
+#: A report command's error line for a write that failed after the result lines (AAP 0.4.5).
+_WRITE_FAILED = (
+    "python -m wpct qualify: error: cannot write the report: [Errno 28] No space left on device"
+)
+#: The close-out's report command of each form (AAP 0.7.3), as the run-record writer records it
+#: when the command wrote the report.
+_BLOCKED_REPORT = {
     **_BLOCKED_REPLAY,
+    "argv": [*_BLOCKED_REPLAY["argv"], "--run-record", "$WPCT_RUN_RECORD", "--report"],
+    "summary": [*_BLOCKED_REPLAY["summary"], _REPORT_WRITTEN],
+}
+_FULL_REPORT = {
+    **_BLOCKED_REPORT,
     "argv": [
         *_BLOCKED_REPLAY["argv"][:-1],
         "reference/sas_exports/golden/WPCT-F.07.02",
         "--external-evidence",
         "$WPCT_EXTERNAL_EVIDENCE",
+        "--run-record",
+        "$WPCT_RUN_RECORD",
+        "--report",
     ],
+}
+_NOT_A_REPORT_COMMAND = (
+    "the recorded command is not a qualify run of WPCT-F.07.02 with --report and --run-record"
+)
+#: The close-out's report replay (AAP 0.7.3), recorded after the report commit, whose summary
+#: line no output may show.
+_REPLAY_SUMMARY = "synthetic report replay: the rewritten report equals the report commit's"
+_REPORT_REPLAY = {
+    "argv": ["cmp", "rewritten.md", "committed.md"],
+    "exit_code": 0,
+    "summary": [_REPLAY_SUMMARY],
 }
 
 
 @pytest.mark.parametrize(
-    ("closeout", "replay", "tolerance", "status", "phrase"),
+    ("closeout", "entries", "tolerance", "status", "phrases"),
     [
         pytest.param(
             "blocked",
-            _BLOCKED_REPLAY,
+            {"report": _BLOCKED_REPORT},
             _TOLERANCE_COUNTS,
             "met",
-            "BLOCKED, exit 2; tolerance result PASS 61, FAIL 0, NOT COMPARED 14; recorded "
-            "close-out python -m wpct qualify --program WPCT-F.07.02 --references "
-            "$WPCT_EMPTY_REFERENCES: exit 2; verdict: BLOCKED",
+            (
+                (
+                    "BLOCKED, exit 2; tolerance result PASS 61, FAIL 0, NOT COMPARED 14; recorded "
+                    "close-out report command python -m wpct qualify --program WPCT-F.07.02 "
+                    "--references $WPCT_EMPTY_REFERENCES --run-record $WPCT_RUN_RECORD --report: "
+                    f"exit 2; verdict: BLOCKED; {_REPORT_WRITTEN}"
+                ),
+            ),
             id="recorded_exit_matches",
         ),
         pytest.param(
             None,
-            _FULL_REPLAY,
+            {"report": _FULL_REPORT},
             _TOLERANCE_COUNTS,
             "met",
-            "recorded close-out python -m wpct qualify --program WPCT-F.07.02 --references "
-            "reference/sas_exports/golden/WPCT-F.07.02 --external-evidence "
-            "$WPCT_EXTERNAL_EVIDENCE: exit 2; verdict: BLOCKED",
+            (
+                (
+                    "recorded close-out report command python -m wpct qualify --program "
+                    "WPCT-F.07.02 --references reference/sas_exports/golden/WPCT-F.07.02 "
+                    "--external-evidence $WPCT_EXTERNAL_EVIDENCE --run-record $WPCT_RUN_RECORD "
+                    f"--report: exit 2; verdict: BLOCKED; {_REPORT_WRITTEN}"
+                ),
+            ),
             id="full_form_matches",
         ),
         pytest.param(
             "blocked",
-            None,
+            {
+                "report": {
+                    **_BLOCKED_REPORT,
+                    "argv": [
+                        *_BLOCKED_REPLAY["argv"][:4],
+                        "--program=WPCT-F.07.02",
+                        *_BLOCKED_REPLAY["argv"][6:],
+                        "--run-record=$WPCT_RUN_RECORD",
+                        "--report",
+                    ],
+                }
+            },
             _TOLERANCE_COUNTS,
-            "not met",
-            "not met: the exit code of the close-out qualify command is not recorded",
+            "met",
+            ("--program=WPCT-F.07.02 --references $WPCT_EMPTY_REFERENCES",),
+            id="options_with_equals",
+        ),
+        pytest.param(
+            "blocked",
+            {},
+            _TOLERANCE_COUNTS,
+            "not recorded",
+            (
+                (
+                    "no close-out report command is recorded in the run record; not recorded: the "
+                    "exit code of the close-out report command is not recorded"
+                ),
+            ),
             id="not_recorded",
         ),
         pytest.param(
             "blocked",
-            {**_BLOCKED_REPLAY, "exit_code": 0},
+            {"verdict_replay": _BLOCKED_REPLAY},
+            _TOLERANCE_COUNTS,
+            "not recorded",
+            ("not recorded: the exit code of the close-out report command is not recorded",),
+            id="verdict_replay_alone",
+        ),
+        pytest.param(
+            "blocked",
+            {},
+            None,
+            "not met",
+            (
+                (
+                    "not met: the tolerance result is unavailable; the exit code of the close-out "
+                    "report command is not recorded"
+                ),
+            ),
+            id="not_recorded_and_tolerance_unavailable",
+        ),
+        pytest.param(
+            "blocked",
+            {"report": {**_BLOCKED_REPORT, "exit_code": 0}},
             _TOLERANCE_COUNTS,
             "not met",
-            "its exit 0 differs from the computed exit 2",
+            ("not met: its exit 0 differs from the computed exit 2",),
             id="exit_differs",
         ),
         pytest.param(
             "blocked",
-            {**_BLOCKED_REPLAY, "summary": ["verdict: EXACT PASS"]},
+            {"report": {**_BLOCKED_REPORT, "summary": ["verdict: EXACT PASS"]}},
             _TOLERANCE_COUNTS,
             "not met",
-            "it does not record exactly the computed line verdict: BLOCKED",
+            ("not met: it does not record exactly the computed line verdict: BLOCKED",),
             id="verdict_differs",
         ),
         pytest.param(
             "blocked",
-            {**_BLOCKED_REPLAY, "argv": [*_BLOCKED_REPLAY["argv"], "--report"]},
+            {"report": {**_BLOCKED_REPORT, "summary": []}},
             _TOLERANCE_COUNTS,
             "not met",
-            "the recorded command is not a verdict-only qualify run of WPCT-F.07.02",
-            id="report_command",
+            ("no summary line; not met: it does not record exactly the computed line",),
+            id="refused_before_the_result",
         ),
         pytest.param(
             "blocked",
-            _FULL_REPLAY,
+            {"report": {**_BLOCKED_REPORT, "summary": ["verdict: BLOCKED", _WRITE_FAILED]}},
             _TOLERANCE_COUNTS,
             "not met",
-            "it is not the BLOCKED-form replay of the branch that ran",
+            (
+                (
+                    f"exit 2; verdict: BLOCKED; {_WRITE_FAILED}; not met: it records a python -m "
+                    "wpct qualify error line; the recorded report command does not record the "
+                    "report as written"
+                ),
+            ),
+            id="write_failed_after_the_verdict",
+        ),
+        pytest.param(
+            "blocked",
+            {"report": {**_BLOCKED_REPORT, "summary": ["verdict: BLOCKED"]}},
+            _TOLERANCE_COUNTS,
+            "not met",
+            (
+                (
+                    "exit 2; verdict: BLOCKED; not met: the recorded report command does not "
+                    "record the report as written"
+                ),
+            ),
+            id="not_recorded_as_written",
+        ),
+        pytest.param(
+            "blocked",
+            {
+                "report": {
+                    **_BLOCKED_REPORT,
+                    "summary": ["verdict: BLOCKED", _WRITE_FAILED, _REPORT_WRITTEN],
+                }
+            },
+            _TOLERANCE_COUNTS,
+            "not met",
+            ("not met: it records a python -m wpct qualify error line",),
+            id="written_beside_an_error_line",
+        ),
+        pytest.param(
+            "blocked",
+            {"report": _BLOCKED_REPLAY},
+            _TOLERANCE_COUNTS,
+            "not met",
+            (_NOT_A_REPORT_COMMAND,),
+            id="without_report",
+        ),
+        pytest.param(
+            "blocked",
+            {"report": {**_BLOCKED_REPORT, "argv": [*_BLOCKED_REPLAY["argv"], "--report"]}},
+            _TOLERANCE_COUNTS,
+            "not met",
+            (_NOT_A_REPORT_COMMAND,),
+            id="without_run_record",
+        ),
+        pytest.param(
+            "blocked",
+            {
+                "report": {
+                    **_BLOCKED_REPORT,
+                    "argv": [
+                        argument.replace("07.02", "07.07") for argument in _BLOCKED_REPORT["argv"]
+                    ],
+                }
+            },
+            _TOLERANCE_COUNTS,
+            "not met",
+            (_NOT_A_REPORT_COMMAND,),
+            id="other_program",
+        ),
+        pytest.param(
+            "blocked",
+            {"report": _FULL_REPORT},
+            _TOLERANCE_COUNTS,
+            "not met",
+            ("it is not the BLOCKED-form report command of the branch that ran",),
             id="full_form_on_blocked_branch",
         ),
         pytest.param(
             None,
-            _BLOCKED_REPLAY,
+            {"report": _BLOCKED_REPORT},
             _TOLERANCE_COUNTS,
             "not met",
-            "it is not the full-form replay of the branch that ran",
+            ("it is not the full-form report command of the branch that ran",),
             id="blocked_form_on_full_branch",
         ),
         pytest.param(
             "blocked",
-            _BLOCKED_REPLAY,
+            {"report": _BLOCKED_REPORT},
             None,
             "not met",
-            "not met: the tolerance result is unavailable",
+            ("not met: the tolerance result is unavailable",),
             id="tolerance_unavailable",
         ),
     ],
@@ -15123,16 +16770,18 @@ _FULL_REPLAY = {
 def test_verdict_criterion_compares_the_recorded_close_out_exit(
     reference: ReferenceFixture,
     closeout: str | None,
-    replay: Mapping[str, Any] | None,
+    entries: Mapping[str, Mapping[str, Any]],
     tolerance: Mapping[str, int] | None,
     status: str,
-    phrase: str,
+    phrases: Sequence[str],
 ) -> None:
-    """The verdict criterion is met only when the close-out's recorded verdict-only replay, in the
-    form of the branch that ran, exited with the computed exit code and printed the computed
-    verdict line; a missing observation is never a match (AAP 0.7.1, 0.7.3)."""
-    entries = {} if replay is None else {"verdict_replay": copy.deepcopy(dict(replay))}
-    record = _closeout_record(reference, closeout, **entries)
+    """The verdict criterion reads the close-out's recorded report command alone: met only when
+    it is a ``qualify --report --run-record`` run of WPCT-F.07.02 in the form of the branch that
+    ran, exited with the computed exit code, printed exactly the computed verdict line and no
+    error line, and is recorded as having written the report; not recorded without it, the
+    verdict-only replay never standing in; not met, naming each problem, otherwise, a write that
+    failed after the verdict line included (AAP 0.4.5, 0.7.1, 0.7.3)."""
+    record = _closeout_record(reference, closeout, **copy.deepcopy(dict(entries)))
     result = _bare_result("BLOCKED", 2, "0", tolerance=tolerance)
 
     criterion = _criterion(
@@ -15142,7 +16791,8 @@ def test_verdict_criterion_compares_the_recorded_close_out_exit(
     )
 
     assert (criterion.status, criterion.source) == (status, "computed"), criterion.detail
-    assert phrase in criterion.detail, criterion.detail
+    for phrase in phrases:
+        assert phrase in criterion.detail, criterion.detail
 
 
 _SUITE_NAME = "The existing suite passes; the four 07.07 export cases keep their skips"
@@ -15747,12 +17397,22 @@ def test_recorded_test_criteria_read_only_their_tests_nodes(
     ("entries", "phrase"),
     [
         pytest.param(
-            {"report_replay": _BLOCKED_REPLAY}, "closeout has 1 unknown key", id="unknown"
+            {"report_rerun": _BLOCKED_REPORT}, "closeout has 1 unknown key", id="unknown"
         ),
         pytest.param(
             {"verdict_replay": {**_BLOCKED_REPLAY, "nodes": []}},
             "closeout.verdict_replay has 1 unknown key",
             id="replay_with_nodes",
+        ),
+        pytest.param(
+            {"report": {**_BLOCKED_REPORT, "nodes": []}},
+            "closeout.report has 1 unknown key",
+            id="report_with_nodes",
+        ),
+        pytest.param(
+            {"report_replay": {**_BLOCKED_REPORT, "identical": True}},
+            "closeout.report_replay has 1 unknown key",
+            id="report_replay_with_unknown_key",
         ),
         pytest.param(
             {"aggregate_pass": _command(_EXPORTS_ARGV)},
@@ -15772,8 +17432,9 @@ def test_recorded_test_criteria_read_only_their_tests_nodes(
 def test_close_out_entries_are_validated(
     reference: ReferenceFixture, entries: Mapping[str, Any], phrase: str
 ) -> None:
-    """The close-out's export passes, cleanup and verdict-only replay are optional, but a recorded
-    one must have the command schema: a pass with its nodes, the others without (AAP 0.5.1)."""
+    """The close-out's export passes, cleanup, verdict-only replay, report command and report
+    replay are optional, but a recorded one must have the command schema: a pass with its nodes,
+    the others without; any other entry is an unknown key (AAP 0.5.1)."""
     record = json.loads(reference.run_record("capture").read_text(encoding="utf-8"))
     record["closeout"].update(copy.deepcopy(dict(entries)))
 
@@ -15782,11 +17443,15 @@ def test_close_out_entries_are_validated(
 
 
 @pytest.mark.parametrize(
-    ("closeout", "replay", "result", "present", "absent"),
+    ("closeout", "entries", "result", "present", "absent"),
     [
         pytest.param(
             "blocked",
-            _BLOCKED_REPLAY,
+            {
+                "verdict_replay": _BLOCKED_REPLAY,
+                "report": _BLOCKED_REPORT,
+                "report_replay": _REPORT_REPLAY,
+            },
             _bare_result("BLOCKED", 2, "0"),
             (
                 (
@@ -15809,15 +17474,36 @@ def test_close_out_entries_are_validated(
                     "run record this report was generated from, kept outside the checkout, whose "
                     "`closeout.tested_sha` is that revision, run `python -m wpct qualify "
                     '--program WPCT-F.07.02 --references "$WPCT_EMPTY_REFERENCES" --run-record '
-                    '"$WPCT_RUN_RECORD" --report`'
+                    '"$WPCT_RUN_RECORD" --report`, then compare the rewritten report byte for '
+                    "byte with the committed one. Unlike the verdict-only replay it needs that run "
+                    "record."
+                ),
+                (
+                    "- The report command's close-out run at the tested revision, recorded before "
+                    "this report was generated: `python -m wpct qualify --program WPCT-F.07.02 "
+                    "--references $WPCT_EMPTY_REFERENCES --run-record $WPCT_RUN_RECORD --report` "
+                    "exited 2 and printed `verdict: BLOCKED`; the report is recorded as written "
+                    "to `python/wpct/reports/equivalence_report.md` (recorded)."
+                ),
+                (
+                    "- The close-out's report replay records its byte comparison after the report "
+                    "commit, in the run record's close-out (`report_replay`). This report never "
+                    "renders that entry"
                 ),
             ),
-            ("(row 5)", "WPCT_EXTERNAL_EVIDENCE"),
+            (
+                "(row 5)",
+                "WPCT_EXTERNAL_EVIDENCE",
+                "WPCT_TRUSTED_MANIFEST_SHA256",
+                _REPLAY_SUMMARY,
+                "cmp rewritten.md",
+                _REPORT_WRITTEN,
+            ),
             id="blocked_form_recorded",
         ),
         pytest.param(
             None,
-            None,
+            {},
             _bare_result(
                 "EXACT PASS",
                 0,
@@ -15838,37 +17524,61 @@ def test_close_out_entries_are_validated(
                 "- Its close-out run is not recorded in the run record",
                 "this full-form replay of the committed references gives BLOCKED (row 5)",
                 (
+                    "`WPCT_TRUSTED_MANIFEST_SHA256` set to the SHA-256 of the committed "
+                    "`manifest.json` that the ODA driver recorded for the promoted stage, or that "
+                    "the user delivered for a supplied folder"
+                ),
+                (
                     '--external-evidence "$WPCT_EXTERNAL_EVIDENCE" --run-record '
                     '"$WPCT_RUN_RECORD" --report`'
                 ),
+                (
+                    "- The report command's close-out run is not recorded in the run record, so "
+                    "its exit is not observed here."
+                ),
+                "in the run record's close-out (`report_replay`)",
             ),
             ("WPCT_EMPTY_REFERENCES", "stops at row 1", "(recorded)"),
             id="full_form_not_recorded",
         ),
         pytest.param(
             None,
-            None,
+            {},
             _bare_result("BLOCKED", 2, "3"),
             ('--external-evidence "$WPCT_EXTERNAL_EVIDENCE"', "(row 5)"),
             ("WPCT_EMPTY_REFERENCES",),
             id="full_form_branch_not_admitted",
+        ),
+        pytest.param(
+            "blocked",
+            {"report": {**_BLOCKED_REPORT, "summary": ["verdict: BLOCKED", _WRITE_FAILED]}},
+            _bare_result("BLOCKED", 2, "0"),
+            (
+                (
+                    "--references $WPCT_EMPTY_REFERENCES --run-record $WPCT_RUN_RECORD --report` "
+                    f"exited 2 and printed `verdict: BLOCKED`; `{_WRITE_FAILED}`; the report is "
+                    "not recorded as written (recorded)."
+                ),
+            ),
+            ("recorded as written to",),
+            id="blocked_form_write_failed",
         ),
     ],
 )
 def test_replay_lines_follow_the_branch(
     reference: ReferenceFixture,
     closeout: str | None,
-    replay: Mapping[str, Any] | None,
+    entries: Mapping[str, Mapping[str, Any]],
     result: qualify.QualificationResult,
     present: Sequence[str],
     absent: Sequence[str],
 ) -> None:
     """The replay commands are those of the branch the run record names, each with what its
-    variables must point to; the verdict-only replay carries its recorded close-out outcome, the
-    report replay is the reader's check, and the row-5 note stands only with the full form
-    (AAP 0.6.7, 0.7.3)."""
-    entries = {} if replay is None else {"verdict_replay": copy.deepcopy(dict(replay))}
-    record = _closeout_record(reference, closeout, **entries)
+    variables must point to; the verdict-only replay and the report command carry their recorded
+    close-out outcomes, the report command's recorded artefact result stated apart from the lines
+    it printed, the report replay is the reader's check whose close-out comparison the lines name
+    but never show, and the row-5 note stands only with the full form (AAP 0.6.7, 0.7.3)."""
+    record = _closeout_record(reference, closeout, **copy.deepcopy(dict(entries)))
 
     text = "\n".join(qualify._replay_lines(result, record))
 
@@ -15876,6 +17586,109 @@ def test_replay_lines_follow_the_branch(
         assert phrase in text, text
     for phrase in absent:
         assert phrase not in text, text
+
+
+def test_a_recorded_report_replay_changes_no_output(
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    write_paths: RepoPaths,
+    repo_paths: RepoPaths,
+    file_state: Callable[[str | Path], Any],
+) -> None:
+    """A close-out ``report_replay`` entry passes validation and nothing renders it: under a row-0
+    run record that records the report command, report mode with ``--json`` prints the same lines
+    and writes the same JSON and the same report bytes with the entry as without it, none showing
+    its summary, and the verdict criterion is met from the report command recorded as having
+    written the report (AAP 0.7.1, 0.7.3)."""
+    reference.install_seam(monkeypatch)
+    checkout_report = file_state(repo_paths.report_file)
+    monkeypatch.setattr(qualify, "RepoPaths", SimpleNamespace(checkout=lambda: write_paths))
+    record = json.loads(
+        reference.run_record("capture", closeout="blocked").read_text(encoding="utf-8")
+    )
+    record["closeout"]["report"] = copy.deepcopy(_BLOCKED_REPORT)
+    completed = copy.deepcopy(record)
+    completed["closeout"]["report_replay"] = copy.deepcopy(_REPORT_REPLAY)
+    assert qualify.validate_run_record(completed).closeout_entry("report_replay") == _REPORT_REPLAY
+    outputs = []
+
+    for name, data in (("generated", record), ("completed", completed)):
+        path = reference.run_dir / f"{name}_run_record.json"
+        path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        target = tmp_path / f"{name}.json"
+        code, out, err = _cli(
+            [
+                *_reference_argv(reference),
+                "--json",
+                str(target),
+                "--report",
+                "--run-record",
+                str(path),
+            ],
+            capsys,
+        )
+        assert code == _STOP, "\n".join(out + err)
+        assert _errors(err) == [], err
+        outputs.append((out, target.read_bytes(), write_paths.report_file.read_bytes()))
+
+    assert outputs[0] == outputs[1]
+    out, payload, report_bytes = outputs[1]
+    for shown in ("\n".join(out), payload.decode("ascii"), report_bytes.decode("utf-8")):
+        assert _REPLAY_SUMMARY not in shown
+    (verdict,) = [
+        item
+        for item in json.loads(payload)["criteria"]
+        if item["name"].startswith("One verdict")
+    ]
+    assert (verdict["status"], verdict["source"]) == ("met", "computed"), verdict
+    (row,) = [
+        line
+        for line in _section(write_paths.report_file).splitlines()
+        if line.startswith("| One verdict")
+    ]
+    assert "| met | computed | " in row, row
+    assert file_state(repo_paths.report_file) == checkout_report
+
+
+def test_a_report_write_failing_after_the_verdict_prints_what_a_written_report_prints(
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    write_paths: RepoPaths,
+    repo_paths: RepoPaths,
+    file_state: Callable[[str | Path], Any],
+) -> None:
+    """The BLOCKED-form report command prints its result lines before it writes the report, so a
+    write that fails then exits 2 with one stderr line and no report written (AAP 0.4.5), after
+    the same stdout lines and with the same exit as the run that writes the report. Exit and
+    verdict line therefore never show that the report was written, which is why the verdict
+    criterion also needs the close-out's ``report written`` line (AAP 0.7.1)."""
+    checkout_report = file_state(repo_paths.report_file)
+    monkeypatch.setattr(qualify, "RepoPaths", SimpleNamespace(checkout=lambda: write_paths))
+    empty = tmp_path / "empty-references"
+    empty.mkdir()
+    record = reference.run_record("capture", closeout="blocked")
+    argv = ["--program", PROGRAM_07_02, "--references", str(empty)]
+    argv += ["--run-record", str(record), "--report"]
+    writer = qualify.write_qualification_report
+
+    def full(*_args: Any, **_kwargs: Any) -> Path:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(qualify, "write_qualification_report", full)
+    failed_code, failed_out, failed_err = _cli(argv, capsys)
+    assert not os.path.lexists(write_paths.report_file)
+    monkeypatch.setattr(qualify, "write_qualification_report", writer)
+    written_code, written_out, written_err = _cli(argv, capsys)
+
+    assert (failed_code, written_code) == (_STOP, _STOP), "\n".join(failed_err + written_err)
+    assert failed_out == written_out and failed_out[1] == "verdict: BLOCKED", failed_out
+    assert (_errors(failed_err), _errors(written_err)) == ([_WRITE_FAILED], [])
+    assert write_paths.report_file.is_file() and qualify._REPORT_WRITTEN == _REPORT_WRITTEN
+    assert file_state(repo_paths.report_file) == checkout_report
 
 
 # --- --json (AAP 0.4.3) ---------------------------------------------------------------------------
@@ -16136,6 +17949,100 @@ def test_json_destination_with_dot_components_is_created(
 
 
 @pytest.mark.parametrize(
+    ("race", "refusal"),
+    [
+        pytest.param(
+            "parent_swapped_for_a_link",
+            "the parent directory cannot be opened safely",
+            id="parent_swapped_for_a_link",
+        ),
+        pytest.param(
+            "link_planted_at_the_name", "the file exists and is never replaced", id="link_planted"
+        ),
+        pytest.param(
+            "store_moved_into_the_parent",
+            "the --json destination lies inside --references or --external-evidence",
+            id="store_moved_into_the_parent",
+        ),
+        pytest.param("parent_swapped_after_the_walk", None, id="parent_swapped_after_the_walk"),
+    ],
+)
+def test_json_destination_is_decided_on_the_directory_it_is_created_in(
+    race: str,
+    refusal: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The ``--json`` placement is decided at write time, on the descriptors the file is created
+    through, never by the check made before the run (AAP 0.4.3, CWE-367). Once the verdict is
+    printed, a parent swapped for a link to another directory, or a link planted at the name, is
+    refused; ``--references`` moved into the parent's place is still known by its device and
+    inode, though its path is gone, and refused; each leaves the link's target and the store as
+    they were. A parent swapped once the walk has opened it leaves the file in the directory that
+    was walked, never in the link's target."""
+    folder = _corrupted_references(tmp_path)
+    parent, moved, victim = tmp_path / "out", tmp_path / "moved", tmp_path / "victim"
+    parent.mkdir()
+    victim.mkdir()
+    (victim / "kept.json").write_bytes(_PLANTED)
+    target = parent / "q.json"
+
+    def swap_parent() -> None:
+        parent.rename(moved)
+        parent.symlink_to(victim, target_is_directory=True)
+
+    def plant_link() -> None:
+        target.symlink_to(victim / "kept.json")
+
+    def move_store_in() -> None:
+        parent.rename(moved)
+        folder.rename(parent)
+
+    if race == "parent_swapped_after_the_walk":
+        create = qualify._create_at
+
+        def swap_then_create(directory: int, name: str, path: str | os.PathLike[str]) -> int:
+            swap_parent()
+            return create(directory, name, path)
+
+        monkeypatch.setattr(qualify, "_create_at", swap_then_create)
+    else:
+        show = qualify._print_result
+        races = {
+            "parent_swapped_for_a_link": swap_parent,
+            "link_planted_at_the_name": plant_link,
+            "store_moved_into_the_parent": move_store_in,
+        }
+
+        def printed_then_raced(result: qualify.QualificationResult) -> None:
+            show(result)
+            races[race]()
+
+        monkeypatch.setattr(qualify, "_print_result", printed_then_raced)
+
+    code, out, err = _cli(
+        ["--program", PROGRAM_07_02, "--references", str(folder), "--json", str(target)], capsys
+    )
+
+    assert code == _STOP, "\n".join(out + err)
+    assert f"verdict: {_BLOCKED}" in out
+    assert _entries(victim) == ["kept.json"] and (victim / "kept.json").read_bytes() == _PLANTED
+    if refusal is None:
+        assert not [line for line in err if "error:" in line], err
+        assert _entries(moved) == ["q.json"]
+        payload = json.loads((moved / "q.json").read_text(encoding="ascii"))
+        assert payload["verdict"] == _BLOCKED
+        return
+    assert err[-1].startswith("python -m wpct qualify: error: cannot write --json:"), err
+    assert refusal in err[-1], err
+    if race == "store_moved_into_the_parent":
+        assert _entries(parent) == ["manifest.json"] and _entries(moved) == []
+    elif race == "parent_swapped_for_a_link":
+        assert _entries(moved) == []
+
+
+@pytest.mark.parametrize(
     "argv",
     [
         pytest.param(["--json", ""], id="json_empty"),
@@ -16337,7 +18244,7 @@ def test_report_writer_refuses_unmet_preconditions_before_it_opens_anything(
         "_existing_sections",
         "_private_copies",
         "vet_fixed_destination",
-        "open_fixed_destination",
+        "_open_report",
     ):
         monkeypatch.setattr(qualify, name, _refuse_call(f"qualify.{name}"))
 
@@ -16394,7 +18301,7 @@ def test_report_writer_checks_the_run_record_it_writes_for_subject_values(
         "_existing_sections",
         "_private_copies",
         "vet_fixed_destination",
-        "open_fixed_destination",
+        "_open_report",
     ):
         monkeypatch.setattr(qualify, name, _refuse_call(f"qualify.{name}"))
 
@@ -16448,6 +18355,161 @@ def test_report_writer_writes_from_a_clean_run_record_the_run_was_not_given(
     text = write_paths.report_file.read_text(encoding="utf-8")
     assert not [value for value in _subject_values(reference) if value in text]
     assert file_state(repo_paths.report_file) == checkout_report
+
+
+@pytest.mark.parametrize(
+    "moment",
+    [
+        "while_rendering",
+        "at_the_first_directory_open_after_the_vet",
+        "at_the_second_directory_open_after_the_vet",
+        "as_the_report_is_opened",
+        "beneath_the_store_as_the_report_is_opened",
+    ],
+)
+def test_report_writer_refuses_a_store_moved_into_the_reports_directory(
+    moment: str,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    write_paths: RepoPaths,
+    repo_paths: RepoPaths,
+    result_07_02: ProgramResult,
+    file_state: Callable[[str | Path], Any],
+) -> None:
+    """The report's store exclusion is bound to the directories the report is written through
+    (AAP 0.6.4, 0.8.3, CWE-367), and every refusal comes before the report file is truncated: a
+    store holding its own ``equivalence_report.md`` and moved into the place of the report's
+    directory once the preconditions passed is still known by its device and inode. It is
+    refused when moved while the report is rendered, or after the paths guard's vet as the
+    report's directory is opened the first or the second time, whichever walk that open belongs
+    to; moved as the report file is opened, the path walked again from ``/`` refuses it, and the
+    file the open made in the original directory is removed again. The report's directory moved
+    beneath the store as the file is opened is refused by its ancestry, and the file made there
+    is removed. Each store file keeps its bytes, so nothing was truncated."""
+    reference.install_seam(monkeypatch)
+    checkout_report = file_state(repo_paths.report_file)
+    result = _run(reference)
+    record = qualify.read_run_record(reference.run_record("capture"))
+    reports, moved = write_paths.report_file.parent, tmp_path / "reports_moved"
+    reports.mkdir(parents=True)
+    store = tmp_path / "store"
+    store.mkdir()
+    (store / "kept.csv").write_bytes(_PLANTED)
+    (store / write_paths.report_file.name).write_bytes(b"# The store's own report\n")
+    stored = {path.name: path.read_bytes() for path in store.iterdir()}
+    moves: list[str] = []
+
+    def move() -> None:
+        moves.append(moment)
+        if moment == "beneath_the_store_as_the_report_is_opened":
+            reports.rename(store / "reports")
+        else:
+            reports.rename(moved)
+            store.rename(reports)
+
+    if moment == "while_rendering":
+        render = qualify._existing_sections
+
+        def rendered_then_moved(*args: Any, **kwargs: Any) -> Any:
+            sections = render(*args, **kwargs)
+            move()
+            return sections
+
+        monkeypatch.setattr(qualify, "_existing_sections", rendered_then_moved)
+    else:
+        vet, real_open = qualify.vet_fixed_destination, os.open
+        opens_after_the_vet: list[str] = []
+        swapped_at = {
+            "at_the_first_directory_open_after_the_vet": (reports.name, 1),
+            "at_the_second_directory_open_after_the_vet": (reports.name, 2),
+        }.get(moment, (write_paths.report_file.name, 1))
+
+        def vetted(*args: Any, **kwargs: Any) -> Any:
+            checked = vet(*args, **kwargs)
+            opens_after_the_vet.append("vetted")
+            return checked
+
+        def moved_then_opened(
+            path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+        ) -> int:
+            if opens_after_the_vet and path == swapped_at[0] and dir_fd is not None:
+                opens_after_the_vet.append(path)
+                if len(opens_after_the_vet) == swapped_at[1] + 1:
+                    move()
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(qualify, "vet_fixed_destination", vetted)
+        monkeypatch.setattr(qualify.os, "open", moved_then_opened)
+
+    with pytest.raises(
+        qualify.OutputPathError, match="the report destination lies inside --external-evidence"
+    ):
+        qualify.write_qualification_report(
+            result,
+            record,
+            (reference.python_tables, result_07_02),
+            paths=write_paths,
+            references=str(reference.references),
+            external_evidence=str(store),
+        )
+
+    assert moves == [moment]
+    if moment == "beneath_the_store_as_the_report_is_opened":
+        assert {path.name: path.read_bytes() for path in store.iterdir() if path.is_file()} == (
+            stored
+        )
+        assert _entries(store) == sorted([*stored, "reports"])
+    else:
+        assert {path.name: path.read_bytes() for path in reports.iterdir()} == stored
+        assert _entries(moved) == []
+    assert file_state(repo_paths.report_file) == checkout_report
+
+
+@pytest.mark.parametrize("moment", ["after_the_walk", "after_the_create"])
+@pytest.mark.parametrize("writer", ["json", "triage"])
+def test_json_destination_and_triage_outputs_refuse_a_parent_moved_beneath_a_store(
+    writer: str, moment: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ``--json`` and triage writers decide store exclusion on the directory they create in,
+    at use time (AAP 0.4.3, 0.6.4, CWE-367): a destination directory moved beneath a protected
+    directory once the walk from ``/`` has opened it is refused by its ancestry, before the create
+    or once the file exists and before a byte is written. A file created by then is removed
+    again, so the protected directory gains no output."""
+    store = tmp_path / "store"
+    store.mkdir()
+    (store / "kept.csv").write_bytes(_PLANTED)
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    refusal = "the destination lies inside the store"
+    protected = qualify._protected_directory(store, refusal)
+    hooked = "_placed_directory" if moment == "after_the_walk" else "_create_at"
+    call = getattr(qualify, hooked)
+    moves: list[str] = []
+
+    def then_moved(*args: Any, **kwargs: Any) -> Any:
+        returned = call(*args, **kwargs)
+        if not moves:
+            destination.rename(store / destination.name)
+            moves.append(hooked)
+        return returned
+
+    monkeypatch.setattr(qualify, hooked, then_moved)
+
+    with pytest.raises(qualify.OutputPathError, match=re.escape(refusal)):
+        if writer == "json":
+            qualify._create_placed(destination / "q.json", b"{}\n", protected)
+        else:
+            qualify._create_exclusive_together(
+                destination,
+                [("recomputation_evidence.json", b"[]\n"), ("triage_findings.csv", b"x\n")],
+                protected,
+                private=True,
+            )
+
+    assert moves == [hooked]
+    assert _entries(store) == [destination.name, "kept.csv"]
+    assert (store / "kept.csv").read_bytes() == _PLANTED
 
 
 # --- Output destinations in a sandbox checkout (AAP 0.4.3, 0.6.4) --------------------------------
@@ -16699,7 +18761,8 @@ def test_private_copies_are_never_placed_inside_a_protected_directory(
 ) -> None:
     """A temporary directory that lies, links resolved, in a protected directory (the checkout or
     a reference store) is refused before anything is written there, without ``tempfile``'s write
-    probe; one outside holds the copies, which ``close`` removes (AAP 0.6.4, 0.8.3)."""
+    probe; one outside holds the copies, read through the private directory's own descriptor,
+    which ``close`` removes (AAP 0.6.4, 0.8.3)."""
     protected = tmp_path / "store"
     (protected / "below").mkdir(parents=True)
     outside = tmp_path / "outside"
@@ -16720,10 +18783,118 @@ def test_private_copies_are_never_placed_inside_a_protected_directory(
     monkeypatch.setenv("TMPDIR", str(outside))
     copies = qualify._PrivateCopies((protected,))
     copy = copies.write("external", "css_anadata.sas7bdat", b"private bytes")
-    assert copies.root.parent == outside and copy.read_bytes() == b"private bytes"
+    assert copies.location.parent == outside and copy.read_bytes() == b"private bytes"
+    assert str(copies.root).startswith("/proc/self/fd/")
+    assert os.path.samestat(os.stat(copies.root), os.stat(copies.location))
+    assert copies.location.stat().st_mode & 0o7777 == 0o700
     copies.close()
     copies.close()
     assert _entries(outside) == [] and _entries(protected) == before
+
+
+@pytest.mark.parametrize("swap", ["ancestor_renamed", "ancestor_linked_into_a_store"])
+def test_private_copies_are_held_by_descriptor_when_an_ancestor_is_swapped(
+    swap: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once made, the private copies are reached only through their directory's descriptor
+    (CWE-367): with an ancestor of the temporary directory renamed and a look-alike tree, or a
+    link into a reference store, put in its place, the export loader still reads the copies that
+    were written, the look-alike and the store are neither read nor changed, and ``close``
+    removes the copies where they now are, leaving the look-alike's entries alone."""
+    protected = tmp_path / "store"
+    protected.mkdir()
+    (protected / "kept.csv").write_bytes(_PLANTED)
+    ancestor = tmp_path / "ancestor"
+    (ancestor / "scratch").mkdir(parents=True)
+    monkeypatch.setattr(qualify.tempfile, "tempdir", str(ancestor / "scratch"))
+    data = b"PARAMCD,ATPTN\nDIABP,815\n"
+    name = f"{PROGRAM_07_02}_css_stats.csv"
+
+    copies = qualify._PrivateCopies((protected,))
+    copies.write("loader", name, data)
+    made = copies.location.name
+    ancestor.rename(tmp_path / "renamed")
+    if swap == "ancestor_renamed":
+        lookalike = ancestor / "scratch" / made / "loader"
+        lookalike.mkdir(parents=True)
+        (lookalike / name).write_bytes(_PLANTED)
+    else:
+        (protected / "scratch" / made / "loader").mkdir(parents=True)
+        ancestor.symlink_to(protected, target_is_directory=True)
+    before = _entries(protected)
+
+    loaded = qualify.sas_reference.load_sas_exports(copies.root / "loader")
+    assert (copies.root / "loader" / name).read_bytes() == data
+    frame = loaded[name]
+    assert frame is not None and frame["PARAMCD"].tolist() == ["DIABP"]
+    copies.close()
+
+    assert _entries(tmp_path / "renamed") == ["scratch"]
+    assert _entries(protected) == before
+    if swap == "ancestor_renamed":
+        assert (ancestor / "scratch" / made / "loader" / name).read_bytes() == _PLANTED
+
+
+@pytest.mark.parametrize(
+    "moment",
+    [
+        "before_the_directory_is_made",
+        "while_the_directory_is_made",
+        "between_two_copies",
+        "while_a_copy_is_written",
+    ],
+)
+def test_private_copies_refuse_a_temporary_directory_moved_beneath_a_store(
+    moment: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The temporary directory's ancestry is checked again on the descriptors about to be used
+    (CWE-367): an ancestor moved beneath a reference store after the walk from ``/`` passed it
+    carries the opened descriptors along, and is refused with the private copies' refusal.
+    Moved once the candidate is opened, nothing is made in it; moved as the private directory is
+    made, that directory is removed again; moved after a copy is written, the copies are
+    removed through the descriptors before the loader could read them, and ``close`` removes the
+    directory. The store is left with its own file and the moved tree, and no copy (AAP 0.6.4,
+    0.8.3)."""
+    store = tmp_path / "store"
+    store.mkdir()
+    (store / "kept.csv").write_bytes(_PLANTED)
+    ancestor = tmp_path / "ancestor"
+    (ancestor / "scratch").mkdir(parents=True)
+    monkeypatch.setattr(qualify.tempfile, "tempdir", str(ancestor / "scratch"))
+    data = b"PARAMCD,ATPTN\nDIABP,815\n"
+    moves: list[str] = []
+
+    def then_moved(call: Callable[..., Any]) -> Callable[..., Any]:
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            returned = call(*args, **kwargs)
+            if not moves:
+                ancestor.rename(store / "ancestor")
+                moves.append(call.__name__)
+            return returned
+
+        return wrapper
+
+    if moment == "before_the_directory_is_made":
+        monkeypatch.setattr(qualify, "_placed_directory", then_moved(qualify._placed_directory))
+    elif moment == "while_the_directory_is_made":
+        monkeypatch.setattr(qualify.os, "fchmod", then_moved(qualify.os.fchmod))
+    elif moment == "while_a_copy_is_written":
+        monkeypatch.setattr(qualify, "_write_new_file", then_moved(qualify._write_new_file))
+
+    with pytest.raises(qualify.OutputPathError, match=re.escape(_COPIES_INSIDE)):
+        copies = qualify._PrivateCopies((store,))
+        try:
+            copies.write("loader", f"{PROGRAM_07_02}_css_stats.csv", data)
+            if moment == "between_two_copies":
+                ancestor.rename(store / "ancestor")
+                moves.append("between_two_copies")
+            copies.write("loader", f"{PROGRAM_07_02}_parameter_estimates.csv", data)
+        finally:
+            copies.close()
+
+    assert len(moves) == 1
+    assert _entries(store) == ["ancestor", "ancestor/scratch", "kept.csv"]
+    assert (store / "kept.csv").read_bytes() == _PLANTED
 
 
 def _without_memory_files(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -16824,10 +18995,15 @@ def test_native_and_bridge_reads_write_no_temporary_file(
     monkeypatch.setenv("TMPDIR", str(scratch))
     made: list[object] = []
     real_mkdtemp = qualify.tempfile.mkdtemp
+    real_copies = qualify._PrivateCopies
 
     def mkdtemp(*args: Any, **kwargs: Any) -> str:
         made.append(kwargs.get("dir"))
         return real_mkdtemp(*args, **kwargs)
+
+    def private_copies(*args: Any, **kwargs: Any) -> Any:
+        made.append("qualify's private copies")
+        return real_copies(*args, **kwargs)
 
     read: list[tuple[str, str]] = []
 
@@ -16839,6 +19015,7 @@ def test_native_and_bridge_reads_write_no_temporary_file(
         return wrapper
 
     monkeypatch.setattr(qualify.tempfile, "mkdtemp", mkdtemp)
+    monkeypatch.setattr(qualify, "_PrivateCopies", private_copies)
     monkeypatch.setattr(qualify, "_read_native", recorded("native", qualify._read_native))
     for name in ("parse_log_checkpoints", "parse_glm_listing"):
         reader = getattr(qualify.sas_reference, name)
@@ -16911,7 +19088,7 @@ def test_a_native_reader_failure_is_a_tool_failure_never_an_unreadable_file(
     stated = f"cannot be read: {type(failure).__name__}: {failure}"
 
     with pytest.raises(RuntimeError, match="^the committed native file ") as caught:
-        qualify.admit_references(reference.references, external_evidence=reference.external)
+        _admit(reference)
     assert stated in str(caught.value) and caught.value.__cause__ is failure
 
     code, out, err = _cli(_reference_argv(reference), capsys)
@@ -16972,7 +19149,7 @@ def test_a_native_reader_failure_names_the_file_by_its_binding_never_its_listed_
     )
 
     with pytest.raises(RuntimeError) as caught:
-        qualify.admit_references(reference.references, external_evidence=reference.external)
+        _admit(reference)
     assert str(caught.value) == message and caught.value.__cause__ is failure
 
     code, out, err = _cli(_reference_argv(reference), capsys)
@@ -17257,13 +19434,12 @@ def test_a_failed_removal_of_the_private_copies_names_the_directory(
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     monkeypatch.setattr(qualify.tempfile, "tempdir", str(scratch))
-    real_rmtree = shutil.rmtree
 
-    def refuse(path: str | os.PathLike[str], *args: Any, **kwargs: Any) -> None:
-        raise PermissionError(13, "Permission denied", os.fspath(path))
+    def refuse(directory: int) -> None:
+        raise PermissionError(13, "Permission denied", f"/proc/self/fd/{directory}")
 
     with monkeypatch.context() as patch:
-        patch.setattr(qualify.shutil, "rmtree", refuse)
+        patch.setattr(qualify, "_remove_tree_at", refuse)
         with (
             pytest.raises(OSError) as caught,
             qualify._private_copies((tmp_path / "store",)) as copies,
@@ -17271,7 +19447,7 @@ def test_a_failed_removal_of_the_private_copies_names_the_directory(
             copies.write("loader", f"{PROGRAM_07_02}_css_stats.csv", b"private loader bytes")
     left = sorted(scratch.iterdir())
     for directory in left:
-        real_rmtree(directory)
+        shutil.rmtree(directory)
 
     assert len(left) == 1, left
     assert str(caught.value) == (
@@ -17302,10 +19478,11 @@ def test_no_usable_temporary_directory_stops_only_a_run_that_needs_copies(
     asked: list[object] = []
 
     def full(*args: Any, **kwargs: Any) -> str:
-        asked.append(kwargs.get("dir"))
+        asked.append(kwargs.get("dir", args))
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(qualify.tempfile, "mkdtemp", full)
+    monkeypatch.setattr(qualify, "_PrivateCopies", full)
     if folder == "admitted":
         argv = _reference_argv(reference)
     else:
@@ -17522,6 +19699,218 @@ def test_a_store_path_that_loops_gives_its_verdict_not_a_traceback(
     assert json.loads(target.read_text(encoding="ascii"))["row"] == row
 
 
+def _reads_of(path: Path, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The length of every ``os.read`` on the file ``path``, known by its device and inode, from
+    now until the test ends."""
+    target = os.stat(path)
+    read = os.read
+    requests: list[int] = []
+
+    def recording(descriptor: int, length: int) -> bytes:
+        info = os.fstat(descriptor)
+        if (info.st_dev, info.st_ino) == (target.st_dev, target.st_ino):
+            requests.append(length)
+        return read(descriptor, length)
+
+    monkeypatch.setattr(os, "read", recording)
+    return requests
+
+
+def test_an_oversized_manifest_is_refused_unread_with_its_verdict_not_a_traceback(
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A sparse ``manifest.json`` one byte past the cap of a JSON document is refused from its
+    size before any byte of it is read: BLOCKED (row 1) and exit 2 with its reason, nothing on
+    stderr, never a ``MemoryError`` traceback (AAP 0.6.4). The run is not authorized, because
+    authorizing reads the manifest; the refusal comes before any authorization."""
+    reference.install_seam(monkeypatch)
+    manifest = reference.references / "manifest.json"
+    os.truncate(manifest, qualify._JSON_READ_LIMIT + 1)
+    reads = _reads_of(manifest, monkeypatch)
+
+    code = cli.main(["qualify", *_reference_argv(reference)])
+    captured = capsys.readouterr()
+    out, err = captured.out.splitlines(), captured.err.splitlines()
+
+    assert code == 2 and out[1].startswith("verdict: BLOCKED"), "\n".join(out + err)
+    assert "reason: blocked: manifest.json is larger than the 64 MiB limit of a json file" in out
+    assert _errors(err) == [] and reads == []
+
+
+@pytest.mark.parametrize(
+    ("run", "role", "file_format", "row", "phrase"),
+    [
+        pytest.param(
+            "final", "summary_sums", "hex16", "3", "lists is not of its listed size", id="committed"
+        ),
+        pytest.param(
+            "final",
+            "css_anadata",
+            "sas7bdat",
+            "5",
+            "the external final css_anadata sas7bdat file is not of its listed size",
+            id="external",
+        ),
+    ],
+)
+def test_a_listed_file_of_another_size_is_refused_unread(
+    run: str,
+    role: str,
+    file_format: str,
+    row: str,
+    phrase: str,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A listed file whose size is not the bytes its manifest entry or index row lists is refused
+    from its ``fstat`` size before any byte of it is read: BLOCKED with its store's row, 3 for the
+    golden folder and 5 for the external store. The file is sparse and one byte past its class
+    cap, so a read would have been refused for its size instead (AAP 0.6.4)."""
+    reference.install_seam(monkeypatch)
+    path = reference.path(reference.row(run, role, file_format))
+    os.truncate(path, qualify._READ_LIMITS[file_format] + 1)
+    reads = _reads_of(path, monkeypatch)
+
+    result = _run(reference)
+
+    _assert_outcome(result, _BLOCKED, _STOP, row=row, phrase=phrase)
+    assert reads == []
+
+
+@pytest.mark.parametrize(
+    ("spare", "row"),
+    [
+        pytest.param(0, "1", id="at_the_manifest_size"),
+        pytest.param(1, "3", id="one_byte_more"),
+    ],
+)
+def test_an_admission_reads_no_more_than_its_read_budget(
+    spare: int, row: str, reference: ReferenceFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every read of one admission draws on one budget, and no read may take more than what
+    remains, the one byte past a file's end that would show it grew included. With the budget at
+    the manifest's own size the manifest is refused, BLOCKED (row 1); with one byte more the
+    manifest is read and the first listed file, which would pass the budget, is refused unread,
+    BLOCKED (row 3). Either reason names the budget (AAP 0.6.4)."""
+    reference.install_seam(monkeypatch)
+    budget = (reference.references / "manifest.json").stat().st_size + spare
+    monkeypatch.setattr(qualify, "_ADMISSION_READ_BUDGET", budget)
+
+    result = _run(reference)
+
+    _assert_outcome(result, _BLOCKED, _STOP, row=row, phrase="that one admission may read in all")
+
+
+@pytest.mark.parametrize(
+    "alter",
+    [
+        pytest.param(lambda chunk, length: chunk or b"\0" * length, id="grows"),
+        pytest.param(lambda chunk, length: chunk[:-1], id="shrinks"),
+    ],
+)
+def test_reads_that_fail_late_draw_on_the_read_budget(
+    alter: Callable[[bytes, int], bytes],
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """A read refused after it has read draws on the admission's budget as a read that succeeds
+    does, and is never refunded. Every file of both stores but the manifest keeps growing, or
+    loses the last byte of each chunk, while it is read, so each listed file is refused late as
+    not of its listed size; once those reads have used the budget, set at half of what the
+    committed files would take, the later files are refused unread. The bytes read from those
+    files never pass what the manifest leaves of the budget, and the run is BLOCKED (row 3) with
+    exit 2, its reasons and no traceback (AAP 0.6.4)."""
+    reference.install_seam(monkeypatch)
+    manifest = reference.references / "manifest.json"
+    committed = [entry["bytes"] for entry in reference.manifest["files"] if entry["committed"]]
+    budget = manifest.stat().st_size + 1 + sum(size + 1 for size in committed) // 2
+    monkeypatch.setattr(qualify, "_ADMISSION_READ_BUDGET", budget)
+    files = [
+        path
+        for store in (reference.references, reference.external)
+        for path in store.rglob("*")
+        if path.is_file() and path != manifest
+    ]
+    altered = {(info.st_dev, info.st_ino) for info in map(os.stat, files)}
+    read = os.read
+    taken: list[int] = []
+
+    def late(descriptor: int, length: int) -> bytes:
+        chunk = read(descriptor, length)
+        info = os.fstat(descriptor)
+        if (info.st_dev, info.st_ino) in altered:
+            chunk = alter(chunk, length)
+            taken.append(len(chunk))
+        return chunk
+
+    monkeypatch.setattr(os, "read", late)
+    target = tmp_path / "q.json"
+
+    code, out, err = _cli([*_reference_argv(reference), "--json", str(target)], capsys)
+
+    shown = "\n".join(out + err)
+    assert code == 2 and out[1].startswith("verdict: BLOCKED") and _errors(err) == [], shown
+    assert json.loads(target.read_text(encoding="ascii"))["row"] == "3", shown
+    assert any("is not of its listed size" in line for line in out), shown
+    assert any("that one admission may read in all" in line for line in out), shown
+    limit = budget - manifest.stat().st_size
+    assert 0 < sum(taken) <= limit, f"{sum(taken)} bytes read where {limit} remained"
+
+
+def _nested(fixture: ReferenceFixture, levels: int) -> None:
+    """Empty directories ``levels`` deep below the golden folder."""
+    fixture.references.joinpath(*["nested"] * levels).mkdir(parents=True)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "verdict", "exit_code"),
+    [
+        pytest.param(
+            lambda fixture, patch: patch.setattr(qualify, "_INVENTORY_ENTRIES", 3),
+            _BLOCKED,
+            _STOP,
+            id="entries_past_the_budget",
+        ),
+        pytest.param(
+            lambda fixture, patch: _nested(fixture, qualify._INVENTORY_DEPTH + 1),
+            _BLOCKED,
+            _STOP,
+            id="one_level_past_the_depth",
+        ),
+        pytest.param(
+            lambda fixture, patch: _nested(fixture, qualify._INVENTORY_DEPTH),
+            _EXACT,
+            _PASS,
+            id="at_the_depth",
+        ),
+    ],
+)
+def test_the_golden_folder_inventory_is_bounded(
+    mutate: Callable[[ReferenceFixture, pytest.MonkeyPatch], None],
+    verdict: str,
+    exit_code: int,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The golden folder's inventory stops once it enumerates more entries than its budget or
+    meets a directory more levels below the folder than its depth: BLOCKED (row 5) with a reason
+    naming the budgets and no entry. Directories exactly at the depth are inventoried, and the
+    nominal folder then still gives EXACT PASS (AAP 0.5.8, 0.6.4)."""
+    reference.install_seam(monkeypatch)
+    mutate(reference, monkeypatch)
+
+    result = _run(reference)
+
+    if verdict == _BLOCKED:
+        _assert_outcome(result, verdict, exit_code, row="5", phrase="so it is not inventoried")
+    else:
+        _assert_outcome(result, verdict, exit_code, row="13")
+
+
 def test_a_run_record_path_that_loops_is_a_run_record_error(tmp_path: Path) -> None:
     """A run-record path that is a symlink loop is refused as unreadable, a ``ValueError`` that
     ``--report`` turns into one stderr line and exit 2, never a ``RuntimeError`` (AAP 0.8.3)."""
@@ -17532,10 +19921,30 @@ def test_a_run_record_path_that_loops_is_a_run_record_error(tmp_path: Path) -> N
         qualify.read_run_record(loop)
 
 
+def test_an_oversized_run_record_is_refused_unread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sparse run record one byte past the cap of a JSON document is refused from its size
+    before any byte of it is read, a ``ValueError`` naming the run record that ``--report`` turns
+    into one stderr line and exit 2 (AAP 0.6.4, 0.8.3)."""
+    record = tmp_path / "run_record.json"
+    record.write_bytes(b"{}")
+    os.truncate(record, qualify._JSON_READ_LIMIT + 1)
+    reads = _reads_of(record, monkeypatch)
+
+    with pytest.raises(
+        ValueError,
+        match=r"^the run record cannot be read: it is larger than the 64 MiB limit of a json file$",
+    ):
+        qualify.read_run_record(record)
+    assert reads == []
+
+
 @pytest.mark.parametrize(
     ("make", "name"),
     [
         pytest.param(lambda text: OSError(5, text), "OSError", id="io"),
+        pytest.param(MemoryError, "MemoryError", id="memory"),
         pytest.param(ValueError, "ValueError", id="parser"),
         pytest.param(OverflowError, "OverflowError", id="number"),
         pytest.param(RuntimeError, "RuntimeError", id="path"),
@@ -17554,8 +19963,8 @@ def test_an_error_no_step_translates_is_one_redacted_stderr_line(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """An I/O, path or parser error that escapes every step ends ``qualify`` with exactly one
-    stderr line, the local home redacted, and exit 2 (AAP 0.6.4)."""
+    """An I/O, path, parser or memory error that escapes every step ends ``qualify`` with exactly
+    one stderr line, the local home redacted, and exit 2, never a traceback (AAP 0.6.4)."""
     reference.install_seam(monkeypatch)
     home = os.path.expanduser("~")
     error = make(f"a step failed in {home}/wpct-work")
@@ -17619,11 +20028,13 @@ def test_sas_boundary_in_a_fresh_interpreter(
 
 
 def test_oda_driver_reaches_qualify_only_through_its_declared_api(repo_paths: RepoPaths) -> None:
-    """The ODA driver, read as text and never imported, names no qualify attribute outside
-    ``qualify.__all__`` but the native seam ``_read_native``, the one seam tests replace, which the
-    driver therefore looks up at each call (AAP 0.4.3, 0.6.3, 0.8.4). Code and docstrings alike,
-    every check, parser, git helper and value it shares with qualify is a declared one, reached
-    as ``qualify.<name>`` after ``from wpct import qualify``."""
+    """A static source guard over the ODA driver's text, read and never imported (AAP 0.4.3, 0.6.3,
+    0.8.4): every attribute the text names as ``qualify.<name>``, in code, comments and docstrings
+    alike, is in ``qualify.__all__``, except one private name it must name, the native seam
+    ``_read_native``. The text also spells none of ``from wpct.qualify import``,
+    ``import wpct.qualify`` or ``getattr(qualify``, which could reach an attribute that scan does
+    not see. Running nothing, the guard shows neither when an attribute is looked up nor that
+    ``qualify`` is bound by ``from wpct import qualify``."""
     driver = repo_paths.project_dir / "reference" / "sas_capture" / "oda_driver.py"
     source = driver.read_text(encoding="utf-8")
     used = set(re.findall(r"\bqualify\.([A-Za-z_][A-Za-z0-9_]*)", source))
@@ -19635,6 +22046,132 @@ def test_redaction_replaces_a_value_only_where_it_stands_whole(
     assert qualify.consistent_substitution(redacted, text)
 
 
+_FOUR_TOKENS = "".join(qualify.REDACTION_TOKENS)
+
+
+@pytest.mark.parametrize(
+    ("committed", "raw", "expected"),
+    [
+        pytest.param(
+            "NOTE: <HOME>/a.sas\nNOTE: <HOME>/b.sas\n",
+            "NOTE: /home/synthetic/a.sas\nNOTE: /home/synthetic/b.sas\n",
+            True,
+            id="token_used_twice_with_one_value",
+        ),
+        pytest.param(
+            "NOTE: <HOME>/a.sas\nNOTE: <HOME>/b.sas\n",
+            "NOTE: /home/synthetic/a.sas\nNOTE: /home/other/b.sas\n",
+            False,
+            id="one_token_with_two_values",
+        ),
+        pytest.param(
+            "NOTE: <HOME>/a.sas\nNOTE: <HOME>/b.sas\n",
+            "NOTE: /home/synthetic/a.sas\nNOTE: /home/synthetic/c.sas\n",
+            False,
+            id="raw_differs_outside_the_tokens",
+        ),
+        pytest.param("NOTE: no token\n", "NOTE: no token\n", True, id="no_token"),
+        pytest.param("<HOME>/a", "/home/synthetic/a\nmore", False, id="raw_has_an_extra_line"),
+        pytest.param(
+            "Owner Name=<SODA_USER>\r\n<WORK_ROOT>/a1\r\n",
+            "Owner Name=synthetic-user\r\n/srv/wpct-oda-synthetic/a1\r\n",
+            True,
+            id="crlf_lines",
+        ),
+        pytest.param(
+            "<WORK_ROOT>/a1\nend\n",
+            "/srv/wpct-oda-synthetic/a1\r\nend\n",
+            False,
+            id="crlf_in_the_raw_copy_alone",
+        ),
+        pytest.param(
+            "path <HOME>/a1\n", "path /home\n/synthetic/a1\n", False, id="line_feed_inside_a_token"
+        ),
+        pytest.param("user [<SODA_USER>]", "user []", False, id="empty_value"),
+        pytest.param(
+            "<WORK_ROOT><SODA_USER>/<SODA_USER>.log",
+            "/srv/wpct-oda-synthetic/synthetic-user/synthetic-user.log",
+            True,
+            id="adjacent_tokens",
+        ),
+        pytest.param(
+            "<WORK_ROOT><SODA_USER>/<SODA_USER>.log",
+            "/srv/wpct-oda-synthetic/synthetic-user/synthetic-usr.log",
+            False,
+            id="adjacent_tokens_inconsistent",
+        ),
+        pytest.param(
+            f"{_FOUR_TOKENS}|<HOME>\nuser <SODA_USER>\n",
+            "uabc|c\nuser u\n",
+            True,
+            id="four_adjacent_tokens_pinned_by_other_lines",
+        ),
+        pytest.param(
+            "<HOME>",
+            "/" + "h" * (qualify._SUBSTITUTION_MAX_VALUE - 1),
+            True,
+            id="value_at_its_length_bound",
+        ),
+        pytest.param(
+            "<HOME>",
+            "/" + "h" * qualify._SUBSTITUTION_MAX_VALUE,
+            False,
+            id="value_beyond_its_length_bound",
+        ),
+    ],
+)
+def test_consistent_substitution_binds_each_token_to_one_string(
+    committed: str, raw: str, expected: bool
+) -> None:
+    """The raw copy is the committed text with each token replaced by one non-empty string without
+    a line feed, the same at every occurrence, and the text around the tokens kept exactly (AAP
+    0.5.8); a token stands for at most ``_SUBSTITUTION_MAX_VALUE`` characters."""
+    assert qualify.consistent_substitution(committed, raw) is expected
+
+
+@pytest.mark.parametrize(
+    ("committed", "raw"),
+    [
+        pytest.param(
+            f"{_FOUR_TOKENS}|{_FOUR_TOKENS}",
+            "a" * 3000 + "|" + "a" * 2999 + "b",
+            id="late_token_mismatch",
+        ),
+        pytest.param(_FOUR_TOKENS * 8 + "!", "a" * 3000 + "?", id="late_literal_mismatch"),
+    ],
+)
+def test_consistent_substitution_refuses_an_ambiguous_text_quickly(
+    committed: str, raw: str
+) -> None:
+    """Adjacent tokens whose raw copy fails only at its end: a backtracking match would try every
+    split of the raw text among the tokens, a search that grows with the fourth power of its
+    length (CWE-1333); the bounded match answers no at once or at its work bound."""
+    with _unblocked(10):
+        assert not qualify.consistent_substitution(committed, raw)
+
+
+@pytest.mark.parametrize(
+    ("bound", "value"),
+    [
+        pytest.param("_SUBSTITUTION_MAX_TEXT", 16, id="text_length"),
+        pytest.param("_SUBSTITUTION_MAX_STEPS", 4, id="steps"),
+        pytest.param("_SUBSTITUTION_MAX_CHARACTERS", 16, id="characters"),
+    ],
+)
+def test_consistent_substitution_refuses_a_check_beyond_its_bounds(
+    bound: str, value: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A consistent pair is refused, with False and no exception, once one bound of the check is
+    lower than the pair needs: the text length, the steps taken or the characters compared."""
+    committed = "NOTE: <HOME>/a.sas by <SODA_USER>\nNOTE: <HOME>/b.sas\n"
+    raw = _substitute(committed)
+    assert qualify.consistent_substitution(committed, raw)
+
+    monkeypatch.setattr(qualify, bound, value)
+
+    assert not qualify.consistent_substitution(committed, raw)
+
+
 @pytest.mark.parametrize(
     ("root", "sibling"),
     [
@@ -20817,6 +23354,240 @@ def test_a_run_record_holding_a_subject_value_stops_before_any_output(
     assert file_state(repo_paths.report_file) == checkout_report
 
 
+@pytest.mark.parametrize(
+    "field",
+    [
+        pytest.param(("gate", "reason"), id="gate_reason"),
+        pytest.param(("probe", "error"), id="probe_error"),
+        pytest.param(("closeout", "reason"), id="closeout_reason"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("gate", "closeout", "empty_references"),
+    [
+        pytest.param("blocked", None, False, id="gate_blocked"),
+        pytest.param("capture", "blocked", False, id="closeout_blocked"),
+        pytest.param("capture", "blocked", True, id="blocked_form_empty_references"),
+    ],
+)
+def test_a_row_0_run_record_holding_a_subject_value_stops_before_any_output(
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    write_paths: RepoPaths,
+    repo_paths: RepoPaths,
+    file_state: Callable[[str | Path], Any],
+    tmp_path: Path,
+    gate: str,
+    closeout: str | None,
+    empty_references: bool,
+    field: tuple[str, str],
+) -> None:
+    """A run record that decides row 0 opens no reference and no store is read, yet a subject
+    value of the in-memory Python outcome anywhere in its text, inside a longer word included,
+    makes it invalid (AAP 0.8.3): with the gate or the close-out blocked, and on the BLOCKED
+    form's empty references, the run ends with one stderr line and exit 2 before stdout,
+    ``--json`` or the report is written. Nothing asserted here can show the value."""
+    path = reference.run_record(gate, closeout=closeout)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    section, key = field
+    record[section][key] = f"synthetic run record: blocked at {min(_subject_values(reference))}0"
+    path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if empty_references:
+        empty = tmp_path / "empty-references"
+        empty.mkdir()
+        argv = ["--program", PROGRAM_07_02, "--references", str(empty)]
+    else:
+        argv = _reference_argv(reference)
+    target = tmp_path / "qualify.json"
+    checkout_report = file_state(repo_paths.report_file)
+    monkeypatch.setattr(qualify, "RepoPaths", SimpleNamespace(checkout=lambda: write_paths))
+    monkeypatch.setattr(qualify, "run_python", lambda _paths: (reference.python_tables, None))
+
+    code, out, err = _cli(
+        [*argv, "--json", str(target), "--report", "--run-record", str(path)], capsys
+    )
+
+    refused = _errors(err) == [
+        (
+            "python -m wpct qualify: error: invalid run record: a string holds a secret or a "
+            "subject value"
+        )
+    ]
+    assert (code, len(out), refused) == (2, 0, True)
+    assert not target.exists()
+    assert not write_paths.report_file.exists()
+    assert file_state(repo_paths.report_file) == checkout_report
+
+
+def test_recorded_paths_reach_every_output_by_their_role_tokens(
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    write_paths: RepoPaths,
+    tmp_path: Path,
+) -> None:
+    """A run record's local home, work root and SAS OnDemand home reach stdout, ``--json`` and
+    the report by their tokens, whatever the run-record writer left (AAP 0.5.8): in a row-0
+    reason, the probe error, a drift command's arguments and its summary line."""
+    home = "/home/synthetic-q35"
+    work_root = f"{home}/wpct-oda-c35"
+    session = "/home/u7654321"
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("WPCT_ODA_WORK", work_root)
+    path = reference.run_record("blocked")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["gate"]["reason"] = (
+        f"synthetic run record: blocked in {session}/wpct-oda-c35/attempt-1 and "
+        f"{work_root}/attempt-1"
+    )
+    record["probe"].update(status="failed", error=f"synthetic probe error: {home}/.authinfo")
+    record["baseline"][0].update(
+        argv=[f"{home}/.venvs/wpct/bin/python", "-m", "wpct", "reproduce"],
+        summary=[f"synthetic summary under {work_root}"],
+    )
+    path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    target = tmp_path / "qualify.json"
+    monkeypatch.setattr(qualify, "RepoPaths", SimpleNamespace(checkout=lambda: write_paths))
+
+    code, out, err = _cli(
+        [*_reference_argv(reference), "--json", str(target), "--report", "--run-record", str(path)],
+        capsys,
+    )
+
+    assert (code, _errors(err)) == (2, []), "\n".join(out + err)
+    reason = (
+        "the run record's gate decided blocked: synthetic run record: blocked in "
+        "<ODA_HOME>/wpct-oda-c35/attempt-1 and <WORK_ROOT>/attempt-1"
+    )
+    assert f"reason: blocked: {reason}" in out, out
+    payload = _strict_json(target.read_bytes())
+    assert payload["reasons"][0]["text"] == reason
+    details = {criterion["name"]: criterion["detail"] for criterion in payload["criteria"]}
+    assert details["Step-0 probe result with the SAS release"] == (
+        "probe failed: synthetic probe error: <HOME>/.authinfo"
+    )
+    assert "synthetic summary under <WORK_ROOT>" in details["No drift before changes"]
+    text = write_paths.report_file.read_text(encoding="utf-8")
+    for shown in (
+        "\\<ODA\\_HOME\\>/wpct-oda-c35/attempt-1 and \\<WORK\\_ROOT\\>/attempt-1",
+        "synthetic probe error: \\<HOME\\>/.authinfo",
+        "`<HOME>/.venvs/wpct/bin/python -m wpct reproduce`",
+        "synthetic summary under \\<WORK\\_ROOT\\>",
+    ):
+        assert shown in text, shown
+    for output in ("\n".join(out), target.read_text(encoding="ascii"), text):
+        assert home not in output and session not in output
+
+
+@pytest.mark.parametrize(
+    ("gate", "reason"),
+    [
+        pytest.param(
+            "blocked",
+            "the run record's gate decided blocked: synthetic gate reason: blocked in "
+            "<ODA_HOME>/wpct-oda-c35/attempt-1",
+            id="gate_blocked",
+        ),
+        pytest.param(
+            "capture",
+            "the run record's close-out decided blocked: synthetic close-out reason: blocked "
+            "under <WORK_ROOT>/attempt-2",
+            id="closeout_blocked",
+        ),
+    ],
+)
+def test_a_caller_built_run_record_reaches_every_output_by_its_role_tokens(
+    gate: str,
+    reason: str,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    write_paths: RepoPaths,
+    repo_paths: RepoPaths,
+    result_07_02: ProgramResult,
+    file_state: Callable[[str | Path], Any],
+) -> None:
+    """A run record built as ``RunRecord(data)``, never read through ``read_run_record``, reaches
+    the row-0 reason, the criteria, the ``--json`` payload and the report of ``run_qualification``
+    and ``write_qualification_report`` as validation returns it: its local home, work root and SAS
+    OnDemand home by their tokens (AAP 0.5.8, 0.8.3). Its redacted copy equals the record
+    ``read_run_record`` gives for the same data, which validates again unchanged, and both give
+    the same result and the same report bytes."""
+    home = "/home/synthetic-q35"
+    work_root = f"{home}/wpct-oda-c35"
+    session = "/home/u7654321"
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("WPCT_ODA_WORK", work_root)
+    checkout_report = file_state(repo_paths.report_file)
+    path = reference.run_record(gate, closeout="blocked")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["gate"]["reason"] = f"synthetic gate reason: blocked in {session}/wpct-oda-c35/attempt-1"
+    data["closeout"]["reason"] = f"synthetic close-out reason: blocked under {work_root}/attempt-2"
+    data["probe"].update(status="failed", error=f"synthetic probe error: {home}/.authinfo")
+    data["baseline"][0].update(
+        argv=[f"{home}/.venvs/wpct/bin/python", "-m", "wpct", "reproduce"],
+        summary=[f"synthetic summary under {work_root} and {session}"],
+    )
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    built = qualify.RunRecord(data)
+    read = qualify.read_run_record(path)
+    assert dict(qualify._redacted_record(read).data) == dict(read.data)
+    assert dict(qualify._redacted_record(built).data) == dict(read.data)
+
+    outputs = []
+    for record in (built, read):
+        result = qualify.run_qualification(
+            reference.references,
+            reference.python_tables,
+            None,
+            external_evidence=reference.external,
+            run_record=record,
+        )
+        _assert_outcome(result, _BLOCKED, _STOP, row="0")
+        assert result.run_record_problem is None
+        qualify.write_qualification_report(
+            result,
+            record,
+            (reference.python_tables, result_07_02),
+            paths=write_paths,
+            references=str(reference.references),
+            external_evidence=str(reference.external),
+        )
+        outputs.append(
+            (result, qualify._json_payload(result), write_paths.report_file.read_text("utf-8"))
+        )
+
+    (result, payload, text), (_read_result, read_payload, read_text) = outputs
+    assert (payload, text) == (read_payload, read_text)
+    assert result.reasons[0].text == reason
+    details = {criterion.name: criterion.detail for criterion in result.criteria}
+    assert details["Step-0 probe result with the SAS release"] == (
+        "probe failed: synthetic probe error: <HOME>/.authinfo"
+    )
+    assert "synthetic summary under <WORK_ROOT> and <ODA_HOME>" in details["No drift before changes"]
+    shown = _strict_json(payload)
+    assert shown["reasons"][0]["text"] == reason
+    assert {item["name"]: item["detail"] for item in shown["criteria"]} == details
+    for escaped in (
+        "synthetic gate reason: blocked in \\<ODA\\_HOME\\>/wpct-oda-c35/attempt-1",
+        "synthetic close-out reason: blocked under \\<WORK\\_ROOT\\>/attempt-2",
+        "synthetic probe error: \\<HOME\\>/.authinfo",
+        "`<HOME>/.venvs/wpct/bin/python -m wpct reproduce`",
+        "synthetic summary under \\<WORK\\_ROOT\\> and \\<ODA\\_HOME\\>",
+    ):
+        assert escaped in text, escaped
+    recorded = "\n".join(
+        [
+            *(item.text for item in result.reasons),
+            *(criterion.detail for criterion in result.criteria),
+            payload.decode("ascii"),
+            text,
+        ]
+    )
+    assert home not in recorded and session not in recorded
+    assert file_state(repo_paths.report_file) == checkout_report
+
+
 def test_each_stdout_value_stays_on_its_key_line(
     reference: ReferenceFixture,
     monkeypatch: pytest.MonkeyPatch,
@@ -21002,7 +23773,9 @@ def test_protected_value_forms_are_every_byte_form(value: str, forms: set[bytes]
         pytest.param(
             '"cause": "01-701-\\u00c41015"', (), (_UTF8_SUBJECT,), True, id="subject_json_escape"
         ),
-        pytest.param("WARNING: naming 01-701-1015", (), (_UTF8_SUBJECT,), False, id="other_value"),
+        pytest.param(
+            "WARNING: naming SYNTHETIC-SUBJECT-0002", (), (_UTF8_SUBJECT,), False, id="other_value"
+        ),
         pytest.param(
             "login synthetic-\u00c3\u00a9-q14 refused",
             (_UTF8_USER,),
@@ -21022,6 +23795,56 @@ def test_a_protected_value_is_held_in_any_byte_form(
     the Latin-1 view of a UTF-8 line, and a secret value in any byte form where it stands as a
     whole token (AAP 0.5.8, 0.6.4)."""
     assert qualify.holds_protected_value(data, secrets=secrets, subjects=subjects) is held
+
+
+#: The files this work delivers, relative to the checkout, that the identifier-literal scan reads
+#: (AAP 0.5.8, 0.10.2). The ODA driver and its pin file exist on the capture branch only, so they
+#: are read where they exist (AAP 0.10.1).
+_DELIVERED_FILES = (
+    "python/wpct/wpct/qualify.py",
+    "python/wpct/wpct/__main__.py",
+    "python/wpct/tests/test_qualify.py",
+    _LAUNCHER_RELATIVE,
+    _RUNBOOK_RELATIVE,
+    REPORT_RELATIVE.as_posix(),
+)
+_CAPTURE_BRANCH_FILES = (
+    "python/wpct/reference/sas_capture/oda_driver.py",
+    "python/wpct/reference/sas_capture/requirements-sas.txt",
+)
+#: Where the RUNBOOK text this work delivers starts. The work appends sections 10 and 11 only;
+#: the sentences before them, one of which names the study, are not its to edit (AAP 0.10.1).
+_RUNBOOK_APPENDED = b"\n### 10. "
+
+
+def test_no_delivered_file_holds_a_subject_identifier_literal(repo_paths: RepoPaths) -> None:
+    """No file this work delivers holds a ``STUDYID`` or ``USUBJID`` value of either pinned ADVS
+    input. The values are read at run time through the production XPT reader, so none is ever
+    written into this module, and a failure names each file with its count of occurrences, never a
+    value (AAP 0.5.8, 0.10.2)."""
+    found: dict[str, set[bytes]] = {"STUDYID": set(), "USUBJID": set()}
+    for program in (PROGRAM_07_02, schemas.PROGRAM_07_07):
+        frame, _metadata = xpt_reader.read_xpt(repo_paths.input_xpt(program), program)
+        for column, column_values in found.items():
+            column_values.update(
+                value.encode("utf-8") for value in frame[column] if isinstance(value, str) and value
+            )
+    read = {column: len(column_values) for column, column_values in found.items()}
+    assert all(read.values()), f"distinct values read from the pinned inputs: {read}"
+    values = set().union(*found.values())
+    root = repo_paths.repo_root
+    present = [relative for relative in _CAPTURE_BRANCH_FILES if (root / relative).exists()]
+    held: dict[str, int] = {}
+    for relative in (*_DELIVERED_FILES, *present):
+        data = (root / relative).read_bytes()
+        if relative == _RUNBOOK_RELATIVE:
+            start = data.find(_RUNBOOK_APPENDED)
+            assert start >= 0, f"{relative} has no section 10 heading"
+            data = data[start:]
+        count = sum(data.count(value) for value in values)
+        if count:
+            held[relative] = count
+    assert held == {}, f"files holding a pinned STUDYID or USUBJID value, with counts: {held}"
 
 
 def _utf8_subject(monkeypatch: pytest.MonkeyPatch) -> str:
@@ -21141,6 +23964,165 @@ def test_no_text_of_a_file_failing_the_subject_scan_is_shown(
     assert code == _STOP, "\n".join(out + err)
     shown = [section, *(reason.text for reason in result.reasons), *out, *err]
     assert not [text for text in shown if hidden in text]
+
+
+_NATIVE_TEXT_SCAN = (
+    "the committed file's decoded character data fails the subject scan its index row records "
+    "as passed"
+)
+
+
+@pytest.mark.parametrize(
+    ("protect", "column"),
+    [
+        pytest.param(_utf8_subject, "AVISIT", id="subject_value"),
+        pytest.param(_utf8_user, "trtp_short", id="secret_value"),
+    ],
+)
+def test_a_protected_value_in_decoded_native_text_is_not_shown(
+    protect: Callable[[pytest.MonkeyPatch], str],
+    column: str,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    write_paths: RepoPaths,
+) -> None:
+    """A committed native file that holds a non-ASCII subject identifier or ``SODA_USER`` value
+    only in a decoded non-key character cell, as a compressed file does, with neither its bytes nor
+    its HEX16 file carrying it, fails the subject scan: BLOCKED, row 5 naming the binding, and the
+    report section, stdout and ``--json`` never show the value or the Latin-1 characters its bytes
+    read as (AAP 0.5.8, 0.6.4, 0.7.3)."""
+    reference.install_seam(monkeypatch)
+    value = protect(monkeypatch)
+    viewed = value.encode("utf-8").decode("latin-1")
+
+    def plant(native: _Native) -> None:
+        native.frame[column] = [f"synthetic {value}", *native.frame[column].iloc[1:]]
+
+    reference.set_native("final", "css_stats", plant)
+    target = tmp_path / "result.json"
+
+    result = _run(reference)
+    code, out, err = _cli([*_reference_argv(reference), "--json", str(target)], capsys)
+
+    phrase = f"final css_stats sas7bdat: {_NATIVE_TEXT_SCAN}"
+    _assert_outcome(result, _BLOCKED, _STOP, row="5", phrase=phrase)
+    assert code == _STOP, "\n".join(out + err)
+    assert f"reason: blocked: {phrase}" in out, "\n".join(out)
+    section = qualify._qualification_section(result, None, None, [], write_paths, "references")
+    payload = json.loads(target.read_text(encoding="ascii"))
+    assert any(reason["text"] == phrase for reason in payload["reasons"])
+    shown = [
+        section,
+        json.dumps(payload, ensure_ascii=False),
+        *(reason.text for reason in result.reasons),
+        *out,
+        *err,
+    ]
+    assert not [text for text in shown if value in text or viewed in text]
+
+
+_SAMPLE_KEY = "PARAMCD=DIABP ATPTN=815 AVISITN=2 TRTPN=0"
+
+
+@pytest.mark.parametrize(
+    ("quantity_id", "first", "differing", "secrets", "subjects", "cell"),
+    [
+        pytest.param(
+            "css_stats.rows",
+            (_SAMPLE_KEY, f"synthetic {_UTF8_SUBJECT}", None),
+            None,
+            (),
+            (_UTF8_SUBJECT,),
+            f"first key {_SAMPLE_KEY}: {_WITHHELD_TEXT}",
+            id="subject_value_in_a_value",
+        ),
+        pytest.param(
+            "css_stats.rows",
+            (_SAMPLE_KEY, f"synthetic {_UTF8_SUBJECT.encode('utf-8').decode('latin-1')}", None),
+            None,
+            (),
+            (_UTF8_SUBJECT,),
+            f"first key {_SAMPLE_KEY}: {_WITHHELD_TEXT}",
+            id="subject_value_as_its_latin1_view",
+        ),
+        pytest.param(
+            "css_stats.rows",
+            (f"PARAMCD={_UTF8_USER} ATPTN=815", "synthetic label", None),
+            None,
+            (_UTF8_USER,),
+            (),
+            f"first key {_WITHHELD_TEXT}: synthetic label",
+            id="secret_value_in_a_key",
+        ),
+        pytest.param(
+            "css_stats.mean",
+            (_SAMPLE_KEY, "1.5", "3ff8000000000000"),
+            (f"{_SAMPLE_KEY} USUBJID={_UTF8_SUBJECT}", "2.5", "4004000000000000"),
+            (),
+            (_UTF8_SUBJECT,),
+            f"first key {_SAMPLE_KEY}: 1.5 (HEX16 3ff8000000000000); first differing "
+            f"{_WITHHELD_TEXT}: 2.5 (HEX16 4004000000000000)",
+            id="subject_value_in_a_differing_key",
+        ),
+        pytest.param(
+            "css_stats.rows",
+            (_SAMPLE_KEY, "synthetic label", None),
+            None,
+            (_UTF8_USER,),
+            (_UTF8_SUBJECT,),
+            f"first key {_SAMPLE_KEY}: synthetic label",
+            id="nothing_protected",
+        ),
+    ],
+)
+def test_a_sample_holding_a_protected_value_is_withheld_where_shown(
+    quantity_id: str,
+    first: tuple[str, str, str | None],
+    differing: tuple[str, str, str | None] | None,
+    secrets: tuple[str, ...],
+    subjects: tuple[str, ...],
+    cell: str,
+) -> None:
+    """The coverage map's SAS value cell checks each aggregate sample again where it is shown: a
+    key or a decoded value that holds a secret value or a subject value in any byte form stands as
+    a note, and the rest of the sample is shown as it is (AAP 0.5.8, 0.7.3)."""
+    entry = qualify._ENTRY_BY_ID[quantity_id]
+    quantity = qualify.QuantityResult(
+        entry.quantity_id,
+        entry.report_id,
+        True,
+        None,
+        60,
+        matched=60,
+        differing=0 if differing is None else 1,
+        first_key_value=first,
+        first_differing_value=differing,
+    )
+    result = qualify.QualificationResult(
+        verdict=_EXACT if differing is None else _NUMERIC,
+        exit_code=_PASS if differing is None else _FAIL,
+        row="13" if differing is None else "10",
+        reasons=(),
+        quantities=(quantity,),
+        totals=qualify.Totals(60, 60, quantity.differing, 0, None),
+        release=None,
+        bridge=None,
+        references_label="none admitted",
+        tolerance_result=None,
+        criteria=(),
+        protected=qualify.ProtectedValues.of(secrets, subjects),
+    )
+
+    shown = qualify._sas_value_cell(entry, quantity, result)
+
+    assert shown == qualify._md(cell)
+    assert not [
+        value
+        for value in (*secrets, *subjects)
+        if value in shown or value.encode("utf-8").decode("latin-1") in shown
+    ]
 
 
 def test_a_path_holding_a_secret_value_is_not_shown(
@@ -23067,7 +26049,9 @@ for name, case in json.loads(sys.argv[3]).items():
     os.mkdir(os.path.join(root_path, "capture-01"), 0o700)
     with driver._Dir.open(root_path) as root, root.child("capture-01") as attempt:
         try:
-            candidate, reasons = driver._build_stage(root, attempt, final, final, final, None)
+            candidate, reasons, _digest = driver._build_stage(
+                root, attempt, final, final, final, None
+            )
         except driver.InputDataError as exc:
             [held] = [n for n in os.listdir(attempt.path) if n.startswith("stage.candidate-")]
             outcomes[name] = {
@@ -24800,29 +27784,81 @@ def _key_tuples(names: Sequence[str], columns: Sequence[str], records: Iterator[
     ]
 
 
-def test_committed_reference_manifest_matches(repo_paths: RepoPaths) -> None:
-    """When WPCT-F.07.02 references are committed, committed-scope validation gives no reason,
-    and every committed manifest entry's size, SHA-256, row count and key uniqueness match its
-    file, checked here independently: CSV and HEX16 files with ``csv``, native files through the
-    real ``qualify._read_native``."""
-    golden = repo_paths.sas_exports_dir / "golden" / PROGRAM_07_02
-    if not (golden / "manifest.json").exists():
-        pytest.skip(_NO_COMMITTED_REFERENCES)
-
-    assert qualify.validate_references(golden, scope="committed") == ()
-    manifest = json.loads((golden / "manifest.json").read_text(encoding="utf-8"))
-    for entry in manifest["files"]:
+def _assert_committed_entries_match(golden: Path, manifest: bytes) -> None:
+    """Check every committed entry of ``manifest``, the bytes of ``golden/manifest.json``, against
+    its file, independently of ``validate_references``: size, SHA-256, row count and key
+    uniqueness. Each file is read once, through the descriptor walk of ``qualify.read_contained``,
+    and the bytes hashed are the bytes parsed, so nothing is read again after its check (AAP
+    0.6.4): CSV and HEX16 files with ``csv`` in memory, native files through
+    ``qualify._read_native`` on a sealed memory file of those bytes."""
+    for entry in json.loads(manifest.decode("utf-8"))["files"]:
         if not entry["committed"]:
             continue
-        path = golden / entry["path"]
-        data = path.read_bytes()
+        data = qualify.read_contained(golden, entry["path"])
         assert (len(data), _sha256(data)) == (entry["bytes"], entry["sha256"]), entry["path"]
         if entry["format"] == "sas7bdat":
-            frame = qualify._read_native(path).frame
+            with qualify.sealed_memory_file(data, "wpct-native.sas7bdat") as path:
+                frame = qualify._read_native(path).frame
             columns = [str(column) for column in frame.columns]
             keys = _key_tuples(entry["keys"], columns, frame.itertuples(index=False))
         else:
-            header, records = _read_csv(path)
-            keys = _key_tuples(entry["keys"], header, iter(records))
+            rows = [row for row in csv.reader(io.StringIO(data.decode("latin-1"))) if row]
+            keys = _key_tuples(entry["keys"], rows[0], iter(rows[1:]))
         assert len(keys) == entry["rows"], entry["path"]
         assert len(set(keys)) == len(keys), f"{entry['path']}: a key is duplicated"
+
+
+def test_committed_reference_checks_parse_the_bytes_they_hash(
+    reference: ReferenceFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On the synthetic golden folder, the committed-reference checks read each committed file
+    once, through ``qualify.read_contained``, and parse the bytes they hashed: the manifest and
+    every file are overwritten as soon as they have been read, and the checks still pass, each
+    native file parsed from a sealed memory file and none by its name (AAP 0.6.4, 0.7.2)."""
+    reference.install_seam(monkeypatch)
+    folder = reference.references
+    manifest = qualify.read_contained(folder, "manifest.json")
+    assert qualify.validate_references(folder, scope="committed") == ()
+    committed = [entry for entry in json.loads(manifest)["files"] if entry["committed"]]
+    replaced = b"replaced after its check\n"
+    (folder / "manifest.json").write_bytes(replaced)
+    read: list[str] = []
+    parsed: list[str] = []
+    contained, native = qualify.read_contained, qualify._read_native
+
+    def read_then_replace(
+        root: str | os.PathLike[str], relative: str | os.PathLike[str], **kwargs: Any
+    ) -> bytes:
+        data = contained(root, relative, **kwargs)
+        read.append(os.fspath(relative))
+        (Path(root) / relative).write_bytes(replaced)
+        return data
+
+    def parse(path: str | os.PathLike[str]) -> qualify.NativeTable:
+        parsed.append(os.fspath(path))
+        return native(path)
+
+    monkeypatch.setattr(qualify, "read_contained", read_then_replace)
+    monkeypatch.setattr(qualify, "_read_native", parse)
+    _assert_committed_entries_match(folder, manifest)
+
+    assert {entry["format"] for entry in committed} == {"sas7bdat", "csv", "hex16"}
+    assert read == [entry["path"] for entry in committed]
+    assert len(parsed) == sum(entry["format"] == "sas7bdat" for entry in committed), parsed
+    assert all(path.startswith("/proc/self/fd/") for path in parsed), parsed
+
+
+def test_committed_reference_manifest_matches(repo_paths: RepoPaths) -> None:
+    """When WPCT-F.07.02 references are committed, committed-scope validation gives no reason,
+    and every committed manifest entry's size, SHA-256, row count and key uniqueness match its
+    file, checked here independently by :func:`_assert_committed_entries_match`, which parses the
+    bytes it hashes: CSV and HEX16 files with ``csv``, native files through the real
+    ``qualify._read_native``. The test reads ``manifest.json`` once, by the descriptor walk."""
+    golden = repo_paths.sas_exports_dir / "golden" / PROGRAM_07_02
+    try:
+        manifest = qualify.read_contained(golden, "manifest.json")
+    except FileNotFoundError:
+        pytest.skip(_NO_COMMITTED_REFERENCES)
+
+    assert qualify.validate_references(golden, scope="committed") == ()
+    _assert_committed_entries_match(golden, manifest)
