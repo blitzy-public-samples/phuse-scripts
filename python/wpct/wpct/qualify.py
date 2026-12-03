@@ -2567,6 +2567,9 @@ _COPIES_INSIDE = (
 )
 #: Random names tried for the private copies' directory before the candidate is given up.
 _SCRATCH_ATTEMPTS = 100
+#: The private copies' directory as a message the report can carry names it: by its role, since
+#: its path is random and lies outside the checkout (AAP 0.4.5).
+_COPIES_SHOWN = "the private copies' directory (outside the checkout)"
 
 
 def _remove_tree_at(directory: int) -> None:
@@ -2782,9 +2785,12 @@ class _PrivateCopies:
         as this same user could swap the name, and its empty directory would be removed.
 
         Raises:
-            OSError: The removal failed and the directory is still present. The message names the
-                directory, which holds private copies of verified bytes and must be removed by
-                hand, and never a copy's contents.
+            OSError: The removal failed and the directory is still present. The directory holds
+                private copies of verified bytes and must be removed by hand, so one warning of
+                this module's logger, which the command line writes to stderr, gives its path,
+                redacted (:func:`_environment_redact`). The message, which a report's carried
+                sections can quote, names it by its role (:data:`_COPIES_SHOWN`), never by its
+                random path, and never a copy's contents (AAP 0.4.5).
         """
         if self.closed:
             return
@@ -2800,9 +2806,13 @@ class _PrivateCopies:
                     raise OSError(errno.EEXIST, "its name holds another entry")
                 os.rmdir(self._name, dir_fd=self._parent)
         except OSError as exc:
+            _LOG.warning(
+                "the private copies' directory %s cannot be removed; remove it by hand",
+                _environment_redact(str(self.location)),
+            )
             raise OSError(
-                f"the private copies in {self.location} cannot be removed "
-                f"({exc.strerror or type(exc).__name__}); remove that directory"
+                f"{_COPIES_SHOWN} cannot be removed ({exc.strerror or type(exc).__name__}); "
+                "remove it by hand: a warning on stderr gives its path"
             ) from exc
         finally:
             os.close(self._directory)
@@ -13246,12 +13256,14 @@ def run_qualification(
     nothing authenticates it.
 
     ``run_record`` is passed in report mode only: a gate or close-out decision ``blocked`` decides
-    row 0, and ``--references`` is then never opened. On every path, row 0 included, the record
-    is checked against the secrets and the subject values of the Python outcome and of any store
-    read; ``run_record_problem`` then says why it is invalid, and :func:`main` writes nothing. The
-    reasons and the criteria take the record's text as :func:`validate_run_record` returns it,
-    every string redacted, whether the caller read it with :func:`read_run_record` or built it as
-    ``RunRecord(data)``; an invalid record is used as given.
+    row 0, and ``--references`` is then never opened. The reasons and the criteria take the
+    record's text as :func:`validate_run_record` returns it, every string redacted, whether the
+    caller read it with :func:`read_run_record` or built it as ``RunRecord(data)``. A record that
+    validation refuses, for its schema, a string's length, a secret value or a subject value of
+    the Python outcome, is never read: row 0, admission and the criteria run as with no record.
+    One holding a subject value only of a store admission read is found once that store is read,
+    and the result is then the run's without the record. Either way ``run_record_problem`` says
+    why, and neither :func:`main` nor :func:`write_qualification_report` writes anything from it.
 
     Full admission (:func:`admit_references`, ``scope="full"``) first binds the manifest to the
     digest delivered in :data:`TRUSTED_MANIFEST_ENV`, never to the folder's own hashes or its
@@ -13289,14 +13301,16 @@ def run_qualification(
                 f"{_environment_redact(failure.message, paths)}",
             )
         )
-    # The record is checked as given, and its strings reach the reasons and the criteria as
+    # The record is checked as given, before row 0, against the secrets and the subject values
+    # known now, the Python outcome's, and its strings reach the reasons and the criteria as
     # validation returns them, redacted, whether or not the caller read it with read_run_record
-    # (AAP 0.5.8, 0.8.3). An invalid record stays as given: run_record_problem names it, and
-    # neither main nor the report writer writes anything from it.
+    # (AAP 0.5.8, 0.8.3). A record validation refuses is never read: row 0, admission and the
+    # criteria run as with no record, run_record_problem names why, and neither main nor the
+    # report writer writes anything from it.
     given = run_record
     if given is not None:
-        with contextlib.suppress(ValueError):
-            run_record = _redacted_record(given)
+        refused = _run_record_problem(given, ProtectedValues.of(_secret_values(), subjects))
+        run_record = None if refused is not None else _redacted_record(given)
     if run_record is not None:
         blocked = _blocked_by_record(run_record)
         if blocked is not None:
@@ -13383,6 +13397,16 @@ def run_qualification(
     # makes of the record it writes (_record_refusal): the secrets, the Python outcome's subject
     # values and those of a store that was read.
     record_problem = None if given is None else _run_record_problem(given, result.protected)
+    if record_problem is not None and run_record is not None:
+        # The record holds a subject value only of a store admission read, found once it was
+        # read: the record may not stand behind the result, which is the run's without it.
+        result = run_qualification(
+            references_dir,
+            python_tables,
+            evidence,
+            external_evidence=external_evidence,
+            paths=paths,
+        )
     return dataclasses.replace(result, run_record_problem=record_problem)
 
 
@@ -14147,6 +14171,9 @@ def run_python(paths: RepoPaths | None = None) -> tuple[PythonOutcome, ProgramRe
 
 #: The default export directory as messages name it, wherever the checkout lies.
 _DEFAULT_EXPORTS_SHOWN = "python/wpct/reference/sas_exports"
+#: The private copies of admitted loader CSVs as a loader message names their directory: by role,
+#: since the copies lie outside the checkout (AAP 0.4.5).
+_ADMITTED_LOADER_SHOWN = "the admitted loader CSVs"
 
 
 def _subject_level_export(name: str) -> bool:
@@ -14319,7 +14346,9 @@ def _load_exports(
     Raises:
         InputDataError: A default export cannot be read safely (:func:`_default_export_snapshots`),
             holds a protected value, the message naming it by its repository-relative name only,
-            or fails to load.
+            or an export fails to load, the message naming its copy as its source: a default
+            export by its repository-relative name, an admitted loader CSV below the role
+            :data:`_ADMITTED_LOADER_SHOWN`.
         OutputPathError: The temporary directory lies inside the checkout or a store.
         OSError: An export cannot be read, or the copies cannot be made or removed.
     """
@@ -14336,7 +14365,14 @@ def _load_exports(
     with _private_copies((paths.repo_root, *stores)) as copies:
         for name, data in loaded.items():
             copies.write("loader", name, data)
-        exports = sas_reference.load_sas_exports(copies.root / "loader")
+        directory = copies.root / "loader"
+        try:
+            exports = sas_reference.load_sas_exports(directory)
+        except InputDataError as exc:
+            # The loader names a copy by its descriptor path, which differs between runs and lies
+            # outside the checkout, so the message names the copies as their source (AAP 0.4.5).
+            shown = _DEFAULT_EXPORTS_SHOWN if defaults else _ADMITTED_LOADER_SHOWN
+            raise InputDataError(str(exc).replace(str(directory), shown)) from exc
     if defaults:
         for name, frame in exports.items():
             if frame is not None and any(map(protected.held_by, _decoded_texts(frame))):

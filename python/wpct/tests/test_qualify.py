@@ -19425,21 +19425,34 @@ def test_a_new_files_descriptor_is_closed_when_it_cannot_be_wrapped(
         os.fstat(taken[0])
 
 
-def test_a_failed_removal_of_the_private_copies_names_the_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+#: The message of a failed removal of the private copies: their role, never their random path.
+_COPIES_LEFT = (
+    "the private copies' directory (outside the checkout) cannot be removed (Permission denied); "
+    "remove it by hand: a warning on stderr gives its path"
+)
+
+
+def _refuse_removal(directory: int) -> None:
+    """A ``qualify._remove_tree_at`` that cannot remove anything from the open ``directory``."""
+    raise PermissionError(13, "Permission denied", f"/proc/self/fd/{directory}")
+
+
+def test_a_failed_removal_of_the_private_copies_names_the_directory_on_stderr_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Private copies of the hash-verified loader CSVs, the only copies qualify makes, that cannot
-    be removed when their context ends raise ``OSError`` naming the directory to remove, never a
-    copy's contents (AAP 0.4.5, 0.8.3)."""
+    be removed when their context ends raise ``OSError`` naming the directory by its role, so a
+    report quoting it keeps its bytes (AAP 0.4.5). One warning, which the command line writes to
+    stderr, names the directory to remove, a home prefix by its token (AAP 0.5.8, 0.6.4); neither
+    shows a copy's contents (AAP 0.8.3)."""
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     monkeypatch.setattr(qualify.tempfile, "tempdir", str(scratch))
-
-    def refuse(directory: int) -> None:
-        raise PermissionError(13, "Permission denied", f"/proc/self/fd/{directory}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    caplog.set_level(logging.WARNING, logger=qualify.__name__)
 
     with monkeypatch.context() as patch:
-        patch.setattr(qualify, "_remove_tree_at", refuse)
+        patch.setattr(qualify, "_remove_tree_at", _refuse_removal)
         with (
             pytest.raises(OSError) as caught,
             qualify._private_copies((tmp_path / "store",)) as copies,
@@ -19450,10 +19463,114 @@ def test_a_failed_removal_of_the_private_copies_names_the_directory(
         shutil.rmtree(directory)
 
     assert len(left) == 1, left
-    assert str(caught.value) == (
-        f"the private copies in {left[0]} cannot be removed (Permission denied); remove that "
-        "directory"
+    assert str(caught.value) == _COPIES_LEFT
+    warning = (
+        f"the private copies' directory <HOME>/scratch/{left[0].name} cannot be removed; remove it "
+        "by hand"
     )
+    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+        ("WARNING", warning)
+    ]
+    assert "private loader bytes" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        pytest.param("removal", f"OSError: {_COPIES_LEFT}", id="removal_fails"),
+        pytest.param(
+            "default_export",
+            f"InputDataError: SAS export python/wpct/reference/sas_exports/{_AGGREGATE_EXPORT} has "
+            "no header row",
+            id="default_export_fails_to_load",
+        ),
+        pytest.param(
+            "admitted_csv",
+            f"InputDataError: SAS export the admitted loader CSVs/{_AGGREGATE_EXPORT} has no header "
+            "row",
+            id="admitted_csv_fails_to_load",
+        ),
+    ],
+)
+def test_carried_sections_name_the_private_copies_by_role_and_keep_the_bytes(
+    case: str,
+    reason: str,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    write_paths: RepoPaths,
+    repo_paths: RepoPaths,
+    result_07_02: ProgramResult,
+    file_state: Callable[[str | Path], Any],
+) -> None:
+    """When the private copies of the loader CSVs cannot be removed, or a copy fails to load, the
+    report is still written with the existing sections carried. Its carried line and its tolerance
+    line give the reason with the copies named by their role or as their source, the default
+    export directory relative to the checkout, never the temporary directory, its random name or
+    a descriptor path, so two runs write identical bytes (AAP 0.4.5); a directory left behind is
+    named only by a warning (AAP 0.6.4)."""
+    reference.install_seam(monkeypatch)
+    checkout_report = file_state(repo_paths.report_file)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(qualify.tempfile, "tempdir", str(scratch))
+    caplog.set_level(logging.WARNING, logger=qualify.__name__)
+    path = reference.run_record("blocked" if case == "default_export" else "capture")
+    result = _run(reference, run_record=path)
+    if case == "default_export":
+        _assert_outcome(result, _BLOCKED, _STOP, row="0")
+        exports = tmp_path / "sas_exports"
+        exports.mkdir()
+        # Read, this headerless aggregate export raises InputDataError in the export loader.
+        (exports / _AGGREGATE_EXPORT).write_bytes(b"")
+        monkeypatch.setattr(RepoPaths, "sas_exports_dir", property(lambda _paths: exports))
+    else:
+        _assert_outcome(result, _EXACT, _PASS, row="13")
+        assert result.loader_csvs and _AGGREGATE_EXPORT in result.loader_csvs
+    if case == "admitted_csv":
+        result = replace(result, loader_csvs={**result.loader_csvs, _AGGREGATE_EXPORT: b""})
+    elif case == "removal":
+        monkeypatch.setattr(qualify, "_remove_tree_at", _refuse_removal)
+
+    written = []
+    for _ in range(2):
+        qualify.write_qualification_report(
+            result,
+            qualify.read_run_record(path),
+            (reference.python_tables, result_07_02),
+            paths=write_paths,
+            references=str(reference.references),
+        )
+        written.append(write_paths.report_file.read_bytes())
+
+    assert written[0] == written[1]
+    text = written[0].decode("utf-8")
+    places = (str(scratch), os.path.realpath(scratch), str(tmp_path), "wpct-qualify-", "/proc/self")
+    hits = {value: text.count(value) for value in places}
+    assert hits == dict.fromkeys(hits, 0), hits
+    lines = _section(write_paths.report_file).splitlines()
+    shown = qualify._md(reason)
+    assert (
+        f"The sections above are carried byte for byte from `git show HEAD:{REPORT_RELATIVE}` and "
+        f"are not a fresh result: {shown}"
+    ) in lines, [line for line in lines if line.startswith("The sections above")]
+    assert (
+        f"- Tolerance result ({PROGRAM_07_02}, `python/wpct/tolerances.json`): unavailable: "
+        f"{shown}; it never changes the verdict"
+    ) in lines, [line for line in lines if line.startswith("- Tolerance result (")]
+    left = sorted(entry.name for entry in scratch.iterdir())
+    warnings = sorted(
+        message
+        for message in (record.getMessage() for record in caplog.records)
+        if message.startswith("the private copies' directory ")
+    )
+    if case == "removal":
+        assert len(left) == 2 and len(warnings) == 2, (left, warnings)
+        assert all(name in message for name, message in zip(left, warnings)), warnings
+    else:
+        assert (left, warnings) == ([], [])
+    assert file_state(repo_paths.report_file) == checkout_report
 
 
 @pytest.mark.parametrize("memory_files", ["sealed", "unavailable"])
@@ -22005,20 +22122,21 @@ def _synthetic_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     ("text", "values", "expected"),
     [
         pytest.param(
-            "/srv/afile/root1 and /tmp/root/y",
-            {"home": "/root"},
-            "/srv/afile/root1 and /tmp/root/y",
+            "/srv/afile/home/example-user1 and /tmp/home/example-user/y",
+            {"home": "/home/example-user"},
+            "/srv/afile/home/example-user1 and /tmp/home/example-user/y",
             id="home_inside_other_segments",
         ),
         pytest.param(
-            "'/root' /root/x /root. /root.bak ./root",
-            {"home": "/root"},
-            "'<HOME>' <HOME>/x <HOME>. /root.bak ./root",
+            "'/home/example-user' /home/example-user/x /home/example-user. "
+            "/home/example-user.bak ./home/example-user",
+            {"home": "/home/example-user"},
+            "'<HOME>' <HOME>/x <HOME>. /home/example-user.bak ./home/example-user",
             id="home_at_path_boundaries",
         ),
         pytest.param(
-            "/root/oda-c1/a1 /root/oda-c10 /root/x",
-            {"home": "/root", "work_root": "/root/oda-c1"},
+            "/home/example-user/oda-c1/a1 /home/example-user/oda-c10 /home/example-user/x",
+            {"home": "/home/example-user", "work_root": "/home/example-user/oda-c1"},
             "<WORK_ROOT>/a1 <HOME>/oda-c10 <HOME>/x",
             id="work_root_below_home",
         ),
@@ -22038,8 +22156,9 @@ def test_redaction_replaces_a_value_only_where_it_stands_whole(
     text: str, values: dict[str, str], expected: str
 ) -> None:
     """The rule of AAP 0.5.8 replaces the three directories at path boundaries and the user value
-    at word boundaries, longest first in one pass, so ``/root1`` stays ``/root1``; the result still
-    passes consistent substitution against the raw text."""
+    at word boundaries, longest first in one pass, so ``/home/example-user1`` stays
+    ``/home/example-user1``; the result still passes consistent substitution against the raw
+    text."""
     redacted = qualify.redact(text, **{"user": None, **values})
 
     assert redacted == expected
@@ -23383,9 +23502,9 @@ def test_a_row_0_run_record_holding_a_subject_value_stops_before_any_output(
     empty_references: bool,
     field: tuple[str, str],
 ) -> None:
-    """A run record that decides row 0 opens no reference and no store is read, yet a subject
-    value of the in-memory Python outcome anywhere in its text, inside a longer word included,
-    makes it invalid (AAP 0.8.3): with the gate or the close-out blocked, and on the BLOCKED
+    """A run record that would decide row 0 is invalid when a subject value of the in-memory
+    Python outcome stands anywhere in its text, inside a longer word included, and is refused
+    before it is read (AAP 0.8.3): with the gate or the close-out blocked, and on the BLOCKED
     form's empty references, the run ends with one stderr line and exit 2 before stdout,
     ``--json`` or the report is written. Nothing asserted here can show the value."""
     path = reference.run_record(gate, closeout=closeout)
@@ -23586,6 +23705,86 @@ def test_a_caller_built_run_record_reaches_every_output_by_its_role_tokens(
     )
     assert home not in recorded and session not in recorded
     assert file_state(repo_paths.report_file) == checkout_report
+
+
+@pytest.mark.parametrize(
+    ("case", "problem"),
+    [
+        pytest.param("empty", "the run record lacks schema_version", id="empty_record"),
+        pytest.param("no_gate", "the run record lacks gate", id="record_without_gate"),
+        pytest.param(
+            "blocked_schema_2", "schema_version is not the integer 1", id="blocked_schema_2"
+        ),
+        pytest.param("not_a_mapping", "the run record is not an object", id="not_a_mapping"),
+        pytest.param(
+            "python_subject", "a string holds a secret or a subject value", id="python_subject"
+        ),
+        pytest.param(
+            "store_subject", "a string holds a secret or a subject value", id="store_subject"
+        ),
+    ],
+)
+def test_a_caller_built_run_record_that_validation_refuses_is_never_read(
+    case: str,
+    problem: str,
+    reference: ReferenceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run record built as ``RunRecord(data)`` that validation refuses, whether empty, without
+    its gate, saying blocked under schema version 2, no mapping at all, or naming a subject value
+    of the Python outcome, is never read (AAP 0.8.3): ``run_qualification`` raises nothing, the
+    record forces no row 0, and the result is the same run's with no record, criteria included,
+    but for ``run_record_problem``, which names what validation refused. One naming a subject
+    value only of the store, the Python run having failed, is found once admission reads the
+    store, and the result is again the run's with no record. No reason or criterion shows the
+    value."""
+    reference.install_seam(monkeypatch)
+    store_only = case == "store_subject"
+    # A failed Python run holds no subject value, so only the store admission reads holds one.
+    python_tables = (
+        qualify.PythonRunFailure("error", "RuntimeError: synthetic failure")
+        if store_only
+        else reference.python_tables
+    )
+    closeout = None if store_only else "blocked"
+    data = json.loads(reference.run_record("capture", closeout=closeout).read_text("utf-8"))
+    subject = min(_subject_values(reference))
+    if case == "empty":
+        data = {}
+    elif case == "no_gate":
+        del data["gate"]
+    elif case == "blocked_schema_2":
+        data["schema_version"] = 2
+        data["gate"]["decision"] = "blocked"
+    elif case == "not_a_mapping":
+        data = [data]
+    else:
+        data["gate"]["reason"] = f"synthetic run record: the gate decided capture at {subject}"
+    verdict, code, row = (_LOGIC, _FAIL, "6") if store_only else (_EXACT, _PASS, "13")
+    without = _run(reference, python_tables=python_tables)
+    _assert_outcome(without, verdict, code, row=row)
+    protected = without.protected is not None and without.protected.held_by(subject)
+    assert protected
+
+    with _authorized(reference.references):
+        result = qualify.run_qualification(
+            reference.references,
+            python_tables,
+            None,
+            external_evidence=reference.external,
+            run_record=qualify.RunRecord(data),
+        )
+
+    assert result.run_record_problem is not None
+    assert result.run_record_problem.startswith("invalid run record: "), result.run_record_problem
+    assert problem in result.run_record_problem, result.run_record_problem
+    _assert_outcome(result, verdict, code, row=row)
+    assert replace(result, run_record_problem=None) == without
+    shown = [
+        *(reason.text for reason in result.reasons),
+        *(text for criterion in result.criteria for text in (criterion.name, criterion.detail)),
+    ]
+    assert not any(subject in text for text in shown)
 
 
 def test_each_stdout_value_stays_on_its_key_line(
