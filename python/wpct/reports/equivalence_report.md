@@ -5,7 +5,7 @@ This report compares the Python port of WPCT-F.07.02 and WPCT-F.07.07 under `pyt
 ## Provenance
 
 - Upstream commit, the commit the port was built against: `398a6d33ced9359ffb58c46650a6d488811176b1`
-- Checkout `HEAD` when the report was generated (`git rev-parse HEAD`): `7c967b4a3e5d3cda412827e089102eda587b6c68`
+- Checkout `HEAD` when the report was generated (`git rev-parse HEAD`): `239b233b9cbee3759a9f635c4997c1fc759477a8`
 - Python: `3.10.22`
 - Source integrity: all 36 read-only inputs match their blobs at the upstream commit.
 
@@ -578,10 +578,10 @@ No manifest was admitted.
 | The exactness table, each differing quantity with its divergence stage and evidence | not met | computed | no comparison ran |
 | The bridge result for the 15 log counts and 46 listing cells | not met | computed | unavailable |
 | One verdict, with the tolerance result beside it, and qualify exiting to match | met | computed | BLOCKED, exit 2; tolerance result PASS 61, FAIL 0, NOT COMPARED 14; recorded close-out report command \<HOME\>/.venvs/wpct/bin/python -m wpct qualify --program WPCT-F.07.02 --references \$WPCT\_EMPTY\_REFERENCES --run-record \$WPCT\_RUN\_RECORD --report: exit 2; verdict: BLOCKED; report written: python/wpct/reports/equivalence\_report.md |
-| The existing suite passes; the four 07.07 export cases keep their skips | met | recorded | 2 close-out commands recorded, 0 with a non-zero exit; suite \<HOME\>/.venvs/wpct/bin/python -m pytest -p no:cacheprovider -v tests reference/sas\_capture/test\_sas\_capture\_contract.py: exit 0; 2155 passed, 8 skipped in 4186.66s (1:09:46); WPCT-F.07.07 export cases: WPCT-F.07.07\_advs\_min.csv skipped, WPCT-F.07.07\_css\_anadata.csv skipped, WPCT-F.07.07\_css\_stats.csv skipped, WPCT-F.07.07\_parameter\_estimates.csv skipped |
+| The existing suite passes; the four 07.07 export cases keep their skips | met | recorded | 2 close-out commands recorded, 0 with a non-zero exit; suite \<HOME\>/.venvs/wpct/bin/python -m pytest -p no:cacheprovider -v tests reference/sas\_capture/test\_sas\_capture\_contract.py: exit 0; 2164 passed, 8 skipped in 1469.20s (0:24:29); WPCT-F.07.07 export cases: WPCT-F.07.07\_advs\_min.csv skipped, WPCT-F.07.07\_css\_anadata.csv skipped, WPCT-F.07.07\_css\_stats.csv skipped, WPCT-F.07.07\_parameter\_estimates.csv skipped |
 | The three 07.02 export cases pass against the committed references | not met | recorded | 0 of 3 run: the branch ended BLOCKED, so no accepted capture produced committed references and no external store holds the subject case, and neither the aggregate pass nor the subject pass ran |
 | The launcher contract test and the 36 source-integrity checks pass | met | recorded | contract cases passed: 1; source-integrity checks passed: 36 of 36 |
-| The synthetic cases prove the verdict and exit-code rules | met | recorded | 1359 synthetic checker cases passed (synthetic data proves the checker only) |
+| The synthetic cases prove the verdict and exit-code rules | met | recorded | 1368 synthetic checker cases passed (synthetic data proves the checker only) |
 | The committed-reference test checks the manifest's hashes, row counts and keys | not met | recorded | committed-reference test: skipped; it skips because the accepted-capture criterion is not met: no accepted capture produced committed references |
 | No drift before changes | met | recorded | python -m wpct reproduce: exit 0; at build base c7762ba06ff0f70c84510ad8b17854f3151b3af9, in an external worktree, before any change; WPCT-F.07.02: PASS 61, FAIL 0, NOT COMPARED 14; outputs in python/wpct/outputs/WPCT-F.07.02; WPCT-F.07.07: PASS 175, FAIL 0, NOT COMPARED 17; outputs in python/wpct/outputs/WPCT-F.07.07; Overall: PASS 236, FAIL 0, NOT COMPARED 31; python -m pytest: exit 0; at build base c7762ba06ff0f70c84510ad8b17854f3151b3af9, in an external worktree, before any change; 795 passed, 7 skipped in 48.69s |
 
@@ -615,7 +615,7 @@ Unmet criteria, each with the evidence delivered in its place:
 
 ### Revisions
 
-- Code revision tested: `7c967b4a3e5d3cda412827e089102eda587b6c68` (the close-out's tested revision, equal to `HEAD` when this report was generated)
+- Code revision tested: `239b233b9cbee3759a9f635c4997c1fc759477a8` (the close-out's tested revision, equal to `HEAD` when this report was generated)
 - Capture revision (`run.git_sha_tested`): none admitted
 
 ### Replay
