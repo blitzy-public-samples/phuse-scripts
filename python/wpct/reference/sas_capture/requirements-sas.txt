@@ -1,0 +1,3 @@
+# SAS OnDemand tooling for reference/sas_capture/oda_driver.py only; reproduce, qualify and pytest never need it.
+# Install from python/wpct/ into the same environment: pip install -r reference/sas_capture/requirements-sas.txt
+saspy==5.110.0

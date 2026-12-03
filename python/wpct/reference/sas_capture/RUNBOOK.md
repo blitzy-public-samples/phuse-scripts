@@ -504,3 +504,226 @@ The numbers match the launcher header, and the launcher cites them in its commen
     * *Debug:* for a `Setting <name> is blank.` line, fill in the setting in the USER SETTINGS block of the copy ([run step 3](#4-run-steps)). Where a `Setting` line refuses a path, write it as an absolute path without the characters, `.` or `..` segments and Windows forms that step 3 excludes. For a `Setting WPCT_ENCODING` line, set `wpct_encoding` to an encoding name such as `latin1` or `wlatin1` (point 10), and for a `Setting WPCT_NUMFMT` line, set `wpct_numfmt` to a numeric format such as `E32.17` or `BEST32.` (point 4). For a `Not found` or `Not found or not readable` line, correct `wpct_repo` so it names the checkout root, the folder that holds `whitepapers/`, `data/` and `python/`, or restore the missing file or folder in the checkout (`git status --porcelain` lists each deleted file), or give the session read access to the macro file it cannot read, and run again. For the other lines, choose directories outside the checkout, and spell `wpct_repo` as the checkout is spelled. To find the link on a path, run `ls -ld` on each directory of the path on UNIX, which shows a link as `name -> target`, or `dir /AL` in each parent directory on Windows, which lists links and junctions. Remove the link, or choose another directory. For an empty destination, put a file into it, or choose another directory. For a checkout entry the launcher cannot list or open, `ls -ld` on it shows its type and permissions: give the session read access to it and run again. If it is a readable ordinary file or directory, the launcher needs a change: record the entry and the log lines around the ERROR. Remove by hand any file or empty directory the launcher names as one it cannot remove.
 
 Any change to the launcher is a repository change. Commit it, run the contract check of [section 6.1](#61-contract-check-of-the-launcher), and record the new commit.
+
+### 10. Fix log
+
+This section lists every log-driven fix to the launcher or to `oda_driver.py`. In the prescribed fix loop of the capture runs (control, baseline and final), after a failed attempt its logs are read, the smallest fix is committed, the contract check of [section 6.1](#61-contract-check-of-the-launcher) is run, and the next attempt runs under a new attempt identifier. The two fixes below did not come from that loop: diagnostic runs found them.
+
+The attempts `adhoc-base-01`, `adhoc-base-02`, `adhoc-base-03` and `adhoc-capture-01` are diagnostic scratch runs, not attempts of the prescribed capture sequence. They ran on SAS OnDemand (SAS 9.4M9 for Linux, `SYSVLONG=9.04.01M9P060525`) through a scratch saspy runner, before `oda_driver.py` existed and before any control had run or been accepted: the first three ran baseline-style launchers, and `adhoc-capture-01` ran the instrumented launcher. They therefore do not follow the prescribed order of an accepted control, then an accepted baseline, then the instrumentation commit with section 11 and a passing contract check, then the final capture. No driver bound them, none of them is an accepted control, baseline or capture, and they have no `capture_result.json`. Their redacted downloads are kept under `<WORK_ROOT>/<attempt>/download/`, and each log line is quoted from the `WPCT-F.07.02_capture.log` there.
+
+| Attempt | Log line | Cause | Edit | Commit |
+|---|---|---|---|---|
+| `adhoc-base-01` | `WARNING: No logical assign for filename ".`, then `WARNING: Source level autocall is not found or cannot be opened. Autocall has been suspended and OPTION NOMAUTOSOURCE has been set.` | Line 76 sets `SASAUTOS=(WPCTAUTO "")`, and on SAS 9.4M9 for Linux the empty `""` entry suspends autocall at the next lookup, so no repository macro resolved and the program halted. | `WPCT-F.07.02_capture.sas`: 26 lines after line 1483 compile the 15 pre-flighted macros, unmodified, from `<repo>/whitepapers/utilities` right before the staged copy runs, so the program never needs autocall. Hunk `adhoc-base-01` below. | Tested fix `4a910d37122748029ab753cf15dd6382f5437374` (historical, not in this branch's history; launcher blob `31833fc29a7b00464ebf6c095d2c249cdc680587`), tested by the rerun `adhoc-base-02`; landed in `5144686dbdad75db673b068985ef7a3bd6a5b470`. |
+| `adhoc-base-02` | `4184      +/*** Access PhUSE CS test data, XPT containers` | The macro compile of the `adhoc-base-01` fix inherited SOURCE2 from the enclosing `%include`, so the capture log echoed the 15 macro sources ahead of the staged copy, and the program region, which starts at the first echoed included line, held none of the program's records. | `WPCT-F.07.02_capture.sas`: each macro `%include` takes `/ nosource2`, and the comment above it says why. Hunks `adhoc-base-02` below. | Tested fix `aea1b9a9b3eecc6718c963a3b6a33ff68bce59c5` (historical, not in this branch's history; launcher blob `11c51ef39897c139fcfbafb96b47b58b3711f005`), tested by the rerun `adhoc-base-03`; landed in `5144686dbdad75db673b068985ef7a3bd6a5b470`. |
+
+Both tested fix commits are historical: `git merge-base --is-ancestor <commit> HEAD` exits 1 for each, and a clone without their objects cannot show them. Both fixes reached this branch in the one landing commit `5144686dbdad75db673b068985ef7a3bd6a5b470`, together with the instrumentation of [section 11](#11-instrumentation-exception-step-2), so no revision in this branch's history carried a launcher with only the fixes, blob `11c51ef39897c139fcfbafb96b47b58b3711f005`, until `aee357f5b0a90dd6e266b7a975a4b15499baa263` set it after the runs ([section 10.1](#101-order-of-the-runs-and-what-it-establishes)). The hunks below need neither historical commit: applied in order with `git apply --unidiff-zero` to the build-base launcher, blob `3dbaa19ccdcbf5280c4dc49e17e67ea3695f490a`, they give files whose `git hash-object --no-filters` prints `31833fc29a7b00464ebf6c095d2c249cdc680587`, then `11c51ef39897c139fcfbafb96b47b58b3711f005`.
+
+`adhoc-base-01`, against the build-base launcher of commit `c7762ba06ff0f70c84510ad8b17854f3151b3af9`:
+
+```diff
+@@ -1483,0 +1484,26 @@ options mprint;
++    /* Line 76 of the original sets SASAUTOS=(WPCTAUTO ""). On SAS OnDemand (SAS 9.4M9 for Linux)
++       the next autocall lookup after it logs "No logical assign for filename" for the empty ""
++       entry and suspends autocall (NOMAUTOSOURCE), so no repository macro resolves and the
++       program halts. The 15 repository macros the pre-flight checked are therefore compiled
++       now, unmodified, from whitepapers/utilities, as autocall would compile them at their first
++       call, and the program never needs autocall. WPCTAUTO stays the SASAUTOS path that
++       assert_macro_exist searches (failure point 7). */
++    %if &wpct_staged = 1 %then %do;
++      %local wpct_i wpct_mac;
++      %let wpct_t = util_access_test_data util_delete_dsets assert_depend assert_continue
++                    assert_dset_exist assert_var_exist assert_macro_exist util_resolve_sasautos
++                    util_labels_from_var util_count_unique_values util_get_var_min_max
++                    util_value_format util_boxplot_block_ranges util_proc_template util_axis_order;
++      %do wpct_i = 1 %to %sysfunc(countw(&wpct_t, %str( )));
++        %let wpct_mac = %scan(&wpct_t, &wpct_i, %str( ));
++        %include "&wpct_repo/whitepapers/utilities/&wpct_mac..sas";
++        %if not %sysmacexist(&wpct_mac) %then %do;
++          %put ERROR: (WPCT CAPTURE) Compiling the repository macro &wpct_mac from &wpct_repo/whitepapers/utilities failed, so the staged copy does not run.;
++          %let wpct_staged = 0;
++        %end;
++      %end;
++      %if &wpct_staged = 1 %then
++        %put NOTE: (WPCT CAPTURE) Compiled the 15 repository macros from &wpct_repo/whitepapers/utilities before the staged copy runs (failure point 7).;
++    %end;
++
++
+```
+
+`adhoc-base-02`, against the launcher with the `adhoc-base-01` fix:
+
+```diff
+@@ -1490 +1490,2 @@ options mprint;
+-       assert_macro_exist searches (failure point 7). */
++       assert_macro_exist searches (failure point 7). NOSOURCE2 keeps their source out of the
++       capture log, whose program region starts at the first echoed included line. */
+@@ -1499 +1500 @@ options mprint;
+-        %include "&wpct_repo/whitepapers/utilities/&wpct_mac..sas";
++        %include "&wpct_repo/whitepapers/utilities/&wpct_mac..sas" / nosource2;
+```
+
+#### 10.1 Order of the runs and what it establishes
+
+The runs, in the order they ran:
+
+1. `adhoc-base-01` ran the build-base launcher of `c7762ba06ff0f70c84510ad8b17854f3151b3af9` and logged the autocall suspension of the first row; its capture log holds 27 ERROR lines.
+2. `adhoc-base-02` ran the launcher of `4a910d37122748029ab753cf15dd6382f5437374` and logged the macro source echo of the second row; 5 ERROR lines.
+3. `adhoc-base-03` ran the launcher of `aea1b9a9b3eecc6718c963a3b6a33ff68bce59c5`; 5 ERROR lines.
+4. `adhoc-capture-01` ran the launcher of `ca546affde468d51350c97d8650d07e334f151b4`, which adds the instrumentation of [section 11](#11-instrumentation-exception-step-2); 5 ERROR lines.
+5. The formal attempts through `oda_driver.py`, below.
+
+In runs 2 to 4, the 5 ERROR lines come from lines 76 and 82 of the original program.
+
+What these runs establish:
+
+* Which launcher each run ran: its uploaded settings copy, `<WORK_ROOT>/<attempt>/download/launcher_uploaded.redacted.sas`, differs from the launcher blob of the revision named above only in the `wpct_repo`, `wpct_workdir` and `wpct_numfmt` setting lines.
+* Each rerun ran under a new attempt identifier.
+* The hunks of each fix and of the instrumentation: the two blocks above and the block of section 11 equal the launcher diffs between the revisions these runs ran.
+* The contract check, retrospectively only: `python -m pytest reference/sas_capture/test_sas_capture_contract.py` passes at `4a910d37122748029ab753cf15dd6382f5437374`, `aea1b9a9b3eecc6718c963a3b6a33ff68bce59c5`, `ca546affde468d51350c97d8650d07e334f151b4` and `5144686dbdad75db673b068985ef7a3bd6a5b470`. It was run after the fact, so it does not show that the check ran before the reruns.
+
+What they cannot establish:
+
+* That each fix was committed, and the contract check of [section 6.1](#61-contract-check-of-the-launcher) passed, before the rerun that tested it. The scratch runner recorded neither the revision it ran nor a contract-check result, and the listing page headers carry only the session start, to the minute and with no time zone.
+* Any accepted control or baseline. No control had run when these runs ran, and no driver checked or bound any of them.
+* That the instrumentation commit followed an accepted baseline. The landing commit `5144686dbdad75db673b068985ef7a3bd6a5b470` brought the instrumentation to this branch before any baseline was accepted, and none has been accepted since.
+
+The formal attempts through `oda_driver.py`, as `python/wpct/reports/equivalence_report.md` records them from the run record:
+
+* `probe-01` succeeded.
+* `control-01` was rejected (exit 1, `SYSCC=3000`, 5 ERROR lines). The ERROR lines come from lines 76 and 82 of the original program, which cannot be removed without editing the protected original, so the failure is uncorrectable.
+* `baseline-01` was refused at its control binding (exit 2), because `control-01` is not accepted.
+* No final capture ran, and nothing was promoted. The qualification is BLOCKED after capture work.
+
+After these attempts, and with no SAS run, two commits gave this branch the fixes-only launcher that the block of [section 11](#11-instrumentation-exception-step-2) starts from:
+
+* `aee357f5b0a90dd6e266b7a975a4b15499baa263` sets the launcher to blob `11c51ef39897c139fcfbafb96b47b58b3711f005`, the build-base launcher with the fixes of [section 10](#10-fix-log) and without the instrumentation; its launcher diff from `c7762ba06ff0f70c84510ad8b17854f3151b3af9` holds only those fixes. It is the reachable fixes-only revision of this branch: the revision whose launcher a future baseline attempt runs, once a control is accepted.
+* The commit after it restores the instrumented launcher, blob `1ebfe676403d4322bf62abef5f446c9cbd448806`, and adds this list. Its launcher diff from `aee357f5b0a90dd6e266b7a975a4b15499baa263` is the block of section 11, hunk for hunk and byte for byte. So for a capture at that commit, or at a later one with the same launcher, the baseline binding finds `aee357f5b0a90dd6e266b7a975a4b15499baa263` as the baseline revision, and it binds the capture only to a baseline attempt that ran there and was accepted.
+* The contract check of [section 6.1](#61-contract-check-of-the-launcher), `python -m pytest reference/sas_capture/test_sas_capture_contract.py` from `python/wpct/`, ran on the tree of each of the two commits before it was committed, and passed both times (1 passed at `aee357f5b0a90dd6e266b7a975a4b15499baa263`, 1 passed at the commit after it).
+* Neither commit is a run, and neither changes what the runs above establish: no attempt has run the launcher of `aee357f5b0a90dd6e266b7a975a4b15499baa263`, no control is accepted, the block of section 11 stays unbound, and the qualification stays BLOCKED after capture work.
+
+Any future permitted capture must follow the prescribed order through `oda_driver.py`. Of that order, the driver checks only the bindings, as automatic gates before any upload:
+
+* an instrumented run whose `--control-attempt-id` names no accepted control exits 2;
+* a final capture exits 2 unless `--baseline-attempt-id` names an accepted baseline attempt: role `baseline`, its acceptance re-verified from its `capture_result.json` and logs, its recorded `git_sha_tested` an ancestor of `HEAD`, and its launcher diff to `HEAD` equal to the block of [section 11](#11-instrumentation-exception-step-2);
+* an attempt without `capture_result.json`, such as the diagnostic runs above, cannot be bound at all.
+
+The rest of the order is the operator's, and the driver does not verify it: commit the instrumentation, with section 11 regenerated, only after a baseline is accepted, and pass the contract check of [section 6.1](#61-contract-check-of-the-launcher) before the final capture; after each failed attempt, commit the fix and pass the contract check before the rerun under a new attempt identifier. The driver refuses a reused attempt identifier. Before its first upload it also refuses a run when a file it binds is untracked or differs from its `HEAD` blob: the original program, its 15 macros, `advs.xpt`, the shipped 2016 log and listing (`whitepapers/WPCT/outputs_sas/WPCT-F.07.02.log` and `.lst`), the launcher, `oda_driver.py`, `requirements-sas.txt`, this RUNBOOK, `requirements.txt` and the `wpct` modules it loaded. Of these it copies into the attempt's `source/` folder only the program, its 15 macros, `advs.xpt` and the shipped log and listing, with the launcher for an instrumented run; `oda_driver.py`, `requirements-sas.txt`, this RUNBOOK, `requirements.txt` and the `wpct` modules are bound to `HEAD` but not copied. Before its session opens, the worker reads each copy it uploads or copies once, with an instrumented run's shipped log and listing, and holds it to its blob at the attempt's `git_sha_tested`; the 17 repository uploads and the transfer files saspy sends, the control or settings copy and an instrumented run's pinned row counts are made from exactly those bytes, never from `source/` read again. The parent's checks use the bytes they verified as well: its diffs start from the bytes it copied, and the pinned row counts, the control's acceptance and the bridge parse the attempt's copies of the shipped log and listing as read once for that check and re-verified against their blobs, never the checkout's log or listing or a copy read again. Staging reads the checkout's log and listing once, refuses unless both equal their blobs at the final capture's `git_sha_tested` before the stage is built, and gives admission exactly those bytes to parse; the operator's `python -m wpct qualify` after promotion reads the checkout's log and listing, as `wpct/qualify.py` always does. The driver records no contract-check result and cannot tell whether a commit came before or after a baseline's acceptance.
+
+### 11. Instrumentation exception (step 2)
+
+No SAS log required the launcher edits below: step 2 of the WPCT-F.07.02 qualification mandates same-run intermediate captures, and only the staged copy can make them. Every inserted statement only observes, writing only `work._wpct_*` or `wpctcap.*` names, which the original program never uses. Three separate checks in [`wpct/qualify.py`](../../wpct/qualify.py) hold a capture to that at acceptance. Control agreement compares the capture's filtered program-log records (`control_agreement`) and its listing with page headers removed (`listing_agreement`) with the accepted control's. Baseline agreement (`baseline_agreement`) compares the capture's `css_stats`, `parameter_estimates` and `css_anadata` HEX16 files with the bound baseline's: equal key sets in both directions, then every cell's bits; it compares no log or listing. The staged-diff check (`check_staged_diff`), the third observation-only check, compares the staged copy's diff from the original program, trailing carriage returns removed, with an exact allowlist of lines, then checks each inserted statement. Lines 85 and 126 must each be replaced by one line in the form the launcher writes, both naming one attempt folder. Every insertion must follow an anchor the copy's kind permits and hold exactly the lines `_PERMITTED_INSERTS` in `wpct/qualify.py` fixes for that anchor, in order and compared without leading and trailing blanks: a control copy inserts nothing; a baseline copy inserts the ParameterEstimates append (c) after line 280 and the `css_stats` append (d) after line 308; an instrumented copy inserts (e) after line 262, (f) after line 274, and (c) and (d) with the extensions listed below after lines 280 and 308. A missing insertion, any other hunk, and any omitted, changed or additional line is a problem. Every inserted statement must also be one of the statements that only observe (`_statement_problems`): a `DATA` statement, the `OUTPUT OUT=` of PROC SUMMARY, an `ODS OUTPUT` statement or a `%wpct_append(base=, data=, rc=&syserr)` call, each naming only `work._wpct_*` and `wpctcap.*` data sets, or a `LENGTH`, `SET` or `RUN` statement or an assignment of a stratum or `WPCT` column from a quoted literal, a macro reference or `_N_`; any other statement, including a step, a setting, another macro call or a function call, is refused. This check holds the staged copy to the original program, not the launcher to a revision. A separate revision-diff binding binds the launcher: its instrumentation diff from the baseline revision must equal the block below hunk for hunk and, byte for byte, the diff git computes from that revision, an ancestor of the capture revision, to the capture revision. The baseline binding of `oda_driver.py` applies it before the first upload and, whenever a baseline is bound, the admission of `wpct/qualify.py` applies it again. None of these checks has run on an accepted capture in this branch.
+
+The header comment of `WPCT-F.07.02_capture.sas` and its list of likely failure points are not edited, because every launcher hunk from `c7762ba06ff0f70c84510ad8b17854f3151b3af9` must be a fix of [section 10](#10-fix-log), carrying its log line, or an edit of this section, and a comment edit is neither. Where that comment differs from the launcher, this RUNBOOK holds:
+
+* The launcher has run. Its header says nobody has run it, but the diagnostic runs `adhoc-base-01` to `adhoc-capture-01` of [section 10.1](#101-order-of-the-runs-and-what-it-establishes) ran it in licensed SAS OnDemand sessions. Running it is not acceptance: a run is capture evidence only when `wpct/qualify.py` accepts its capture, and no run of this branch is accepted.
+* The staged-copy writer checks six anchors, lines 85, 126, 262, 274, 280 and 308, each by line number and text, and a mismatch rejects the staged copy. The header's list of four anchored edits and its failure point 6, which names lines 85, 126, 280 and 308, predate the anchors of lines 262 and 274. Edits (a) and (b) are as the header describes them; (c) and (d) are extended, and (e) and (f) added, as the table below records.
+* The 15 repository macros are compiled before the staged copy runs, each by an `%include` of its file in `whitepapers/utilities` with `NOSOURCE2`, as the comment above that loop in the launcher says; the header's sentence that they run from `whitepapers/utilities` through `SASAUTOS` predates that loop. `SASAUTOS`, set to the fileref `WPCTAUTO`, stays the path that `assert_macro_exist` searches (failure point 7); the program does not need autocall to load the macros.
+
+| Attempt | Log line | Cause | Edit | Commit |
+|---|---|---|---|---|
+| — | `step 2 requirement` | Inserts (e) and (f) need anchors at lines 262 and 274, checked by line number and text like the other four. The anchor check covers only the six lines 85, 126, 262, 274, 280 and 308 and their texts: a missing or mismatched anchor logs an ERROR and rejects the staged copy, which is deleted and never included, so the program does not run. A change elsewhere in the program passes the anchor check; binding the whole program is not its job, and `oda_driver.py` refuses to upload a program whose bytes differ from its `HEAD` blob. | `WPCT-F.07.02_capture.sas`, staged-copy writer: `if _n_ in (85, 126, 262, 274, 280, 308)`, the expected texts of lines 262 and 274, `_wpct_found = 6`, the NOTE `with 6 anchors matched.` and the ERROR `of 6 anchors read`. Writes nothing; it guards every insert below. Hunks `@@ -1414 +1414 @@`, `@@ -1417,0 +1418,2 @@`, `@@ -1459 +1529 @@`, `@@ -1461 +1531 @@` and `@@ -1463 +1533 @@`. | Tested instrumentation `ca546affde468d51350c97d8650d07e334f151b4` (historical, not in this branch's history; its launcher blob `1ebfe676403d4322bf62abef5f446c9cbd448806` is the landing commit's), run by `adhoc-capture-01`; landed in `5144686dbdad75db673b068985ef7a3bd6a5b470`. |
+| — | `step 2 requirement` | The `summary_sums` reference table needs SUM, CSS, USS and `_FREQ_` for each BY group, which `css_stats` does not hold. | Insert (e) after line 262 (`n=n mean=mean std=std median=median min=datamin max=datamax q1=q1 q3=q3;`): `output out=work._wpct_sums sum=sum css=css uss=uss;`, a second OUTPUT statement of the same PROC SUMMARY step. Writes `work._wpct_sums`, which keeps `_TYPE_` and `_FREQ_`. Hunk `@@ -1436 +1438,12 @@`. | Tested instrumentation `ca546affde468d51350c97d8650d07e334f151b4` (historical, not in this branch's history; its launcher blob `1ebfe676403d4322bf62abef5f446c9cbd448806` is the landing commit's), run by `adhoc-capture-01`; landed in `5144686dbdad75db673b068985ef7a3bd6a5b470`. |
+| — | `step 2 requirement` | The `glm_overallanova`, `glm_fitstatistics`, `glm_modelanova`, `glm_classlevels` and `glm_nobs` reference tables need PROC GLM tables that line 273 keeps out of the listing. | Insert (f) after line 274 (`ods output parameterestimates = &css_pval_ds;`): `ods output overallanova=work._wpct_oa fitstatistics=work._wpct_fs modelanova=work._wpct_ma classlevels=work._wpct_cl nobs=work._wpct_nobs;`. Writes `work._wpct_oa`, `work._wpct_fs`, `work._wpct_ma`, `work._wpct_cl` and `work._wpct_nobs`. Hunk `@@ -1436 +1438,12 @@`. | Tested instrumentation `ca546affde468d51350c97d8650d07e334f151b4` (historical, not in this branch's history; its launcher blob `1ebfe676403d4322bf62abef5f446c9cbd448806` is the landing commit's), run by `adhoc-capture-01`; landed in `5144686dbdad75db673b068985ef7a3bd6a5b470`. |
+| — | `step 2 requirement` | The five GLM tables of insert (f) and the per-stratum GLM input, the `glm_input_<PARAMCD>_<ATPTN>` reference table kept outside the checkout, must reach the capture library before the next stratum overwrites them. | Extension of (c) after line 280: each of the five tables gains `PARAMCD` and `ATPTN` and is appended with `%wpct_append` to `wpctcap.glm_overallanova`, `wpctcap.glm_fitstatistics`, `wpctcap.glm_modelanova`, `wpctcap.glm_classlevels` and `wpctcap.glm_nobs`; `glm_nobs` also gains the resolved WHERE, CLASS and MODEL texts as `WPCT_WHERE`, `WPCT_CLASS` and `WPCT_MODEL` (`$200`). Then `css_nexttimept` is saved as `wpctcap.glm_input_<PARAMCD>_<ATPTN>` with `_WPCT_SEQ = _n_`. Hunk `@@ -1444,0 +1458,49 @@`. | Tested instrumentation `ca546affde468d51350c97d8650d07e334f151b4` (historical, not in this branch's history; its launcher blob `1ebfe676403d4322bf62abef5f446c9cbd448806` is the landing commit's), run by `adhoc-capture-01`; landed in `5144686dbdad75db673b068985ef7a3bd6a5b470`. |
+| — | `step 2 requirement` | The `summary_sums` reference table must hold both strata, so `work._wpct_sums` must reach the capture library before the next stratum overwrites it. | Extension of (d) after line 308: `work._wpct_sums` gains `PARAMCD` and `ATPTN` and is appended with `%wpct_append` to `wpctcap.summary_sums`. Hunk `@@ -1454,0 +1517,8 @@`. | Tested instrumentation `ca546affde468d51350c97d8650d07e334f151b4` (historical, not in this branch's history; its launcher blob `1ebfe676403d4322bf62abef5f446c9cbd448806` is the landing commit's), run by `adhoc-capture-01`; landed in `5144686dbdad75db673b068985ef7a3bd6a5b470`. |
+
+The reference tables are those of `REFERENCE_TABLES` in [`wpct/qualify.py`](../../wpct/qualify.py). `oda_driver.py` and `wpct/qualify.py` compare a launcher instrumentation diff with the block below, so it stays the only `diff` block in this section and is never reflowed.
+
+**The block below is unbound.** A bound block equals the launcher diff from the accepted baseline revision to the capture revision. No baseline attempt was accepted ([section 10.1](#101-order-of-the-runs-and-what-it-establishes)), so the block is bound to none: it is a historical comparison that no run can bind, recorded on a qualification that is BLOCKED after capture work.
+
+`aea1b9a9b3eecc6718c963a3b6a33ff68bce59c5` is not a baseline revision. It is the historical revision whose launcher the diagnostic run `adhoc-base-03` ran: blob `11c51ef39897c139fcfbafb96b47b58b3711f005`, the build-base launcher with the fixes of section 10. It was never accepted as a baseline, and it is not an ancestor of this branch, so the baseline binding of `oda_driver.py` refuses it before comparing any hunk. Nor does the landing commit `5144686dbdad75db673b068985ef7a3bd6a5b470` hold this section, which a later commit added, so the admission check of `wpct/qualify.py`, which reads section 11 from the RUNBOOK at the capture revision, could not find the block there either. `5144686dbdad75db673b068985ef7a3bd6a5b470` landed the fixes and the instrumentation together, so no revision of this branch carried the fixes-only launcher, blob `11c51ef39897c139fcfbafb96b47b58b3711f005`, until `aee357f5b0a90dd6e266b7a975a4b15499baa263` set it after the runs ([section 10.1](#101-order-of-the-runs-and-what-it-establishes)). Applying the section 10 hunks in order to the launcher of `c7762ba06ff0f70c84510ad8b17854f3151b3af9` gives a file whose `git hash-object --no-filters` prints `11c51ef39897c139fcfbafb96b47b58b3711f005`, and applying the block below to that file gives blob `1ebfe676403d4322bf62abef5f446c9cbd448806`, the launcher of `5144686dbdad75db673b068985ef7a3bd6a5b470`, which `adhoc-capture-01` ran as revision `ca546affde468d51350c97d8650d07e334f151b4`.
+
+For any future permitted capture, the block must be regenerated as the launcher diff from the accepted baseline attempt's `git_sha_tested`, an ancestor of the capture revision, to the capture revision, and committed so that the capture revision's RUNBOOK holds it. When a fix outside the inserts forces a new baseline, the block is regenerated from the new baseline revision, and the fix is added to [section 10](#10-fix-log). Ancestry is never waived, and the runs recorded here are not rewritten as accepted.
+
+The block is the output of `git diff --no-color --no-ext-diff -U0 aea1b9a9b3eecc6718c963a3b6a33ff68bce59c5 5144686dbdad75db673b068985ef7a3bd6a5b470 -- python/wpct/reference/sas_capture/WPCT-F.07.02_capture.sas`, which equals the diff from `aea1b9a9b3eecc6718c963a3b6a33ff68bce59c5` to `ca546affde468d51350c97d8650d07e334f151b4` and the diff from `aee357f5b0a90dd6e266b7a975a4b15499baa263` to the commit after it, from its first `@@` line to the end:
+
+```diff
+@@ -1414 +1414 @@ options mprint;
+-      if _n_ in (85, 126, 280, 308) then do;
++      if _n_ in (85, 126, 262, 274, 280, 308) then do;
+@@ -1417,0 +1418,2 @@ options mprint;
++        else if _n_ = 262 then _wpct_hit = (_wpct_text = 'n=n mean=mean std=std median=median min=datamin max=datamax q1=q1 q3=q3;');
++        else if _n_ = 274 then _wpct_hit = (_wpct_text = 'ods output parameterestimates = &css_pval_ds;');
+@@ -1436 +1438,12 @@ options mprint;
+-        if _n_ = 280 and _wpct_hit then do;
++        /* Inserts (e) and (f) and the extensions of (c) and (d) after the ParameterEstimates and
++           css_stats appends are the step 2 instrumentation exception (RUNBOOK section 11): they
++           only write work._wpct_* and wpctcap.* names, which the original never uses. */
++        if _n_ = 262 and _wpct_hit then do;
++          _wpct_new = 'output out=work._wpct_sums sum=sum css=css uss=uss;';
++          link _wpct_put_new;
++        end;
++        else if _n_ = 274 and _wpct_hit then do;
++          _wpct_new = 'ods output overallanova=work._wpct_oa fitstatistics=work._wpct_fs modelanova=work._wpct_ma classlevels=work._wpct_cl nobs=work._wpct_nobs;';
++          link _wpct_put_new;
++        end;
++        else if _n_ = 280 and _wpct_hit then do;
+@@ -1444,0 +1458,49 @@ options mprint;
++          put '              data work._wpct_oa;';
++          put '                length PARAMCD $8 ATPTN 8;';
++          put '                PARAMCD = "&&paramcd_val&pdx";';
++          put '                ATPTN = &&atptn_val&tdx;';
++          put '                set work._wpct_oa;';
++          put '              run;';
++          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.glm_overallanova, data=work._wpct_oa, rc=&syserr)';
++          link _wpct_put_new;
++          put '              data work._wpct_fs;';
++          put '                length PARAMCD $8 ATPTN 8;';
++          put '                PARAMCD = "&&paramcd_val&pdx";';
++          put '                ATPTN = &&atptn_val&tdx;';
++          put '                set work._wpct_fs;';
++          put '              run;';
++          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.glm_fitstatistics, data=work._wpct_fs, rc=&syserr)';
++          link _wpct_put_new;
++          put '              data work._wpct_ma;';
++          put '                length PARAMCD $8 ATPTN 8;';
++          put '                PARAMCD = "&&paramcd_val&pdx";';
++          put '                ATPTN = &&atptn_val&tdx;';
++          put '                set work._wpct_ma;';
++          put '              run;';
++          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.glm_modelanova, data=work._wpct_ma, rc=&syserr)';
++          link _wpct_put_new;
++          put '              data work._wpct_cl;';
++          put '                length PARAMCD $8 ATPTN 8;';
++          put '                PARAMCD = "&&paramcd_val&pdx";';
++          put '                ATPTN = &&atptn_val&tdx;';
++          put '                set work._wpct_cl;';
++          put '              run;';
++          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.glm_classlevels, data=work._wpct_cl, rc=&syserr)';
++          link _wpct_put_new;
++          /* The resolved WHERE, CLASS and MODEL texts of the PROC GLM above, for the replica fit.
++             One fixed length for every stratum, so PROC APPEND without FORCE accepts both. */
++          put '              data work._wpct_nobs;';
++          put '                length PARAMCD $8 ATPTN 8 WPCT_WHERE WPCT_CLASS WPCT_MODEL $200;';
++          put '                PARAMCD = "&&paramcd_val&pdx";';
++          put '                ATPTN = &&atptn_val&tdx;';
++          put '                WPCT_WHERE = "&endpoint_definition";';
++          put '                WPCT_CLASS = "&tn_var (ref=""&ref_trtn"")";';
++          put '                WPCT_MODEL = "&c_var = &b_var &tn_var / solution";';
++          put '                set work._wpct_nobs;';
++          put '              run;';
++          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.glm_nobs, data=work._wpct_nobs, rc=&syserr)';
++          link _wpct_put_new;
++          put '              data wpctcap.glm_input_&&paramcd_val&pdx.._&&atptn_val&tdx;';
++          put '                set css_nexttimept;';
++          put '                _WPCT_SEQ = _n_;';
++          put '              run;';
+@@ -1454,0 +1517,8 @@ options mprint;
++          put '            data work._wpct_sums;';
++          put '              length PARAMCD $8 ATPTN 8;';
++          put '              PARAMCD = "&&paramcd_val&pdx";';
++          put '              ATPTN = &&atptn_val&tdx;';
++          put '              set work._wpct_sums;';
++          put '            run;';
++          _wpct_new = byte(37) || 'wpct_append(base=wpctcap.summary_sums, data=work._wpct_sums, rc=&syserr)';
++          link _wpct_put_new;
+@@ -1459 +1529 @@ options mprint;
+-        if _wpct_found = 4 and _wpct_bad = 0 then do;
++        if _wpct_found = 6 and _wpct_bad = 0 then do;
+@@ -1461 +1531 @@ options mprint;
+-          putlog 'NOTE: (WPCT CAPTURE) Wrote the staged copy from ' _n_ 'lines of WPCT-F.07.02.sas, with 4 anchors matched.';
++          putlog 'NOTE: (WPCT CAPTURE) Wrote the staged copy from ' _n_ 'lines of WPCT-F.07.02.sas, with 6 anchors matched.';
+@@ -1463 +1533 @@ options mprint;
+-        else putlog 'ERROR: (WPCT CAPTURE) Staged copy rejected: ' _wpct_found 'of 4 anchors read, ' _wpct_bad 'mismatched.';
++        else putlog 'ERROR: (WPCT CAPTURE) Staged copy rejected: ' _wpct_found 'of 6 anchors read, ' _wpct_bad 'mismatched.';
+```

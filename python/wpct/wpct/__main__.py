@@ -1,10 +1,17 @@
-"""Command line of the WPCT port: ``python -m wpct reproduce [--sas-exports DIR]``.
+"""Command line of the WPCT port: ``python -m wpct reproduce [--sas-exports DIR]`` and
+``python -m wpct qualify --program WPCT-F.07.02 --references DIR ...``.
 
 Run from ``python/wpct/`` without installation. ``reproduce`` re-runs WPCT-F.07.02 and then
 WPCT-F.07.07 from the repository ADVS transport files, exports their intermediate datasets to
 ``python/wpct/outputs/<program>/`` and regenerates ``python/wpct/reports/equivalence_report.md``
 (Agent Action Plan 0.7.6). Each program uses its own ``%let`` settings, the default ``Config`` of
 its driver (S02-TRN-01, S07-TRN-01).
+
+``qualify`` is dispatched by :func:`main` before the parser, to :func:`wpct.qualify.main`, so the
+parser keeps ``reproduce`` as its only subcommand and ``reproduce`` never imports the checker
+(Agent Action Plan 0.4.1). The options, output, data reach and exit codes of ``qualify`` (0 for
+EXACT PASS or RESIDUE PASS, 1 for a FAIL, 2 for BLOCKED or a usage or I/O error) are documented
+in :mod:`wpct.qualify`. The rest of this docstring describes ``reproduce`` and its parser.
 
 Exit codes (Agent Action Plan 0.6.5):
 
@@ -285,10 +292,18 @@ def _configure_logging() -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     """Parse ``argv`` (``sys.argv[1:]`` when ``None``) and run the chosen subcommand.
 
-    ``reproduce`` is the only subcommand and ``argparse`` requires it, so a missing or unknown
-    subcommand or option exits with code 2 before anything is read or written. The run's warnings
-    go to stderr through :func:`_configure_logging`.
+    An ``argv`` that starts with ``qualify`` is handed, without that word, to
+    :func:`wpct.qualify.main`, which parses it and whose return value is the exit code. Every other
+    ``argv`` is parsed here: ``reproduce`` is the only subcommand and ``argparse`` requires it, so
+    a missing or unknown subcommand or option exits with code 2 before anything is read or written.
+    A ``reproduce`` run's warnings go to stderr through :func:`_configure_logging`.
     """
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] == "qualify":
+        from wpct import qualify  # local import: reproduce never loads the checker
+
+        return qualify.main(argv[1:])
     args = build_parser().parse_args(argv)
     _configure_logging()
     return reproduce(build_paths(), args.sas_exports)
